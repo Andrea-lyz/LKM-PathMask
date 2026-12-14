@@ -1880,6 +1880,51 @@ test("pause/resume toggle, mode preview banner, and home blacklist rule count st
 	}
 });
 
+test("v2.8.3 upgrade Scene status banner and pre-reboot global mode apply work cleanly", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "scope_mode.conf"]: "global",
+		[root + "target_path.conf"]: "/dev/cpuset/scene-daemon\n",
+		[root + "auto_scene_debugfs.conf"]: "1",
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+	};
+	const denyPage = await bootReady(await bootPage({ stub: { conf } }));
+	try {
+		assert(denyPage.$("#autoSceneDebugfsStatus").textContent.includes("黑名单模式不启用共享 Scene 自动识别"),
+			"deny mode warns that shared Scene auto-discovery is inactive");
+	} finally {
+		await settle(denyPage);
+		denyPage.close();
+	}
+
+	delete conf[root + "rule_mode.conf"];
+	conf[root + "boot_state"] = "";
+	const preBootPage = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("/parameters/scope_mode")) return { stdout: (conf[root + "rule_mode.conf"] || "global") + "\n" };
+				if (command.includes('export PATHMASK_RULE_MODE_REQUEST="$mode"')) {
+					assert(command.includes(`grep -Eq '^[[:space:]]*[^#[:space:]]' '/data/adb/pathmask/target_path.conf'`),
+						"unmigrated global mode trial falls back to checking legacy target_path.conf before failing empty");
+					conf[root + "rule_mode.conf"] = "global";
+					conf[root + "boot_state"] = "state=loaded\nrule_mode=global";
+					return { stdout: "PATHMASK_RULE_MODE_OK global\n" };
+				}
+			},
+		},
+	}));
+	try {
+		preBootPage.$("#applyRuleModeBtn").click();
+		await waitFor(preBootPage, () => preBootPage.$("#ruleModeStatus").textContent.includes("已保存模式：全局"),
+			"pre-reboot apply of v2.8.3 global mode succeeds with legacy target_path.conf");
+	} finally {
+		await settle(preBootPage);
+		preBootPage.close();
+	}
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

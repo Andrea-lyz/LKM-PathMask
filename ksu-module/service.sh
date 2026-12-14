@@ -1436,6 +1436,7 @@ copy_legacy_or_init() {
 #   record rule_mode.conf=deny. Legacy files are kept on disk as read-only backup.
 auto_migrate_v2_on_boot() {
 	END="$1"
+	NO_WRITE_MODE="${2:-0}"
 	LEGACY_SCOPE="deny"
 	if [ -f "$SCOPE_MODE_CONFIG" ]; then
 		LEGACY_SCOPE="$(head -n 1 "$SCOPE_MODE_CONFIG" | tr -d '\r ')"
@@ -1446,10 +1447,12 @@ auto_migrate_v2_on_boot() {
 			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
 			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
 			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
-			printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
-				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
-				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
-			RULE_MODE="global"
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="global"
+			fi
 			log_i "upgraded legacy scope_mode=global to decoupled global_* configs"
 			return 0
 			;;
@@ -1458,10 +1461,12 @@ auto_migrate_v2_on_boot() {
 			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
 			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "" "" || return 1
 			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || return 1
-			printf 'allow\n' > "$RULE_MODE_CONFIG.tmp" &&
-				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
-				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
-			RULE_MODE="allow"
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'allow\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="allow"
+			fi
 			log_i "upgraded legacy scope_mode=allow to decoupled allow_* configs"
 			return 0
 			;;
@@ -1474,10 +1479,12 @@ auto_migrate_v2_on_boot() {
 			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
 			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
 			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
-			printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
-				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
-				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
-			RULE_MODE="global"
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="global"
+			fi
 			log_i "upgraded unsupported legacy scope_mode=$LEGACY_SCOPE to rule_mode=global"
 			return 0
 			;;
@@ -1521,7 +1528,9 @@ auto_migrate_v2_on_boot() {
 		copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || true
 		copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || true
 		copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || true
-		if printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+		if [ "$NO_WRITE_MODE" = "1" ]; then
+			MIG_OK=1
+		elif printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
 			mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG"; then
 			MIG_OK=1
 		fi
@@ -1532,7 +1541,9 @@ auto_migrate_v2_on_boot() {
 		write_boot_state "failed-upgrade-migration" "${APP_PROFILE_ERROR:-migration failed}" ""
 		return 1
 	fi
-	RULE_MODE="deny"
+	if [ "$NO_WRITE_MODE" != "1" ]; then
+		RULE_MODE="deny"
+	fi
 	log_i "auto-migrated legacy v2.8.x blacklist to app_profiles.conf (rule_mode=deny)"
 	return 0
 }
@@ -1626,6 +1637,9 @@ fi
 WAIT_DEADLINE=$(( $(date +%s 2>/dev/null || echo 0) + WAIT_SECONDS ))
 
 if [ -n "$RULE_MODE_REQUEST" ]; then
+	if [ ! -e "$RULE_MODE_CONFIG" ] && [ ! -L "$RULE_MODE_CONFIG" ] && [ "$IS_FRESH_INSTALL" != "1" ]; then
+		auto_migrate_v2_on_boot "$WAIT_DEADLINE" 1 || exit 1
+	fi
 	RULE_MODE="$RULE_MODE_REQUEST"
 elif [ -e "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ]; then
 	if [ ! -f "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ] ||
@@ -1785,15 +1799,38 @@ if [ -n "$PROFILE_REQUEST" ]; then
 fi
 # Shared-path modes never read the dormant app profile file.
 if [ "$RULE_MODE" = deny ]; then
-	if ! profile_compile "$PROFILE_SOURCE" 2; then
-		PROFILE_FAILURE="$APP_PROFILE_ERROR"
-		profile_fail
-		if [ -n "$PROFILE_REQUEST" ] || [ -n "$RULE_MODE_REQUEST" ]; then
-			exit 1
+	WAIT_FOR_PROFILE_TARGETS=0
+	if [ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] && [ -f "$PROFILE_SOURCE" ]; then
+		if grep -q '^app ' "$PROFILE_SOURCE" 2>/dev/null; then
+			while :; do
+				pm_inventory_for_user 0 | grep -q 'package:' && break
+				NOW="$(date +%s 2>/dev/null || echo 0)"
+				[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
+				sleep 1
+			done
 		fi
-	elif [ "$APP_PROFILE_COUNT" -gt 0 ]; then
-		PROFILE_MODE=1
+		if [ -n "$(pm_parse_app_profiles "$PROFILE_SOURCE" 2>/dev/null || true)" ]; then
+			WAIT_FOR_PROFILE_TARGETS=1
+		fi
 	fi
+	while :; do
+		if ! profile_compile "$PROFILE_SOURCE" 2; then
+			PROFILE_FAILURE="$APP_PROFILE_ERROR"
+			profile_fail
+			if [ -n "$PROFILE_REQUEST" ] || [ -n "$RULE_MODE_REQUEST" ]; then
+				exit 1
+			fi
+			break
+		fi
+		if [ "$APP_PROFILE_COUNT" -gt 0 ]; then
+			PROFILE_MODE=1
+			break
+		fi
+		[ "$WAIT_FOR_PROFILE_TARGETS" = 1 ] || break
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
+		sleep 1
+	done
 fi
 
 if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ]; then
