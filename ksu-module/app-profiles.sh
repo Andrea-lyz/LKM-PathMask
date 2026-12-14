@@ -40,8 +40,8 @@ pm_resolve_profile_uid() {
 }
 
 # Validate the syntax and limits of a private copy of the configuration and
-# print one "user package filter path" request per path of an enabled profile.
-# UID ownership is not checked here.
+# print one "user package filter path" (or "uid <uid> filter path") request
+# per path of an enabled profile. UID ownership is not checked here.
 pm_parse_app_profiles() {
 	PM_PARSE_SIZE=$(wc -c < "$1") || return 1
 	[ "$PM_PARSE_SIZE" -le "$APP_PROFILE_MAX_BYTES" ] || return 1
@@ -55,8 +55,19 @@ pm_parse_app_profiles() {
 			    $2 > 21474 || length($3) > 255 ||
 			    $3 !~ /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$/ ||
 			    $4 !~ /^[01]$/ || $5 !~ /^[01]$/ || ++profile_count > 1024) exit 1
-			user = $2; name = $3; enabled = $4; filter = $5
+			kind = "app"; user = $2; name = $3; enabled = $4; filter = $5
 			key = user ":" name
+			if (profiles[key]++) exit 1
+			next
+		}
+		/^uid / {
+			if ($0 ~ /[[:cntrl:]]/ || NF != 4 || $2 !~ /^[1-9][0-9]*$/ ||
+			    $3 !~ /^[01]$/ || $4 !~ /^[01]$/ || ++profile_count > 1024) exit 1
+			uid_num = $2 + 0
+			app_id = uid_num % 100000
+			if (uid_num > 2147483647 || app_id < 10000 || app_id > 19999) exit 1
+			kind = "uid"; user = "uid"; name = $2; enabled = $3; filter = $4
+			key = "uid:" name
 			if (profiles[key]++) exit 1
 			next
 		}
@@ -81,10 +92,11 @@ pm_compile_app_profiles() {
 	APP_PROFILE_COUNT=0
 	APP_PROFILE_ERROR=""
 	APP_PROFILE_RULES="$2/rules"
+	APP_PROFILE_RAW_RULES="$2/raw-rules"
 	APP_PROFILE_CONFIG_SOURCE="$1"
 	APP_PROFILE_WORK="$2"
 	APP_PROFILE_ERROR="cannot prepare rule transaction"
-	: > "$APP_PROFILE_RULES" || return 1
+	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES"; } || return 1
 	if [ ! -e "$APP_PROFILE_CONFIG_SOURCE" ] && [ ! -L "$APP_PROFILE_CONFIG_SOURCE" ]; then
 		APP_PROFILE_ERROR=""
 		return 0
@@ -100,8 +112,11 @@ pm_compile_app_profiles() {
 	APP_PROFILE_LAST=""
 	while IFS=' ' read -r APP_PROFILE_USER APP_PROFILE_PKG APP_PROFILE_FILTER APP_PROFILE_PATH; do
 		APP_PROFILE_KEY="$APP_PROFILE_USER:$APP_PROFILE_PKG"
-		APP_PROFILE_INVENTORY="$APP_PROFILE_WORK/user-$APP_PROFILE_USER"
-		if [ "$APP_PROFILE_KEY" != "$APP_PROFILE_LAST" ]; then
+		if [ "$APP_PROFILE_USER" = "uid" ]; then
+			APP_PROFILE_UID="$APP_PROFILE_PKG"
+			APP_PROFILE_LAST="$APP_PROFILE_KEY"
+		elif [ "$APP_PROFILE_KEY" != "$APP_PROFILE_LAST" ]; then
+			APP_PROFILE_INVENTORY="$APP_PROFILE_WORK/user-$APP_PROFILE_USER"
 			APP_PROFILE_ERROR="cannot verify UID ownership for $APP_PROFILE_KEY"
 			if [ ! -f "$APP_PROFILE_INVENTORY" ]; then
 				# Capture through a pipe and let this shell write the file.
@@ -120,9 +135,34 @@ pm_compile_app_profiles() {
 			APP_PROFILE_ERROR="configured path is not available for $APP_PROFILE_KEY"
 			return 1
 		fi
-		printf '%s %s %s\n' "$APP_PROFILE_UID" "$APP_PROFILE_FILTER" "$APP_PROFILE_PATH" >> "$APP_PROFILE_RULES" || return 1
-		APP_PROFILE_COUNT=$((APP_PROFILE_COUNT + 1))
+		printf '%s %s %s\n' "$APP_PROFILE_UID" "$APP_PROFILE_FILTER" "$APP_PROFILE_PATH" >> "$APP_PROFILE_RAW_RULES" || return 1
 	done < "$APP_PROFILE_WORK/requests"
+	# Deduplicate (uid, path) pairs across overlapping app and manual uid rules
+	# so the kernel never rejects a commit with -EEXIST; filter_dirents=1 wins.
+	APP_PROFILE_ERROR="cannot finalize rule transaction"
+	LC_ALL=C awk '
+		{
+			u = $1; f = $2
+			p = substr($0, length(u) + length(f) + 3)
+			k = u SUBSEP p
+			if (!(k in seen)) {
+				seen[k] = 1
+				order[++n] = k
+				uid[k] = u
+				path[k] = p
+				flt[k] = f
+			} else if (f == "1") {
+				flt[k] = "1"
+			}
+		}
+		END {
+			for (i = 1; i <= n; i++) {
+				k = order[i]
+				print uid[k] " " flt[k] " " path[k]
+			}
+		}
+	' "$APP_PROFILE_RAW_RULES" > "$APP_PROFILE_RULES" || return 1
+	APP_PROFILE_COUNT=$(wc -l < "$APP_PROFILE_RULES" | tr -d ' ') || return 1
 	APP_PROFILE_ERROR=""
 }
 
@@ -348,6 +388,10 @@ pm_migrate_legacy_deny() {
 				p1_key = $2 ":" $3
 				p1_en = $4
 				p1_profiles++
+			} else if (/^uid /) {
+				p1_key = "uid:" $2
+				p1_en = $3
+				p1_profiles++
 			} else if (/^path / && p1_en == "1") {
 				active++
 			}
@@ -359,6 +403,14 @@ pm_migrate_legacy_deny() {
 			key = $2 ":" $3
 			exists[key] = 1
 			enabled[key] = $4
+			print
+			next
+		}
+		/^uid / {
+			flush(key)
+			key = "uid:" $2
+			exists[key] = 1
+			enabled[key] = $3
 			print
 			next
 		}

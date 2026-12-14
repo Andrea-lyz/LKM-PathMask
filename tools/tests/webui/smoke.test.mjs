@@ -122,9 +122,13 @@ async function bootPage(options = {}) {
 	return page;
 }
 
-// Wait for the load-time refreshConfig + automatic diagnostic to finish.
-async function bootReady(page, label = "诊断已生成") {
-	await waitFor(page, () => page.$("#statusText").textContent === label, `status "${label}"`);
+// Wait for the load-time refreshConfig to finish (startup no longer auto-runs diagnostics).
+async function bootReady(page, label = "") {
+	await waitFor(page, () => {
+		if (page.pm().busy) return false;
+		const text = page.$("#statusText").textContent;
+		return label ? text === label : (text === "模块已加载" || text === "模块未加载");
+	}, label ? `status "${label}"` : "initial config load");
 	return page;
 }
 
@@ -171,16 +175,44 @@ function assertEqual(actual, expected, message) {
 
 /* ------------------------------------------------------------------ */
 
-test("page boots without an error reaching #statusText", async () => {
+test("page boots without an error reaching #statusText and skips auto-diagnostic", async () => {
 	const page = await bootReady(await bootPage());
 	try {
 		const status = page.$("#statusText").textContent;
 		assert(!/脚本错误|Script error|Promise 错误|ERROR:/.test(status),
 			`status line reports a failure: ${status}`);
 		assertEqual(page.thrown.length, 0, `uncaught errors during boot: ${page.thrown.join(" | ")}`);
-		assert(page.$("#verdictBox").hidden === false, "verdict box should be revealed after a diagnostic run");
+		assert(page.$("#verdictBox").hidden === true, "startup must not auto-run diagnostics");
+		assert(!page.stub.calls.some(c => c.includes("logcat -d -s pathmask")), "startup does not run logcat diagnostic");
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#verdictBox").hidden === false, "manual diagnostic run");
 		assert(page.$("#reportOutput").value.includes("PathMask"), "report textarea should be filled in");
 	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("read-only diagnostics run asynchronously without locking unrelated controls", async () => {
+	let wedgeDiag = false;
+	const page = await bootReady(await bootPage({ execTimeoutMs: 400, stub: {
+		hang: (cmd) => wedgeDiag && cmd.includes("logcat -d -s pathmask"),
+	} }));
+	try {
+		wedgeDiag = true;
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => page.$("#runDiagnosticBtn").disabled === true, "diagnostic button locked while in flight");
+		assertEqual(page.$("#saveBtn").disabled, false, "save remains interactive during read-only diagnostic");
+		assertEqual(page.$("#pauseBtn").disabled, false, "pause remains interactive during read-only diagnostic");
+		assertEqual(page.$("#reloadBtn").disabled, false, "reload remains interactive during read-only diagnostic");
+		assertEqual(page.$("#refreshBtn").disabled, false, "refresh remains interactive during read-only diagnostic");
+		assertEqual(page.$("#loadAppsBtn").disabled, false, "load apps remains interactive during read-only diagnostic");
+		page.$("#dock-apps").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "navigation stays responsive during diagnostic");
+		wedgeDiag = false;
+		await waitFor(page, () => page.$("#runDiagnosticBtn").disabled === false, "diagnostic recovers after timeout");
+	} finally {
+		wedgeDiag = false;
 		await settle(page);
 		page.close();
 	}
@@ -541,6 +573,8 @@ test("whitelist diagnostics and rows honor the active UID set", async () => {
 		if (command.includes("/parameters/deny_uids")) return { stdout: "0,1000,2000" };
 	} } }));
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "whitelist diagnostic");
 		assert(!page.pm().lastSnapshot.facts.stale.scope && !page.pm().lastSnapshot.facts.stale.denyUids, "a dormant config is not a stale running scope");
 		page.$("#dock-apps").click();
 		await waitFor(page, () => page.$$(".allowAppRow").length === 3, "manual whitelist");
@@ -560,6 +594,8 @@ test("blacklist diagnosis uses stored profiles instead of dormant shared paths",
 		if (command.includes("--check-app-profiles")) return { stdout: "" };
 	} } }));
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "blacklist diagnostic");
 		assertEqual(page.pm().lastSnapshot.facts.confTargetCount, 0, "dormant paths not counted");
 		assertEqual(page.pm().lastSnapshot.facts.appPathCount, 1, "path count comes from the kernel receipt");
 		page.$('#homePanel input[value="global"]').click();
@@ -578,10 +614,10 @@ test("the glass Dock reuses production pages and keeps the current settings subp
 		assertEqual(page.$$("#mainDock .liquidDockItem").length, 3, "three real Dock items");
 		assertEqual(page.$$("#mainDock .liquidPill").length, 1, "one glass indicator");
 		assert(page.$("#homePanel").classList.contains("active"), "home is initial");
-		assert(page.$(".actions").hidden, "home hides editing actions");
+		assert(!page.$(".actions").hidden, "home shows topbar quick actions");
 		page.$("#dock-apps").click();
 		assert(page.$("#appsPanel").classList.contains("active"), "apps opens the installed-app directory");
-		assert(page.$(".actions").hidden, "directory cannot apply changes");
+		assert(!page.$(".actions").hidden, "directory keeps topbar quick actions visible");
 		assert(!page.$("#openLegacyRulesBtn"), "legacy rules entry is removed from Settings");
 		page.$("#dock-home").click();
 		page.$('#homePanel input[name="scope"][value="global"]').click();
@@ -590,7 +626,9 @@ test("the glass Dock reuses production pages and keeps the current settings subp
 		assert(!page.$(".actions").hidden, "editing keeps save and reload available");
 		page.$("#dock-settings").click();
 		assert(page.$("#generalPanel").classList.contains("active"), "settings opens general");
+		assert(!page.$(".actions").hidden, "settings keeps topbar quick actions visible");
 		page.$("#tab-logs").click();
+		assert(!page.$(".actions").hidden, "settings subpages keep topbar quick actions visible");
 		assertEqual(page.$('#mainDock [aria-current="page"]').id, "dock-settings", "subpage preserves Dock selection");
 		page.$("#dock-home").click();
 		assert(page.$("#settingsShell").hidden, "leaving settings hides its contents");
@@ -750,7 +788,9 @@ function profileBridge({ initial = null, noReceipt = false } = {}) {
 async function saveNewProfile(page) {
 	page.$("#dock-apps").click();
 	await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory");
-	page.$(".directoryRow").click();
+	const target = page.$$("#directoryList .directoryRow").find(row => !row.querySelector(".directoryBadge"))
+		|| page.$("#directoryList .directoryRow");
+	target.click();
 	const pkg = page.$("#detailAppPackage").textContent;
 	const path = "/data/local/tmp/new-profile";
 	const input = page.$("#draftPathInput");
@@ -897,14 +937,214 @@ test("profile codec rejects ambiguous and overlong paths", async () => {
 		}
 		assert(codec.validPath("/" + "a".repeat(254)), "255 bytes accepted");
 		assert(codec.decodeRules("path /fixture") === null, "orphan path is not an empty config");
-		const profiles = codec.decodeRules("app 0 com.example.fixture 1 0\npath /fixture/owner\napp 10 com.example.fixture 0 1\npath /fixture/work\n");
-		assert(profiles?.has("0:com.example.fixture") && profiles.has("10:com.example.fixture"), "Android users remain distinct");
+		const profiles = codec.decodeRules("app 0 com.example.fixture 1 0\npath /fixture/owner\napp 10 com.example.fixture 0 1\npath /fixture/work\nuid 99910234 1 1\npath /fixture/dual\n");
+		assert(profiles?.has("0:com.example.fixture") && profiles.has("10:com.example.fixture") && profiles.has("uid:99910234"),
+			"Android users and manual UIDs remain distinct");
+		const encoded = codec.encodeRules(profiles);
+		assert(encoded && encoded.text.includes("uid 99910234 1 1\npath /fixture/dual\n") && encoded.pathCount === 2,
+			"codec round-trips manual UID rules");
+		for (const badUid of ["0", "1000", "2000", "9999", "20000", "99000", "010123", "2147483648"]) {
+			assert(codec.validAppUid(badUid) === null, "reject non-ordinary UID " + badUid);
+			assert(codec.decodeRules("uid " + badUid + " 1 1\npath /fixture/a\n") === null, "reject invalid stored uid " + badUid);
+		}
+		assertEqual(codec.validAppUid("10519"), 10519, "ordinary user-0 UID accepted");
+		assertEqual(codec.validAppUid("99910234"), 99910234, "ordinary multi-user UID accepted");
+	} finally { await settle(page); page.close(); }
+});
+
+test("manual blacklist UID rules can be added, applied with deduplicated receipt, and removed", async () => {
+	const root = "/data/adb/pathmask/";
+	const initial = "app 0 com.chunqiunativecheck 1 0\npath /data/local/tmp/shared\n";
+	let onDisk = initial;
+	const stagedChunks = [];
+	const page = await bootReady(await bootPage({ stub: {
+		conf: {
+			[root + "rule_mode.conf"]: "deny",
+			[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+		},
+		respond(command) {
+			if (command.includes("profile_snapshot || exit 22")) {
+				return { stdout: "a".repeat(64) + "\n" + Buffer.from(onDisk).toString("base64") };
+			}
+			if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+				stagedChunks.length = 0;
+				return { stdout: "/data/adb/pathmask/.profile-write.uid001\n" };
+			}
+			if (command.includes(">> '/data/adb/pathmask/.profile-write.uid001/candidate'")) {
+				stagedChunks.push(command);
+				return { stdout: "" };
+			}
+			if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+				// Simulate deduplication (2 raw paths -> 1 kernel path) when app+uid overlap,
+				// or exact 1 path after manual UID deletion.
+				const committed = /grep -Fxq "PATHMASK_APP_PROFILES_OK \$request (\d+)"/.exec(command)?.[1] || "1";
+				return { stdout: "PATHMASK_APP_PROFILES_OK 12345 " + committed + "\n" };
+			}
+		},
+	} }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+
+		// Reject non-ordinary UIDs such as 2000 (shell).
+		page.$("#manualUidInput").value = "2000";
+		page.$("#manualUidForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assert(!page.$("#manualUidError").hidden, "non-ordinary UID shows validation error");
+		assert(page.$("#appsPanel").classList.contains("active"), "stays on list on invalid UID");
+
+		// Add ordinary multi-user/shared UID 99910234 -> opens detail editor.
+		page.$("#manualUidInput").value = "99910234";
+		page.$("#manualUidForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assert(page.$("#appDetailPanel").classList.contains("active"), "valid UID opens detail editor");
+		assertEqual(page.$("#detailAppName").textContent, "UID 99910234", "detail title shows UID");
+
+		page.$("#draftEnabled").checked = true;
+		fireChange(page, page.$("#draftEnabled"));
+		page.$("#draftDirectoryFilter").checked = true;
+		fireChange(page, page.$("#draftDirectoryFilter"));
+		page.$("#draftPathInput").value = "/data/local/tmp/shared";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		page.$("#saveAppDraftBtn").click();
+		page.$("#directoryBackBtn").click();
+
+		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "manual UID row rendered");
+		assertEqual(page.$("#manualUidCount").textContent, "1", "manual UID badge count updated");
+
+		// Apply to module (accepts deduplicated receipt count <= encoded pathCount).
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("内核已确认 1"), "manual UID applied");
+		assert(stagedChunks.some(c => c.includes("uid 99910234 1 1") && c.includes("/data/local/tmp/shared")),
+			"staged config includes manual uid rule");
+		onDisk = initial + "uid 99910234 1 1\npath /data/local/tmp/shared\n";
+
+		// Remove manual UID rule and apply again -> prunes uid block from staged config.
+		page.$("#manualUidList .directoryRow").click();
+		assert(!page.$("#removeManualUidBtn").hidden, "remove button visible for manual UID");
+		page.$("#removeManualUidBtn").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "returns to list after marking UID for removal");
+		assert(page.$("#manualUidList .directoryRow").textContent.includes("待删除"), "shows pending removal badge");
+
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$$("#manualUidList .directoryRow").length === 0, "manual UID removed after apply");
+		assert(!stagedChunks.some(c => c.includes("uid 99910234")), "pruned uid rule from staged config");
+	} finally { await settle(page); page.close(); }
+});
+
+test("batch-by-path editor adds and removes paths across multiple apps and manual UIDs", async () => {
+	const existing = "app 0 com.chunqiunativecheck 1 1\npath /data/local/tmp/reused\n";
+	const page = await bootReady(await bootPage({ stub: profileBridge({ initial: existing }) }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+
+		page.$("#openBatchPathsBtn").click();
+		assert(page.$("#batchPathsPanel").classList.contains("active"), "opens batch-by-path subpage");
+		assert(!page.$("#batchExistingPathsWrap").hidden, "shows existing paths for quick reuse");
+
+		// Tap existing path chip + add a new path.
+		const chip = page.$("#batchExistingPaths .batchChip");
+		assertEqual(chip.textContent, "/data/local/tmp/reused", "lists existing path chip");
+		chip.click();
+		assertEqual(page.$("#batchExistingPaths .batchChip").getAttribute("aria-pressed"), "true", "chip toggles selected");
+
+		page.$("#batchPathInput").value = "/data/local/tmp/batch-new";
+		page.$("#batchPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assertEqual(page.$$("#batchPathList code").length, 2, "two paths staged in batch panel");
+
+		// Select two apps and add an extra manual UID.
+		const cb1 = page.$('input[data-batch-key="0:com.eltavine.duckdetector"]');
+		const cb2 = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cb1.checked = true; fireChange(page, cb1);
+		cb2.checked = true; fireChange(page, cb2);
+		page.$("#batchExtraUidsInput").value = "99910234";
+		page.$("#batchExtraUidsInput").dispatchEvent(new page.window.Event("input", { bubbles: true }));
+		assert(!page.$("#batchWriteDraftBtn").disabled, "write batch draft enabled");
+
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "returns to app list after batch write");
+		assert(page.$("#profileApplyState").textContent.includes("已为 3 个目标写入 2 条路径草稿"), "announces batch summary");
+		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "extra manual UID appears in manual UID list");
+		assert(!page.$("#applyProfilesBtn").disabled, "apply button enabled for batch drafts");
+
+		// Inspect one app to verify both paths, enabled, and filterDirectory were set.
+		page.$('.directoryRow[data-directory-key="0:luna.safe.luna"]').click();
+		assert(page.$("#draftEnabled").checked && page.$("#draftDirectoryFilter").checked, "batch enabled rule and directory filter");
+		const paths = page.$$("#draftPathList code").map(n => n.textContent);
+		assert(paths.includes("/data/local/tmp/reused") && paths.includes("/data/local/tmp/batch-new"), "both batch paths added");
+		page.$("#directoryBackBtn").click();
+
+		// Batch remove /data/local/tmp/batch-new from luna.safe.luna.
+		page.$("#openBatchPathsBtn").click();
+		page.$("#batchPathInput").value = "/data/local/tmp/batch-new";
+		const removeRadio = page.$('input[name="batchAction"][value="remove"]');
+		removeRadio.checked = true; fireChange(page, removeRadio);
+		assert(page.$("#batchAddOptions").hidden, "add-only options hide in remove mode");
+		const cbLuna = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cbLuna.checked = true; fireChange(page, cbLuna);
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#profileApplyState").textContent.includes("已从 1 个目标移除 1 条路径草稿"), "announces batch removal");
+
+		page.$('.directoryRow[data-directory-key="0:luna.safe.luna"]').click();
+		const remaining = page.$$("#draftPathList code").map(n => n.textContent);
+		assertEqual(remaining.length, 1, "removed path is gone while other path stays");
+		assertEqual(remaining[0], "/data/local/tmp/reused", "unremoved path preserved");
+	} finally { await settle(page); page.close(); }
+});
+
+test("directory pins enabled and saved apps to top and keeps position when disabling until refresh", async () => {
+	// Alphabetical labels: Duck Detector < Luna < Native Check.
+	// Native Check is enabled, Luna has a disabled saved rule, Duck Detector is unconfigured.
+	const initial = [
+		"app 0 com.chunqiunativecheck 1 1",
+		"path /data/local/tmp/native",
+		"app 0 luna.safe.luna 0 0",
+		"path /data/local/tmp/luna",
+		"",
+	].join("\n");
+	const page = await bootReady(await bootPage({ stub: profileBridge({ initial }) }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		const order = () => page.$$("#directoryList .directoryRow").map(row => row.dataset.directoryKey);
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:com.chunqiunativecheck",
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+		]), "pins enabled first, then saved-disabled, then unconfigured alphabetically");
+
+		// Disable and clear Native Check, save draft, and return to main list -> position must NOT jump.
+		page.$('.directoryRow[data-directory-key="0:com.chunqiunativecheck"]').click();
+		page.$("#draftEnabled").checked = false;
+		fireChange(page, page.$("#draftEnabled"));
+		page.$("#draftDirectoryFilter").checked = false;
+		fireChange(page, page.$("#draftDirectoryFilter"));
+		page.$("#draftPathList button").click();
+		page.$("#saveAppDraftBtn").click();
+		page.$("#directoryBackBtn").click();
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:com.chunqiunativecheck",
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+		]), "cancelling config preserves row position on return to list");
+
+		// Next explicit list refresh re-sorts according to updated enabled/saved state.
+		page.$("#refreshDirectoryBtn").click();
+		await waitFor(page, () => order()[0] === "0:luna.safe.luna", "refresh updates list order");
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+			"0:com.chunqiunativecheck",
+		]), "cleared Native Check moves back to alphabetical unconfigured order after refresh");
 	} finally { await settle(page); page.close(); }
 });
 
 test("log tabs publish their state as toggle buttons", async () => {
 	const page = await bootReady(await bootPage());
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#statusText").textContent === "诊断已生成", "diagnostic populates logs");
 		assertEqual(page.$(".logTabs").getAttribute("role"), "group", "log tabs are a group, not a tablist");
 		page.$('.logTab[data-log="kernel"]').click();
 		assertEqual(page.$('.logTab[data-log="kernel"]').getAttribute("aria-pressed"), "true", "pressed state follows the visible log");
@@ -1038,11 +1278,14 @@ test("toast is a live region so feedback is announced", async () => {
 test("switching language translates markup and already-rendered text", async () => {
 	const page = await bootReady(await bootPage());
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#verdictBox").hidden === false, "diagnostic renders verdict");
 		page.$("#dock-settings").click();
 		page.$('.langOption[data-lang="en"]').click();
 		await sleep(30);
 		assertEqual(page.document.documentElement.lang, "en", "<html lang> follows the switch");
-		assertEqual(page.$("#saveBtn").textContent, "Save config", "static button translated");
+		assertEqual(page.$("#saveBtn").textContent.trim(), "Save", "static button translated");
+		assertEqual(page.$("#saveBtn").getAttribute("title"), "Save config", "static button title translated");
 		assertEqual(page.$("#moduleState").textContent, "Loaded", "summary card translated");
 		assertEqual(page.$("#tab-general").getAttribute("aria-selected"), "true", "tab state survives the switch");
 		// The verdict box is built from JS strings; before the fix it was
@@ -1056,7 +1299,8 @@ test("switching language translates markup and already-rendered text", async () 
 		// including the inline <code> inside hints.
 		page.$('.langOption[data-lang="zh"]').click();
 		await sleep(30);
-		assertEqual(page.$("#saveBtn").textContent, "保存配置", "switching back restores Chinese");
+		assertEqual(page.$("#saveBtn").textContent.trim(), "保存", "switching back restores Chinese");
+		assertEqual(page.$("#saveBtn").getAttribute("title"), "保存配置", "switching back restores Chinese title");
 		assert(page.$(".switchRow .hint code") !== null, "inline <code> in a hint survives the round trip");
 		assertEqual(page.$("#moduleState").textContent, "已加载", "dynamic text restored");
 	} finally {

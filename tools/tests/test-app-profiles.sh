@@ -583,3 +583,44 @@ grep -Fxq 'app 0 com.example.app090 0 1' "$CAP_WORK/candidate"
 [ "$(grep -c '^PATHMASK_MIGRATION app-capped ' "$CAP_WORK/report")" -eq 5 ]
 grep -Fxq 'PATHMASK_MIGRATION active 255' "$CAP_WORK/report"
 printf '  ok legacy migration caps active paths at 256 and keeps overflow apps disabled\n'
+
+# Manual blacklist UID rules: ordinary app UIDs (user 0 & multi-user/dual-app),
+# rejection of non-ordinary UIDs, and (uid, path) deduplication across app + uid rules.
+UID_WORK=$(mktemp -d "$WORK/uid.XXXXXX")
+UID_P1="$UID_WORK/p1"; UID_P2="$UID_WORK/p2"
+: > "$UID_P1"; : > "$UID_P2"
+pm_inventory_for_user() {
+	[ "$1" = 0 ] || return 1
+	printf 'package:com.example.notes uid:10123\n'
+}
+cat > "$UID_WORK/valid.conf" <<EOF
+app 0 com.example.notes 1 0
+path $UID_P1
+uid 10123 1 1
+path $UID_P1
+path $UID_P2
+uid 99910234 1 0
+path $UID_P2
+uid 1010123 0 1
+path $UID_P1
+EOF
+pm_compile_app_profiles "$UID_WORK/valid.conf" "$UID_WORK" 1
+[ "$APP_PROFILE_COUNT" -eq 3 ]
+grep -Fxq "10123 1 $UID_P1" "$UID_WORK/rules"
+grep -Fxq "10123 1 $UID_P2" "$UID_WORK/rules"
+grep -Fxq "99910234 0 $UID_P2" "$UID_WORK/rules"
+if grep -q '^1010123 ' "$UID_WORK/rules"; then exit 1; fi
+printf '  ok manual ordinary-app UID rules compile, support multi-user UIDs, and deduplicate overlaps\n'
+
+for BAD_UID in 0 1000 2000 9999 20000 99000 010123 2147483648; do
+	BAD_CASE=$(mktemp -d "$WORK/baduid.XXXXXX")
+	printf 'uid %s 1 1\npath %s\n' "$BAD_UID" "$UID_P1" > "$BAD_CASE/conf"
+	if pm_compile_app_profiles "$BAD_CASE/conf" "$BAD_CASE" 0; then
+		printf 'expected rejection for bad uid %s\n' "$BAD_UID" >&2
+		exit 1
+	fi
+done
+DUP_CASE=$(mktemp -d "$WORK/dupuid.XXXXXX")
+printf 'uid 10199 1 0\npath %s\nuid 10199 1 1\npath %s\n' "$UID_P1" "$UID_P2" > "$DUP_CASE/conf"
+if pm_compile_app_profiles "$DUP_CASE/conf" "$DUP_CASE" 0; then exit 1; fi
+printf '  ok invalid and duplicate manual UID rules are rejected\n'

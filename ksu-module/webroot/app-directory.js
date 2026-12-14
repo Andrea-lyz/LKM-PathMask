@@ -35,6 +35,7 @@
 	const copyDraft = draft => ({ ...draft, paths: draft.paths.slice() });
 	const equal = (a, b) => a.enabled === b.enabled && a.filterDirectory === b.filterDirectory
 		&& a.paths.length === b.paths.length && a.paths.every((path, i) => path === b.paths[i]);
+	const isEmptyDraft = draft => !draft.enabled && !draft.filterDirectory && !draft.paths.length;
 
 	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles }) {
 		const by = id => document.getElementById(id);
@@ -45,12 +46,30 @@
 		const includeSystem = by("directorySystemInput"), more = by("directoryMoreBtn");
 		const enable = by("draftEnabled"), filter = by("draftDirectoryFilter"), input = by("draftPathInput");
 		const save = by("saveAppDraftBtn"), discard = by("discardDraftChangesBtn");
+		const removeManualUidBtn = by("removeManualUidBtn");
 		const errorNode = by("draftPathError");
 		const pathList = by("draftPathList"), appName = by("detailAppName");
+		const manualUidList = by("manualUidList"), manualUidInput = by("manualUidInput");
+		const manualUidError = by("manualUidError"), manualUidEmpty = by("manualUidEmpty");
+		const manualUidCount = by("manualUidCount");
+		const batchPathInput = by("batchPathInput"), batchPathError = by("batchPathError");
+		const batchPathList = by("batchPathList"), batchPathCount = by("batchPathCount");
+		const batchPathEmpty = by("batchPathEmpty"), batchExistingWrap = by("batchExistingPathsWrap");
+		const batchExisting = by("batchExistingPaths"), batchTargetSearch = by("batchTargetSearch");
+		const batchSystemInput = by("batchSystemInput"), batchTargetList = by("batchTargetList");
+		const batchTargetStatus = by("batchTargetStatus"), batchMore = by("batchMoreBtn");
+		const batchExtraUids = by("batchExtraUidsInput"), batchStatus = by("batchStatus");
+		const batchSelectedCount = by("batchSelectedCount"), batchWriteBtn = by("batchWriteDraftBtn");
+		const batchEnableTarget = by("batchEnableTarget"), batchFilterDir = by("batchFilterDir");
+		const batchAddOptions = by("batchAddOptions");
+
 		// Session-only drafts. Neither saving nor editing them calls the bridge.
 		const editing = new Map(), saved = new Map();
+		const manualSessionUids = new Set();
 		let state = "idle", entries = [], request = 0, limit = pageSize;
 		let current = null, selectedKey = null, previousScroll = 0, pathError = "";
+		let manualErrorText = "";
+		let batchPaths = [], batchSelected = new Set(), batchLimit = pageSize, batchErrorCode = "";
 		const applyState = by("profileApplyState");
 		const applyButton = by("applyProfilesBtn");
 		let stored = null;
@@ -117,6 +136,10 @@
 				stored = result.profiles;
 				for (const [key, value] of changes) {
 					if (saved.has(key) && equal(saved.get(key), value)) saved.delete(key);
+					if (codec.isUidKey(key) && !stored.has(key)) {
+						manualSessionUids.delete(key);
+						editing.delete(key);
+					}
 				}
 				for (const [key, value] of editing) {
 					if (!saved.has(key) && equal(value, previous.get(key) ?? emptyDraft()))
@@ -134,11 +157,46 @@
 				updateApplyButton();
 			}
 		}
+
 		const uidText = app => "UID " + (app.uid || t("未知"));
 		const draft = () => editing.get(selectedKey);
+		const findAppByUid = uid => entries.find(app => String(app.uid) === String(uid)) || null;
+		const makeUidEntry = uid => ({
+			isUid: true,
+			uid: String(uid),
+			pkg: "",
+			label: "UID " + uid,
+			system: false,
+		});
 
 		function hasDraft(key) {
 			return saved.has(key) || (stored !== null && editing.has(key) && !equal(editing.get(key), fromDisk(key)));
+		}
+
+		function manualUidKeys() {
+			const keys = new Set();
+			if (stored) {
+				for (const key of stored.keys()) if (codec.isUidKey(key)) keys.add(key);
+			}
+			for (const key of saved.keys()) if (codec.isUidKey(key)) keys.add(key);
+			for (const key of manualSessionUids) if (codec.isUidKey(key)) keys.add(key);
+			return [...keys].sort((a, b) => codec.uidFromKey(a) - codec.uidFromKey(b));
+		}
+
+		function manualUidSubtitle(uid) {
+			const user = Math.floor(uid / 100000);
+			const matched = findAppByUid(uid);
+			return matched
+				? t("用户 {0} · 对应 {1}", [user, matched.label || matched.pkg])
+				: t("用户 {0} · 手动黑名单 UID", [user]);
+		}
+
+		function badgeForKey(key) {
+			if (codec.isUidKey(key) && stored?.has(key) && saved.has(key) && isEmptyDraft(saved.get(key)))
+				return t("待删除");
+			if (hasDraft(key)) return t("有草稿");
+			if (stored?.has(key)) return t("模块已有规则");
+			return "";
 		}
 
 		function row(app) {
@@ -155,12 +213,59 @@
 			if (app.system) info.append(node("span", "hint", t("系统应用")));
 			const meta = node("span", "directoryMeta");
 			meta.append(node("span", "uid", uidText(app)));
-			if (hasDraft(key)) meta.append(node("span", "directoryBadge", t("有草稿")));
-			else if (stored?.has(key)) meta.append(node("span", "directoryBadge", t("模块已有规则")));
+			const badge = badgeForKey(key);
+			if (badge) meta.append(node("span", "directoryBadge", badge));
 			button.append(icon, info, meta);
 			button.addEventListener("click", () => showDetail(app));
 			li.append(button);
 			return li;
+		}
+
+		function uidRow(key) {
+			const uid = codec.uidFromKey(key);
+			const li = node("li");
+			const button = node("button", "directoryRow");
+			button.type = "button";
+			button.dataset.directoryKey = key;
+			const icon = node("span", "directoryIcon");
+			icon.setAttribute("aria-hidden", "true");
+			setIcon(icon, "");
+			const info = node("span", "directoryInfo");
+			const currentRule = lastSaved(key);
+			info.append(
+				node("strong", "", "UID " + uid),
+				node("span", "hint", manualUidSubtitle(uid)),
+			);
+			const meta = node("span", "directoryMeta");
+			meta.append(node("span", "uid", t("{0} 条路径", [currentRule.paths.length])));
+			const badge = badgeForKey(key);
+			if (badge) meta.append(node("span", "directoryBadge", badge));
+			button.append(icon, info, meta);
+			button.addEventListener("click", () => showDetail(makeUidEntry(uid)));
+			li.append(button);
+			return li;
+		}
+
+		function updateManualUidError() {
+			if (!manualUidInput || !manualUidError) return;
+			manualUidInput.setAttribute("aria-invalid", String(!!manualErrorText));
+			manualUidError.hidden = !manualErrorText;
+			manualUidError.textContent = manualErrorText;
+		}
+
+		function renderManualUids() {
+			if (!manualUidList) return;
+			const keys = manualUidKeys();
+			const fragment = document.createDocumentFragment();
+			for (const key of keys) fragment.append(uidRow(key));
+			manualUidList.replaceChildren(fragment);
+			manualUidList.hidden = !keys.length;
+			if (manualUidEmpty) manualUidEmpty.hidden = !!keys.length;
+			if (manualUidCount) {
+				manualUidCount.hidden = !keys.length;
+				manualUidCount.textContent = String(keys.length);
+			}
+			updateManualUidError();
 		}
 
 		function renderList() {
@@ -173,6 +278,7 @@
 			list.hidden = !shown.length;
 			more.hidden = shown.length === results.length;
 			by("refreshDirectoryBtn").disabled = state === "loading";
+			renderManualUids();
 			updateApplyButton();
 			if (state === "loading") status.textContent = t("正在加载应用...");
 			else if (state === "error") status.textContent = t("无法读取应用列表，请确认已在 KernelSU WebUI 中打开后重试。");
@@ -183,44 +289,69 @@
 			}
 		}
 
+		function entrySortRank(app) {
+			const rule = lastSaved(draftKey(app));
+			if (rule.enabled) return 0;
+			if (!isEmptyDraft(rule)) return 1;
+			return 2;
+		}
+
+		function sortEntries() {
+			entries.sort((a, b) => entrySortRank(a) - entrySortRank(b)
+				|| (a.label || a.pkg).localeCompare(b.label || b.pkg)
+				|| a.pkg.localeCompare(b.pkg));
+		}
+
 		async function refresh({ reloadStored = false } = {}) {
 			const token = ++request;
 			state = "loading";
 			limit = pageSize;
 			renderList();
+			renderBatchPanel();
 			try {
 				const [apps] = await Promise.all([readApps(includeSystem.checked), loadStoredRules({ force: reloadStored })]);
 				if (token !== request) return;
 				const unique = new Map(apps.map(app => [draftKey(app), app]));
-				entries = [...unique.values()].sort((a, b) => (a.label || a.pkg).localeCompare(b.label || b.pkg) || a.pkg.localeCompare(b.pkg));
+				entries = [...unique.values()];
+				sortEntries();
 				state = "ready";
 			} catch (_) {
 				if (token !== request) return;
 				state = "error";
 			}
 			renderList();
+			renderBatchPanel();
 		}
 
 		async function reloadStored() {
 			if (applying || (state === "idle" && stored === null)) return;
 			disarm();
 			await loadStoredRules({ force: true });
+			sortEntries();
 			renderList();
 			if (current) paintDetail();
+			renderBatchPanel();
+		}
+
+		function pathErrorMessage(code) {
+			return code === "duplicate" ? t("这条路径已经添加。")
+				: code === "invalid" ? t("请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。")
+				: code === "full" ? t("此草稿的路径数量已达上限。") : "";
 		}
 
 		function updatePathError() {
 			input.setAttribute("aria-invalid", String(!!pathError));
 			errorNode.hidden = !pathError;
-			errorNode.textContent = pathError === "duplicate" ? t("这条路径已经添加。")
-				: pathError === "invalid" ? t("请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。")
-				: pathError === "full" ? t("此草稿的路径数量已达上限。") : "";
+			errorNode.textContent = pathErrorMessage(pathError);
 		}
 
 		function paintDraft() {
 			const value = draft();
 			const dirty = !equal(value, lastSaved(selectedKey));
 			save.disabled = discard.disabled = !dirty;
+			if (removeManualUidBtn) {
+				removeManualUidBtn.hidden = !(current?.isUid && (stored?.has(selectedKey) || saved.has(selectedKey) || manualSessionUids.has(selectedKey)));
+			}
 			by("draftSaveState").textContent = dirty ? t("草稿有未保存的更改") : saved.has(selectedKey) ? t("已保存草稿（未应用）")
 				: stored?.has(selectedKey) ? t("模块已有规则") : "";
 		}
@@ -248,9 +379,16 @@
 		}
 
 		function paintDetail() {
-			appName.textContent = current.label || current.pkg;
-			by("detailAppPackage").textContent = current.pkg;
-			by("detailAppUid").textContent = uidText(current) + (current.system ? " · " + t("系统应用") : "");
+			if (current.isUid) {
+				const uid = Number(current.uid);
+				appName.textContent = "UID " + uid;
+				by("detailAppPackage").textContent = manualUidSubtitle(uid);
+				by("detailAppUid").textContent = t("普通应用 UID（{0}）", [uid]);
+			} else {
+				appName.textContent = current.label || current.pkg;
+				by("detailAppPackage").textContent = current.pkg;
+				by("detailAppUid").textContent = uidText(current) + (current.system ? " · " + t("系统应用") : "");
+			}
 			enable.checked = draft().enabled;
 			filter.checked = draft().filterDirectory;
 			updatePathError();
@@ -262,20 +400,299 @@
 			disarm();
 			previousScroll = document.scrollingElement?.scrollTop || 0;
 			current = app;
-			selectedKey = draftKey(app);
+			selectedKey = app.isUid ? codec.uidKey(app.uid) : draftKey(app);
 			if (!editing.has(selectedKey)) editing.set(selectedKey, copyDraft(lastSaved(selectedKey)));
 			input.value = "";
 			pathError = "";
-			setIcon(by("detailAppIcon"), app.pkg);
+			setIcon(by("detailAppIcon"), app.isUid ? "" : app.pkg);
 			paintDetail();
 			navigate("appDetail");
 			appName.focus({ preventScroll: true });
 		}
 
+		/* ---- Batch assign by path ---- */
+		function batchAction() {
+			const checked = document.querySelector('input[name="batchAction"]:checked');
+			return checked?.value === "remove" ? "remove" : "add";
+		}
+
+		function parseExtraUids(raw) {
+			const tokens = String(raw || "").split(/[\s,，;；]+/).map(s => s.trim()).filter(Boolean);
+			const uids = [];
+			const seen = new Set();
+			for (const tok of tokens) {
+				const uid = codec.validAppUid(tok);
+				if (uid === null) return { uids: [], invalid: tok };
+				if (!seen.has(uid)) {
+					seen.add(uid);
+					uids.push(uid);
+				}
+			}
+			return { uids, invalid: "" };
+		}
+
+		function collectExistingPaths() {
+			const paths = new Set();
+			const keys = new Set([...(stored ? stored.keys() : []), ...saved.keys()]);
+			for (const key of keys) {
+				for (const path of lastSaved(key).paths) paths.add(path);
+			}
+			return [...paths].sort();
+		}
+
+		function updateBatchPathError() {
+			if (!batchPathInput || !batchPathError) return;
+			batchPathInput.setAttribute("aria-invalid", String(!!batchErrorCode));
+			batchPathError.hidden = !batchErrorCode;
+			batchPathError.textContent = pathErrorMessage(batchErrorCode);
+		}
+
+		function updateBatchWriteButton() {
+			if (!batchWriteBtn) return;
+			const extra = parseExtraUids(batchExtraUids?.value || "");
+			const targetTotal = new Set([...batchSelected, ...extra.uids.map(codec.uidKey)]).size;
+			if (batchSelectedCount) batchSelectedCount.textContent = t("已选 {0} 个", [targetTotal]);
+			const hasPath = batchPaths.length > 0 || !!(batchPathInput && batchPathInput.value.trim());
+			const hasTarget = batchSelected.size > 0 || !!(batchExtraUids && batchExtraUids.value.trim());
+			batchWriteBtn.disabled = applying || !stored || !hasPath || !hasTarget;
+		}
+
+		function renderBatchExistingPaths() {
+			if (!batchExistingWrap || !batchExisting) return;
+			const existing = collectExistingPaths();
+			batchExistingWrap.hidden = !existing.length;
+			const fragment = document.createDocumentFragment();
+			for (const path of existing) {
+				const chip = node("button", "batchChip", path);
+				chip.type = "button";
+				const active = batchPaths.includes(path);
+				chip.setAttribute("aria-pressed", String(active));
+				chip.addEventListener("click", () => {
+					batchErrorCode = "";
+					const idx = batchPaths.indexOf(path);
+					if (idx >= 0) batchPaths.splice(idx, 1);
+					else if (batchPaths.length < codec.maxPaths) batchPaths.push(path);
+					else batchErrorCode = "full";
+					renderBatchPaths();
+					renderBatchTargets();
+				});
+				fragment.append(chip);
+			}
+			batchExisting.replaceChildren(fragment);
+		}
+
+		function renderBatchPaths() {
+			if (!batchPathList) return;
+			const fragment = document.createDocumentFragment();
+			batchPaths.forEach((path, index) => {
+				const li = node("li");
+				const remove = node("button", "textButton", t("删"));
+				remove.type = "button";
+				remove.setAttribute("aria-label", t("删除路径") + ": " + path);
+				remove.addEventListener("click", () => {
+					batchPaths.splice(index, 1);
+					renderBatchPaths();
+					renderBatchTargets();
+					(batchPathList.querySelectorAll("button")[index] || batchPathInput).focus();
+				});
+				li.append(node("code", "", path), remove);
+				fragment.append(li);
+			});
+			batchPathList.replaceChildren(fragment);
+			if (batchPathCount) batchPathCount.textContent = String(batchPaths.length);
+			if (batchPathEmpty) batchPathEmpty.hidden = !!batchPaths.length;
+			renderBatchExistingPaths();
+			updateBatchPathError();
+			updateBatchWriteButton();
+		}
+
+		function batchTargetCandidates() {
+			const query = (batchTargetSearch?.value || "").trim().toLowerCase();
+			const out = [];
+			for (const key of manualUidKeys()) {
+				const uid = codec.uidFromKey(key);
+				const subtitle = manualUidSubtitle(uid);
+				if (!query || String(uid).includes(query) || subtitle.toLowerCase().includes(query)) {
+					out.push({ key, isUid: true, uid: String(uid), label: "UID " + uid, subtitle, system: false });
+				}
+			}
+			if (state === "ready") {
+				for (const app of entries) {
+					const key = draftKey(app);
+					if (key.startsWith("?:")) continue;
+					if (!matches(app, query)) continue;
+					out.push({ key, isUid: false, uid: app.uid, label: app.label || app.pkg, subtitle: app.pkg, system: !!app.system });
+				}
+			}
+			return out;
+		}
+
+		function renderBatchTargets() {
+			if (!batchTargetList) return;
+			const all = batchTargetCandidates();
+			const shown = all.slice(0, batchLimit);
+			const fragment = document.createDocumentFragment();
+			for (const item of shown) {
+				const li = node("li");
+				const label = node("label", "batchTargetRow");
+				const cb = document.createElement("input");
+				cb.type = "checkbox";
+				cb.checked = batchSelected.has(item.key);
+				cb.dataset.batchKey = item.key;
+				cb.addEventListener("change", () => {
+					if (cb.checked) batchSelected.add(item.key);
+					else batchSelected.delete(item.key);
+					updateBatchWriteButton();
+				});
+				const info = node("span", "directoryInfo");
+				info.append(node("strong", "", item.label), node("span", "hint", item.subtitle));
+				if (item.system) info.append(node("span", "hint", t("系统应用")));
+				const meta = node("span", "directoryMeta");
+				meta.append(node("span", "uid", item.isUid ? t("手动 UID") : uidText(item)));
+				const existingPaths = lastSaved(item.key).paths;
+				if (batchPaths.length) {
+					const matchedCount = batchPaths.filter(p => existingPaths.includes(p)).length;
+					if (matchedCount === batchPaths.length) meta.append(node("span", "directoryBadge", t("已包含")));
+					else if (matchedCount > 0) meta.append(node("span", "directoryBadge", t("包含 {0}/{1}", [matchedCount, batchPaths.length])));
+				} else {
+					const badge = badgeForKey(item.key);
+					if (badge) meta.append(node("span", "directoryBadge", badge));
+				}
+				label.append(cb, info, meta);
+				li.append(label);
+				fragment.append(li);
+			}
+			batchTargetList.replaceChildren(fragment);
+			batchTargetList.hidden = !shown.length;
+			if (batchMore) batchMore.hidden = shown.length === all.length;
+			if (batchTargetStatus) {
+				if (state === "loading") batchTargetStatus.textContent = t("正在加载应用...");
+				else if (state === "error" && !all.length) batchTargetStatus.textContent = t("无法读取应用列表，请确认已在 KernelSU WebUI 中打开后重试。");
+				else if (!all.length) batchTargetStatus.textContent = t("没有匹配的目标");
+				else if (shown.length < all.length) batchTargetStatus.textContent = t("已显示 {0} 个，共匹配 {1} 个目标", [shown.length, all.length]);
+				else batchTargetStatus.textContent = t("共 {0} 个可选目标", [all.length]);
+			}
+			updateBatchWriteButton();
+		}
+
+		function renderBatchPanel() {
+			if (!batchPathList) return;
+			if (batchAddOptions) batchAddOptions.hidden = batchAction() !== "add";
+			renderBatchPaths();
+			renderBatchTargets();
+		}
+
+		function openBatchPanel() {
+			disarm();
+			previousScroll = document.scrollingElement?.scrollTop || 0;
+			batchPaths = [];
+			batchSelected = new Set();
+			batchLimit = pageSize;
+			batchErrorCode = "";
+			if (batchPathInput) batchPathInput.value = "";
+			if (batchExtraUids) batchExtraUids.value = "";
+			if (batchTargetSearch) batchTargetSearch.value = "";
+			if (batchStatus) batchStatus.textContent = "";
+			if (batchSystemInput) batchSystemInput.checked = includeSystem.checked;
+			const addRadio = document.querySelector('input[name="batchAction"][value="add"]');
+			if (addRadio) addRadio.checked = true;
+			if (batchEnableTarget) batchEnableTarget.checked = true;
+			if (batchFilterDir) batchFilterDir.checked = true;
+			if (state === "idle") void refresh();
+			renderBatchPanel();
+			navigate("batchPaths");
+			by("batchPathsTitle")?.focus({ preventScroll: true });
+		}
+
+		function commitBatchDrafts() {
+			if (!stored || applying) return;
+			batchStatus.textContent = "";
+			const paths = batchPaths.slice();
+			const pendingPath = batchPathInput ? batchPathInput.value.trim() : "";
+			if (pendingPath) {
+				if (!codec.validPath(pendingPath)) {
+					batchErrorCode = "invalid";
+					updateBatchPathError();
+					batchPathInput.focus();
+					return;
+				}
+				if (!paths.includes(pendingPath)) paths.push(pendingPath);
+			}
+			if (!paths.length) {
+				batchStatus.textContent = t("请先添加至少一条隐藏路径。");
+				return;
+			}
+			const extra = parseExtraUids(batchExtraUids?.value || "");
+			if (extra.invalid) {
+				batchStatus.textContent = t("无效的普通应用 UID：{0}（尾号须在 10000–19999）。", [extra.invalid]);
+				batchExtraUids?.focus();
+				return;
+			}
+			const targets = new Set([...batchSelected, ...extra.uids.map(codec.uidKey)]);
+			if (!targets.size) {
+				batchStatus.textContent = t("请至少选择一个应用或填写一个手动 UID。");
+				return;
+			}
+
+			const action = batchAction();
+			const enableTarget = !!batchEnableTarget?.checked;
+			const filterDir = !!batchFilterDir?.checked;
+			const proposed = new Map();
+			for (const key of targets) {
+				const next = copyDraft(lastSaved(key));
+				if (action === "add") {
+					for (const path of paths) {
+						if (!next.paths.includes(path)) next.paths.push(path);
+					}
+					if (next.paths.length > codec.maxPaths) {
+						batchStatus.textContent = t("单个目标的路径数超过 {0} 条上限，未写入草稿。", [codec.maxPaths]);
+						return;
+					}
+					if (enableTarget) next.enabled = true;
+					if (filterDir) next.filterDirectory = true;
+				} else {
+					next.paths = next.paths.filter(path => !paths.includes(path));
+				}
+				proposed.set(key, next);
+			}
+
+			// Verify combined active path count against the kernel limit before mutating saved drafts.
+			const mergedKeys = new Set([...stored.keys(), ...saved.keys(), ...proposed.keys()]);
+			let totalActive = 0;
+			for (const key of mergedKeys) {
+				const rule = proposed.get(key) ?? saved.get(key) ?? stored.get(key);
+				if (rule && rule.enabled) totalActive += rule.paths.length;
+			}
+			if (totalActive > codec.maxPaths) {
+				batchStatus.textContent = t("合并后启用的路径总数为 {0} 条，超过 {1} 条上限，未写入草稿。", [totalActive, codec.maxPaths]);
+				return;
+			}
+
+			disarm();
+			for (const uid of extra.uids) manualSessionUids.add(codec.uidKey(uid));
+			for (const [key, next] of proposed) {
+				editing.set(key, copyDraft(next));
+				if (equal(next, fromDisk(key))) saved.delete(key);
+				else saved.set(key, copyDraft(next));
+			}
+			navigate("apps");
+			renderList();
+			applyState.textContent = action === "add"
+				? t("已为 {0} 个目标写入 {1} 条路径草稿，点击「应用到模块」生效。", [targets.size, paths.length])
+				: t("已从 {0} 个目标移除 {1} 条路径草稿，点击「应用到模块」生效。", [targets.size, paths.length]);
+			document.scrollingElement?.scrollTo?.(0, previousScroll);
+		}
+
 		by("directoryBackBtn").addEventListener("click", () => {
 			navigate("apps");
-			const prev = [...list.querySelectorAll("button")].find(button => button.dataset.directoryKey === selectedKey);
+			const prev = [...document.querySelectorAll("#directoryList button, #manualUidList button")].find(button => button.dataset.directoryKey === selectedKey);
 			(prev || search).focus({ preventScroll: true });
+			document.scrollingElement?.scrollTo?.(0, previousScroll);
+		});
+		by("openBatchPathsBtn")?.addEventListener("click", openBatchPanel);
+		by("batchBackBtn")?.addEventListener("click", () => {
+			navigate("apps");
+			by("openBatchPathsBtn")?.focus({ preventScroll: true });
 			document.scrollingElement?.scrollTo?.(0, previousScroll);
 		});
 		applyButton.addEventListener("click", () => {
@@ -293,12 +710,35 @@
 			void applySavedDrafts();
 		});
 		search.addEventListener("input", () => { limit = pageSize; renderList(); });
-		includeSystem.addEventListener("change", () => void refresh());
+		includeSystem.addEventListener("change", () => {
+			if (batchSystemInput) batchSystemInput.checked = includeSystem.checked;
+			void refresh();
+		});
 		by("refreshDirectoryBtn").addEventListener("click", () => {
 			disarm();
 			void refresh({ reloadStored: true });
 		});
 		more.addEventListener("click", () => { limit += pageSize; renderList(); });
+
+		manualUidInput?.addEventListener("input", () => { manualErrorText = ""; updateManualUidError(); });
+		by("manualUidForm")?.addEventListener("submit", event => {
+			event.preventDefault();
+			const uid = codec.validAppUid(manualUidInput.value);
+			if (uid === null) {
+				manualErrorText = t("请输入有效的普通应用 UID（尾号 10000–19999，例如 10519 或 99910234）。");
+				updateManualUidError();
+				manualUidInput.focus();
+				return;
+			}
+			manualErrorText = "";
+			manualUidInput.value = "";
+			updateManualUidError();
+			const key = codec.uidKey(uid);
+			manualSessionUids.add(key);
+			renderManualUids();
+			showDetail(makeUidEntry(uid));
+		});
+
 		input.addEventListener("input", () => { pathError = ""; updatePathError(); });
 		enable.addEventListener("change", () => { if (current) { draft().enabled = enable.checked; paintDraft(); } });
 		filter.addEventListener("change", () => { if (current) { draft().filterDirectory = filter.checked; paintDraft(); } });
@@ -335,12 +775,73 @@
 			paintDetail();
 			enable.focus();
 		});
+		removeManualUidBtn?.addEventListener("click", () => {
+			if (!current?.isUid) return;
+			disarm();
+			if (stored?.has(selectedKey)) {
+				editing.set(selectedKey, emptyDraft());
+				saved.set(selectedKey, emptyDraft());
+			} else {
+				editing.delete(selectedKey);
+				saved.delete(selectedKey);
+				manualSessionUids.delete(selectedKey);
+			}
+			navigate("apps");
+			renderList();
+		});
+
+		batchPathInput?.addEventListener("input", () => {
+			batchErrorCode = "";
+			updateBatchPathError();
+			updateBatchWriteButton();
+		});
+		by("batchPathForm")?.addEventListener("submit", event => {
+			event.preventDefault();
+			const path = batchPathInput.value.trim();
+			if (!codec.validPath(path)) batchErrorCode = "invalid";
+			else if (batchPaths.includes(path)) batchErrorCode = "duplicate";
+			else if (batchPaths.length >= codec.maxPaths) batchErrorCode = "full";
+			else {
+				batchErrorCode = "";
+				batchPaths.push(path);
+				batchPathInput.value = "";
+				renderBatchPaths();
+				renderBatchTargets();
+			}
+			updateBatchPathError();
+			batchPathInput.focus();
+		});
+		for (const radio of document.querySelectorAll('input[name="batchAction"]')) {
+			radio.addEventListener("change", () => {
+				if (batchAddOptions) batchAddOptions.hidden = batchAction() !== "add";
+			});
+		}
+		batchTargetSearch?.addEventListener("input", () => { batchLimit = pageSize; renderBatchTargets(); });
+		batchSystemInput?.addEventListener("change", () => {
+			includeSystem.checked = batchSystemInput.checked;
+			void refresh();
+		});
+		batchExtraUids?.addEventListener("input", () => {
+			batchStatus.textContent = "";
+			updateBatchWriteButton();
+		});
+		by("batchSelectVisibleBtn")?.addEventListener("click", () => {
+			for (const item of batchTargetCandidates()) batchSelected.add(item.key);
+			renderBatchTargets();
+		});
+		by("batchClearTargetsBtn")?.addEventListener("click", () => {
+			batchSelected.clear();
+			if (batchExtraUids) batchExtraUids.value = "";
+			renderBatchTargets();
+		});
+		batchMore?.addEventListener("click", () => { batchLimit += pageSize; renderBatchTargets(); });
+		batchWriteBtn?.addEventListener("click", commitBatchDrafts);
 
 		updateApplyButton();
 		return {
 			showList() { if (state === "idle") void refresh(); else renderList(); },
 			reloadStored,
-			refreshText() { renderList(); if (current) paintDetail(); },
+			refreshText() { renderList(); if (current) paintDetail(); renderBatchPanel(); },
 		};
 	}
 
