@@ -338,46 +338,116 @@ test("explicit mode apply hydrates the saved selection only after a service rece
 	} finally { await settle(page); page.close(); }
 });
 
-test("blacklist switch migrates legacy rules inside the confirmed transaction and reports them", async () => {
+test("switching from global to blacklist skips pre-unload path stat and keeps modes decoupled", async () => {
 	const root = "/data/adb/pathmask/";
-	const conf = {};
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "boot_state"]: "state=loaded\nrule_mode=global\n",
+	};
 	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
-		if (command.includes("/parameters/scope_mode")) return { stdout: conf[root + "rule_mode.conf"] || "deny" };
+		if (command.includes("/parameters/scope_mode")) return { stdout: conf[root + "rule_mode.conf"] || "global" };
+		if (command.includes("/parameters/app_profiles")) return { stdout: conf[root + "rule_mode.conf"] === "deny" ? "1792000000 4" : "0 0" };
 		if (!command.includes('export PATHMASK_RULE_MODE_REQUEST="$mode"')) return undefined;
 		conf[root + "rule_mode.conf"] = "deny";
 		conf[root + "boot_state"] = "state=loaded\nrule_mode=deny\n";
 		return { stdout: [
 			"PATHMASK_RULE_MODE_OK deny",
-			"PATHMASK_APP_PROFILES_OK 1792000000 4",
 			"PATHMASK_RELOAD_OK active",
-			"PATHMASK_MIGRATION skip-uid 99999",
-			"PATHMASK_MIGRATION path /dev/cpuset/scene-daemon",
-			"PATHMASK_MIGRATION path /system_ext/app/SoterService",
-			"PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category",
-			"PATHMASK_MIGRATION app-new 0 com.chunqiunativecheck 2",
-			"PATHMASK_MIGRATION app-merged 0 luna.safe.luna 1",
-			"PATHMASK_MIGRATION app-merged 0 com.eltavine.duckdetector 0",
-			"PATHMASK_MIGRATION active 4",
 		].join("\n") };
 	} } }));
 	try {
-		page.$('#homePanel input[value="global"]').click();
 		page.$('#homePanel input[value="deny"]').click();
 		page.$("#applyRuleModeBtn").click();
-		await waitFor(page, () => page.$("#toast").textContent.includes("迁移到 2 个应用"), "migration summary");
-		const toast = page.$("#toast").textContent;
-		assert(toast.includes("2 条共享路径") && toast.includes("1 条动态或无效路径") && toast.includes("1 个无法解析的 UID"),
-			`summary names what moved and what was skipped: ${toast}`);
-		const change = page.stub.calls.find(command => command.includes("--migrate-rule-mode"));
-		assert(change, "the mode switch prepares a migration");
-		const at = needle => change.indexOf(needle);
-		assert(at("--migrate-rule-mode") < at("--check-app-profiles \"$staged\""), "the migrated candidate is checked");
-		assert(at("--check-app-profiles") < at("PATHMASK_APP_PROFILES_STAGE=\"$staged\""), "the trial loads the migrated candidate");
-		assert(at('grep -Fxq "PATHMASK_APP_PROFILES_OK $request $active"') < at('mv -f "$staged" "$live"'),
-			"the kernel receipt gates replacing app_profiles.conf");
-		assert(at('mv -f "$staged" "$live"') < at('mv "$stage" "$cfg"'), "rules are replaced before the mode");
-		assert(at('mv "$stage" "$cfg"') < at("--record-rule-mode-migration"), "the migration is recorded only after commit");
-		assert(change.includes("restore &&"), "a failed commit restores the previous rules before recovering");
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("已应用「黑名单」模式"), "switched to blacklist");
+		const change = page.stub.calls.find(command => command.includes("PATHMASK_RULE_MODE_REQUEST"));
+		assert(change.includes("--check-app-profiles --no-path-check '/data/adb/pathmask/app_profiles.conf'"),
+			"skips user-space [ -e ] before rmmod so global self-hiding cannot deadlock switching back to blacklist");
+		assert(!change.includes("--migrate-rule-mode") && !change.includes("PATHMASK_TARGET_PATHS_STAGE"),
+			"mode switching does not cross-copy or mutate other modes' files");
+		assert(change.indexOf('grep -Fxq "PATHMASK_RULE_MODE_OK $mode"') < change.indexOf('mv "$stage" "$cfg"'),
+			"receipt gates replacing rule_mode.conf");
+	} finally { await settle(page); page.close(); }
+});
+
+test("mode switch maps stderr sentinels even when bridge collapses exit codes to 1", async () => {
+	const root = "/data/adb/pathmask/";
+	let modeError = { errno: 1, stderr: "RULE_MODE_EMPTY_TARGETS\n" };
+	const conf = {
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=loaded\nrule_mode=deny\n",
+	};
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		if (command.includes("/parameters/app_profiles")) return { stdout: "1792000000 1" };
+		if (command.includes('export PATHMASK_RULE_MODE_REQUEST="$mode"')) return modeError;
+	} } }));
+	try {
+		page.$('#homePanel input[value="allow"]').click();
+		page.$("#applyRuleModeBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("尚未配置隐藏路径"),
+			"empty whitelist shows actionable guidance");
+
+		modeError = { errno: 1, stderr: "noisy dmesg line\nRULE_MODE_UNCONFIRMED\n" };
+		page.$("#toast").hidden = true;
+		page.$("#applyRuleModeBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("未能确认模式切换"),
+			"collapsed errno=1 still maps RULE_MODE_UNCONFIRMED cleanly");
+		assert(!page.$("#toast").textContent.includes("noisy dmesg"), "raw dmesg is never leaked into the toast");
+	} finally { await settle(page); page.close(); }
+});
+
+test("global and whitelist keep completely independent path lists and hide_dirents", async () => {
+	const root = "/data/adb/pathmask/";
+	const written = {};
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "boot_state"]: "state=loaded\nrule_mode=global\n",
+		[root + "global_target_path.conf"]: "/data/local/tmp/global-only",
+		[root + "global_hide_dirents.conf"]: "0",
+		[root + "allow_target_path.conf"]: "/data/local/tmp/allow-only",
+		[root + "allow_hide_dirents.conf"]: "1",
+	};
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		const m = / > '(\/data\/adb\/pathmask\/[^']+)'$/.exec(command);
+		if (m) {
+			written[m[1]] = command;
+			return { stdout: "" };
+		}
+	} } }));
+	try {
+		page.$("#dock-apps").click();
+		assertEqual(page.$$("#pathList .pathRowPath").map(i => i.value).join(","), "/data/local/tmp/global-only", "global reads its own path file");
+		assertEqual(page.$("#hideDirentsInput").checked, false, "global reads its own hide_dirents");
+		page.$("#pathList .pathRowPath").value = "/data/local/tmp/global-edited";
+
+		page.$("#dock-home").click();
+		page.$('#homePanel input[value="allow"]').click();
+		page.$("#dock-apps").click();
+		assertEqual(page.$$("#pathList .pathRowPath").map(i => i.value).join(","), "/data/local/tmp/allow-only", "whitelist keeps its own path file");
+		assertEqual(page.$("#hideDirentsInput").checked, true, "whitelist keeps its own hide_dirents");
+
+		page.$("#saveBtn").click();
+		await waitFor(page, () => !page.pm().busy, "whitelist save");
+		assert(written[root + "allow_target_path.conf"] && written[root + "allow_hide_dirents.conf"], "whitelist writes only allow_* files");
+		assert(!written[root + "global_target_path.conf"] && !written[root + "target_path.conf"], "whitelist save never touches global or legacy target files");
+	} finally { await settle(page); page.close(); }
+});
+
+test("empty mode path files render zero rows without injecting legacy defaults", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "global_target_path.conf"]: "",
+		[root + "allow_target_path.conf"]: "",
+		[root + "boot_state"]: "state=skipped-empty-targets\nrule_mode=global\n",
+	};
+	const page = await bootReady(await bootPage({ stub: { conf } }));
+	try {
+		page.$("#dock-apps").click();
+		assertEqual(page.$$("#pathList .pathRow").length, 0, "no pre-populated default paths in global mode");
+		assertEqual(page.$("#pathListEmpty").hidden, false, "empty state hint is shown");
+		page.$("#addPathBtn").click();
+		assertEqual(page.$$("#pathList .pathRow").length, 1, "add button creates a row");
+		assertEqual(page.$("#pathListEmpty").hidden, true, "empty state hint hides once a row exists");
 	} finally { await settle(page); page.close(); }
 });
 
@@ -512,8 +582,11 @@ test("the glass Dock reuses production pages and keeps the current settings subp
 		page.$("#dock-apps").click();
 		assert(page.$("#appsPanel").classList.contains("active"), "apps opens the installed-app directory");
 		assert(page.$(".actions").hidden, "directory cannot apply changes");
-		page.$("#openLegacyRulesBtn").click();
-		assert(page.$("#configPanel").classList.contains("active"), "legacy rules still open the existing configuration");
+		assert(!page.$("#openLegacyRulesBtn"), "legacy rules entry is removed from Settings");
+		page.$("#dock-home").click();
+		page.$('#homePanel input[name="scope"][value="global"]').click();
+		page.$("#dock-apps").click();
+		assert(page.$("#configPanel").classList.contains("active"), "global opens the shared path editor");
 		assert(!page.$(".actions").hidden, "editing keeps save and reload available");
 		page.$("#dock-settings").click();
 		assert(page.$("#generalPanel").classList.contains("active"), "settings opens general");
@@ -587,33 +660,68 @@ test("the installed app directory keeps per-app drafts isolated and never applie
 	}
 });
 
-test("blacklist omits backup and upgrade controls while keeping legacy settings", async () => {
+test("settings completely removes the legacy rules editor", async () => {
 	const page = await bootReady(await bootPage());
 	try {
-		const before = page.$$("#pathList .pathRowPath").map(field => field.value).join("\n");
 		page.$("#dock-apps").click();
 		await waitFor(page, () => page.$$(".directoryRow").length >= 2, "app directory without backup panel");
 		assert(!page.$('#appsPanel .directoryCompatibility, #previewLegacyMigrationBtn, #importAppDraftsBtn, #exportAppDraftsBtn'),
 			"blacklist does not mount any backup or upgrade controls");
 		assert(page.$("#directorySearch") && page.$("#applyProfilesBtn"), "search and applying drafts remain available");
 		page.$("#dock-settings").click();
-		page.$("#openLegacyRulesBtn").click();
-		assert(page.$("#configPanel").classList.contains("active"), "legacy rules remain in Settings");
-		assertEqual(page.$$("#pathList .pathRowPath").map(field => field.value).join("\n"), before, "saved legacy paths remain intact");
+		assert(!page.$("#openLegacyRulesBtn") && !page.$("#legacyRulesBar") && !page.$("#legacyRulesStatus"),
+			"legacy rules UI is fully retired");
 	} finally {
 		await settle(page);
 		page.close();
 	}
 });
 
-test("missing draft assets leave the legacy editor reachable", async () => {
+test("missing draft assets surface an error without reviving legacy rules", async () => {
 	const page = await bootReady(await bootPage({ withoutDraftCodec: true }));
 	try {
 		page.$("#dock-apps").click();
-		assert(page.$("#configPanel").classList.contains("active"), "old editor is the safe fallback");
-		assert(!page.$(".actions").hidden, "old controls remain available");
-		assertEqual(page.$("#dock-apps").getAttribute("aria-controls"), "configPanel", "navigation follows fallback panel");
+		assert(page.$("#appsPanel").classList.contains("active"), "stays on the per-app panel instead of legacy editor");
+		assert(page.$("#directoryStatus").textContent.includes("新版配置资源未能加载"), "explains missing assets");
+		assertEqual(page.$("#dock-apps").getAttribute("aria-controls"), "appsPanel", "navigation targets appsPanel");
 		assertEqual(page.thrown.length, 0, "optional assets did not cause any script error");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("home renders and dismisses the automatic v2 upgrade migration notice including capped apps", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+		[root + "v2_migration_report"]: [
+			"PATHMASK_MIGRATION path /dev/cpuset/scene-daemon",
+			"PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category",
+			"PATHMASK_MIGRATION app-new 0 com.chunqiunativecheck 1",
+			"PATHMASK_MIGRATION app-capped 0 luna.safe.luna 1",
+			"PATHMASK_MIGRATION active 1",
+		].join("\n"),
+	};
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		if (command.includes("/parameters/app_profiles")) return { stdout: "1792000000 1" };
+	} } }));
+	try {
+		assertEqual(page.$("#migrationNoticePanel").hidden, false, "migration banner is visible on Home");
+		assert(page.$("#migrationNoticeSummary").textContent.includes("1 条共享路径迁移到 1 个应用"), "shows migrated counts");
+		assert(page.$("#migrationNoticeSummary").textContent.includes("1 个应用因超过 256 条路径上限已停用保留"), "shows capped apps");
+		assert(page.$("#migrationNoticeDetail").textContent.includes("luna.safe.luna")
+			&& page.$("#migrationNoticeDetail").textContent.includes("scene_mode_category"), "lists capped app and dynamic path");
+
+		// Language switch translates the migration banner live.
+		page.$('.langOption[data-lang="en"]').click();
+		await sleep(20);
+		assert(page.$("#migrationNoticeSummary").textContent.includes("256-path limit"), "banner re-translates to English");
+
+		page.$("#dismissMigrationBtn").click();
+		await waitFor(page, () => page.$("#migrationNoticePanel").hidden === true, "banner hides after dismiss");
+		assert(page.stub.calls.some(c => c.includes("rm -f '/data/adb/pathmask/v2_migration_report'")), "dismiss removes the report file");
 	} finally {
 		await settle(page);
 		page.close();
@@ -695,11 +803,7 @@ test("migrated and refreshed profiles replace a previously cached empty director
 			onDisk = "app 0 com.chunqiunativecheck 1 1\npath /dev/cpuset/scene-daemon\n";
 			return { stdout: [
 				"PATHMASK_RULE_MODE_OK deny",
-				"PATHMASK_APP_PROFILES_OK 1792000000 1",
 				"PATHMASK_RELOAD_OK active",
-				"PATHMASK_MIGRATION path /dev/cpuset/scene-daemon",
-				"PATHMASK_MIGRATION app-new 0 com.chunqiunativecheck 1",
-				"PATHMASK_MIGRATION active 1",
 			].join("\n") };
 		}
 	} } }));
@@ -714,7 +818,7 @@ test("migrated and refreshed profiles replace a previously cached empty director
 
 		page.$("#dock-home").click();
 		page.$("#applyRuleModeBtn").click();
-		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("迁移到 1 个应用"), "mode migration finished");
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("已应用「黑名单」模式"), "mode switch finished");
 
 		page.$("#dock-apps").click();
 		const migratedRow = page.$(".directoryRow[data-directory-key='0:com.chunqiunativecheck']");
@@ -818,8 +922,10 @@ test("app list uses the native package API and shows app labels", async () => {
 		page.$("#loadAppsBtn").click();
 		await waitFor(page, () => page.$$("#appList .appRow").length > 0, "app rows");
 		assertEqual(page.$$("#appList .appRow").length, 3, "listPackages('user') returns the three user apps");
-		const labels = page.$$("#appList .pkgLabel").map((n) => n.textContent);
+		const labels = page.$$("#appList .pkgName").map((n) => n.textContent);
 		assert(labels.includes("Duck Detector"), `app labels should be rendered, got: ${labels.join(", ")}`);
+		const pkgs = page.$$("#appList .pkgLabel").map((n) => n.textContent);
+		assert(pkgs.includes("com.eltavine.duckdetector"), `package names should be rendered as sublabels, got: ${pkgs.join(", ")}`);
 		assert(!page.stub.calls.some((c) => c.startsWith("pm list packages")),
 			"the native package API should make the pm subprocess unnecessary");
 		assert(page.$("#appListCount").textContent.includes("3"), "result count is announced");
@@ -1056,7 +1162,7 @@ test("hide_dirents shows what service.sh will load the kernel with", async () =>
 		["1", true], ["", true], ["off", true], ["OFF", true], ["n", true], ["NO", true],
 	];
 	const page = await bootReady(await bootPage({
-		stub: { conf: { "/data/adb/pathmask/hide_dirents.conf": "off" } },
+		stub: { conf: { "/data/adb/pathmask/rule_mode.conf": "global", "/data/adb/pathmask/global_hide_dirents.conf": "off" } },
 	}));
 	try {
 		const { parseHideDirents } = page.pm();
@@ -1070,7 +1176,7 @@ test("hide_dirents shows what service.sh will load the kernel with", async () =>
 		page.close();
 	}
 	const offPage = await bootReady(await bootPage({
-		stub: { conf: { "/data/adb/pathmask/hide_dirents.conf": "no" } },
+		stub: { conf: { "/data/adb/pathmask/rule_mode.conf": "global", "/data/adb/pathmask/global_hide_dirents.conf": "no" } },
 	}));
 	try {
 		assertEqual(offPage.$("#hideDirentsInput").checked, false, "'no' is off in service.sh and in the toggle");

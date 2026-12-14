@@ -22,6 +22,18 @@ const CONF = {
 		"dir:/dev/???/scene_mode_category",
 		"/system_ext/app/SoterService",
 	].join("\n"),
+	"/data/adb/pathmask/global_target_path.conf": [
+		"/dev/cpuset/scene-daemon",
+		"dir:/dev/???/scene_mode_category",
+		"/system_ext/app/SoterService",
+	].join("\n"),
+	"/data/adb/pathmask/global_hide_dirents.conf": "1",
+	"/data/adb/pathmask/allow_target_path.conf": [
+		"/dev/cpuset/scene-daemon",
+		"dir:/dev/???/scene_mode_category",
+		"/system_ext/app/SoterService",
+	].join("\n"),
+	"/data/adb/pathmask/allow_hide_dirents.conf": "1",
 	"/data/adb/pathmask/scope_mode.conf": "deny",
 	"/data/adb/pathmask/hide_dirents.conf": "1",
 	"/data/adb/pathmask/deny_packages.conf": [

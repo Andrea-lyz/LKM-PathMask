@@ -55,18 +55,6 @@ const RELOAD_LOCK = `${CONFIGDIR}/.profile-apply-lock`;
 const LEGACY_CONFIGDIR = "/data/adb/nohello";
 const LOG_PAGE_LINES = 80;
 
-const DEFAULT_TARGET_PATHS = [
-	"/dev/cpuset/scene-daemon",
-	"dir:/dev/???/scene_mode_category",
-	"/system_ext/app/SoterService",
-];
-
-const DEFAULT_DENY_PACKAGES = [
-	"com.chunqiunativecheck",
-	"com.eltavine.duckdetector",
-	"luna.safe.luna",
-];
-
 // Recommended subset of __arm64_sys_* fallback hooks. faccessat is
 // intentionally excluded: bisect data on real devices showed Holmes
 // "Abnormal Environment 04" trips iff faccessat is hooked, regardless
@@ -100,9 +88,11 @@ const SCENE_BACKGROUND_STATES = new Set(["late-watching", "late-found-pending", 
 const files = {
 	targets: `${CONFIGDIR}/target_path.conf`,
 	hideDirents: `${CONFIGDIR}/hide_dirents.conf`,
+	globalTargets: `${CONFIGDIR}/global_target_path.conf`,
+	globalHideDirents: `${CONFIGDIR}/global_hide_dirents.conf`,
+	allowTargets: `${CONFIGDIR}/allow_target_path.conf`,
+	allowHideDirents: `${CONFIGDIR}/allow_hide_dirents.conf`,
 	scope: `${CONFIGDIR}/scope_mode.conf`,
-	denyPackages: `${CONFIGDIR}/deny_packages.conf`,
-	denyUids: `${CONFIGDIR}/deny_uids.conf`,
 	allowPackages: `${CONFIGDIR}/allow_packages.conf`,
 	allowUids: `${CONFIGDIR}/allow_uids.conf`,
 	allowSystemUids: `${CONFIGDIR}/allow_system_uids.conf`,
@@ -123,15 +113,17 @@ const files = {
 	writeOpPolicy: `${CONFIGDIR}/write_op_policy.conf`,
 	appProfiles: `${CONFIGDIR}/app_profiles.conf`,
 	ruleMode: `${CONFIGDIR}/rule_mode.conf`,
+	migrationReport: `${CONFIGDIR}/v2_migration_report`,
 };
 
 let apps = [];
 let ruleScopeDraft = "";
-let legacyAppLoad;
-let packageSelections = { deny: new Set(), allow: new Set() };
-let selectedPackages = packageSelections.deny;
-let uidTexts = { deny: "", allow: "" };
-let activeListMode = "deny";
+let allowAppLoad;
+let selectedPackages = new Set();
+let allowUidText = "";
+let modePaths = { global: [], allow: [] };
+let modeHideDirents = { global: true, allow: true };
+let activeSharedMode = "global";
 let busy = false;
 let lastSnapshot = {};
 let logPages = { status: [], config: [], kernel: [], script: [] };
@@ -195,18 +187,18 @@ const EN_TEXT = {
 	"逐应用规则": "Per-app rules",
 	"内核当前确认 {0} 条逐应用路径。": "The kernel currently confirms {0} per-app paths.",
 	"逐应用规则尚未收到内核确认。": "Per-app rules have not been confirmed by the kernel.",
-	"返回配置": "Back to configuration",
 	"高级 UID 选项": "Advanced UID options",
-	"这里保留原有规则供查看和编辑，不会转换成逐应用配置。": "Existing rules can be viewed and edited here. They are not converted to per-app profiles.",
+	"已自动迁移旧版规则": "Legacy rules migrated",
+	"知道了": "Dismiss",
 	"先在主页应用黑名单模式，再应用逐应用草稿。": "Apply Blacklist mode on Home before applying per-app drafts.",
 	"开关只编辑手动白名单；运行中豁免状态另行显示（也可能来自高级 UID 或共享 UID）。": "Switches edit the manual whitelist. Active exemptions, which can also come from UID options or shared UIDs, are shown separately.",
 	"将 {0} 手动加入白名单": "Add {0} to the manual whitelist",
 	"共享路径：运行中已豁免": "Shared paths: currently exempt",
 	"共享路径：运行中未豁免": "Shared paths: currently not exempt",
-	"全局使用共享路径；配置页不需要选择应用。": "Global uses shared paths and does not require app selection.",
-	"黑名单只使用各应用保存的路径，不使用旧版共享路径。": "Blacklist uses each app’s saved paths, not the old shared paths.",
-	"白名单使用共享路径，打开开关的应用豁免。": "Whitelist uses shared paths and exempts apps with their switch on.",
-	"当前保留旧版执行方式。应用所选模式前，请先在配置页保存所需规则。": "Existing behavior is preserved. Save the desired rules on the Configuration page before applying the selected mode.",
+	"全局使用独立路径配置；配置页不需要选择应用。": "Global uses its own independent path list and does not require app selection.",
+	"黑名单只使用各应用独立的隐藏路径配置。": "Blacklist uses each app’s own independent hidden path list.",
+	"白名单使用独立路径配置，打开开关的应用豁免。": "Whitelist uses its own independent path list and exempts apps with their switch on.",
+	"等待重启完成旧版规则迁移，或点击「应用所选模式」立即生效。": "Reboot to finish migrating legacy rules, or apply a mode now.",
 	"已选「{0}」，尚未应用。请先保存对应规则。": "Selected “{0}”, not yet applied. Save its rules first.",
 	"已保存模式：{0}。": "Saved mode: {0}.",
 	"模式已保存，但当前未确认加载。": "Mode saved, but activation has not been confirmed.",
@@ -215,13 +207,14 @@ const EN_TEXT = {
 	"已应用「{0}」模式。": "Applied “{0}” mode.",
 	"未能确认模式切换；保留已保存模式。": "Mode change could not be confirmed. The saved mode was not changed.",
 	"模式切换失败，上一模式的运行状态也未确认。": "Mode change failed, and the prior runtime mode could not be confirmed.",
+	"「{0}」模式尚未配置隐藏路径，请先到「配置」页添加并保存。": "No hidden paths are configured for “{0}” mode yet. Add and save paths on the Configuration page first.",
+	"当前模式还没有配置隐藏路径，点击右上角「添加」新增。": "No hidden paths configured for this mode yet. Tap \"Add\" above to add one.",
 	"新版配置资源不可用，当前模式未更改。": "The new configuration resources are unavailable. The current mode was not changed.",
-	"无法迁移旧版规则，当前模式未更改：{0}": "Could not migrate the previous rules. The current mode was not changed: {0}",
+	"新版配置资源未能加载，请重新安装模块包。": "Per-app configuration assets failed to load. Reinstall the module package.",
 	"已将旧版黑名单的 {0} 条共享路径迁移到 {1} 个应用。": "Migrated {0} shared path(s) of the old blacklist to {1} app(s).",
 	"旧版黑名单没有可迁移的路径，未创建应用配置。": "The old blacklist has no paths to migrate; no app settings were created.",
 	"{0} 个已停用的应用配置保持停用。": "{0} disabled app setting(s) stay disabled.",
-	"已将 {0} 条逐应用路径加入共享路径。": "Added {0} per-app path(s) to the shared paths.",
-	"逐应用配置无效，未合并其路径。": "Per-app settings are invalid; their paths were not merged.",
+	"{0} 个应用因超过 256 条路径上限已停用保留，可在配置页调整。": "{0} app(s) were saved disabled due to the 256-path limit and can be adjusted in Configuration.",
 	"{0} 条动态或无效路径": "{0} dynamic or invalid path(s)",
 	"{0} 条当前不存在的路径": "{0} path(s) that do not exist now",
 	"{0} 个未安装或无法解析的应用": "{0} app(s) not installed or not resolvable",
@@ -232,6 +225,9 @@ const EN_TEXT = {
 	"不存在的路径：{0}": "Missing paths: {0}",
 	"未迁移的应用：{0}": "Apps not migrated: {0}",
 	"未解析的 UID：{0}": "Unresolved UIDs: {0}",
+	"已停用保留的应用：{0}": "Apps saved disabled: {0}",
+	"升级迁移失败": "Upgrade migration failed",
+	"service.sh 未能自动迁移旧版规则，请重启或点击「应用所选模式」重试。{0}": "service.sh could not auto-migrate legacy rules. Reboot or tap \"Apply selected mode\" to retry.{0}",
 	"请先在主页应用所选模式。": "Apply the selected mode on Home first.",
 	"已保存配置；切换模式请返回主页。": "Configuration saved. Return to Home to change the active mode.",
 	"无法读取已安装应用，可点击加载重试。": "Could not read installed apps. Use Load to retry.",
@@ -250,7 +246,6 @@ const EN_TEXT = {
 	"无法创建规则暂存文件。": "Unable to create a staging file for the profiles.",
 	"没有收到内核生效确认。": "No confirmation was received from the kernel.",
 	"请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。": "Enter a non-root absolute path of at most 255 bytes without commas or semicolons.",
-	"旧版规则": "Legacy rules",
 	"应用草稿前会合并模块已有规则，保留没有修改的应用。": "Applying drafts merges them with the module configuration, preserving other apps.",
 	"搜索名称、包名或 UID": "Search by name, package, or UID",
 	"包含系统应用": "Include system apps",
@@ -363,8 +358,6 @@ const EN_TEXT = {
 	"应用白名单": "App allowlist",
 	"应用黑名单": "App denylist",
 	"应用列表": "App list",
-	"黑名单模式：勾选的应用会看不到隐藏路径。":
-		"Denylist mode: checked apps cannot see the hidden paths.",
 	"全局模式：所有应用都会看不到隐藏路径，应用列表不会参与判断。":
 		"Global mode: every app loses sight of the hidden paths; the app list is not consulted.",
 
@@ -1038,6 +1031,7 @@ function refreshRenderedText() {
 	const hasSnapshot = !!lastSnapshot && Object.keys(lastSnapshot).length > 0;
 	updateScopeCopy(ruleEditorScope());
 	updateRuleModeView();
+	renderMigrationNotice(lastSnapshot);
 	if (hasSnapshot) {
 		updateSummary(lastSnapshot);
 		renderProcguard(lastSnapshot);
@@ -1355,7 +1349,7 @@ function currentScope() {
 }
 
 function ruleEditorScope() {
-	return activePage === "legacy" ? normalizeScope(lastSnapshot.scopeText) : currentScope();
+	return currentScope();
 }
 
 function scopeLabel(scope) {
@@ -1367,29 +1361,53 @@ function scopeLabel(scope) {
 
 function updateScopeCopy(scope) {
 	const normal = normalizeScope(scope);
-	setText("#packagePanelTitle", normal === "allow" ? t("应用白名单") : normal === "deny" ? t("应用黑名单") : t("应用列表"));
+	setText("#packagePanelTitle", normal === "allow" ? t("应用白名单") : t("应用列表"));
 	setText("#scopeListHint", normal === "allow"
 		? t("开关只编辑手动白名单；运行中豁免状态另行显示（也可能来自高级 UID 或共享 UID）。")
-		: normal === "deny"
-			? t("黑名单模式：勾选的应用会看不到隐藏路径。")
-			: t("全局模式：所有应用都会看不到隐藏路径，应用列表不会参与判断。"));
+		: t("全局模式：所有应用都会看不到隐藏路径，应用列表不会参与判断。"));
 	updateAllowSystemUidsState(normal);
+}
+
+function renderMigrationNotice(snapshot = lastSnapshot) {
+	const panel = $("#migrationNoticePanel");
+	if (!panel) return;
+	const raw = (snapshot.migrationReportText || "").trim();
+	if (!raw) {
+		panel.hidden = true;
+		return;
+	}
+	const summary = migrationSummary(raw);
+	if (!summary.text && !summary.detail) {
+		panel.hidden = true;
+		return;
+	}
+	setText("#migrationNoticeSummary", summary.text || summary.detail);
+	const detailNode = $("#migrationNoticeDetail");
+	if (detailNode) {
+		detailNode.hidden = !summary.detail || !summary.text;
+		detailNode.textContent = summary.detail || "";
+	}
+	panel.hidden = false;
+}
+
+async function dismissMigrationNotice() {
+	await execShell(`rm -f ${shellQuote(files.migrationReport)} 2>/dev/null || true`);
+	lastSnapshot.migrationReportText = "";
+	renderMigrationNotice(lastSnapshot);
 }
 
 function updateRuleModeView() {
 	const choice = currentScope();
 	const editor = ruleEditorScope();
 	const saved = savedRuleMode();
-	const legacy = activePage === "legacy";
-	$("#legacyRulesBar").hidden = $("#legacyRulesStatus").hidden = !legacy;
 	$("#scopeAppPanel").hidden = $("#scopeUidPanel").hidden = editor === "global";
-	setText("#ruleModeHint", choice === "global" ? t("全局使用共享路径；配置页不需要选择应用。")
-		: choice === "allow" ? t("白名单使用共享路径，打开开关的应用豁免。")
-			: t("黑名单只使用各应用保存的路径，不使用旧版共享路径。"));
+	setText("#ruleModeHint", choice === "global" ? t("全局使用独立路径配置；配置页不需要选择应用。")
+		: choice === "allow" ? t("白名单使用独立路径配置，打开开关的应用豁免。")
+			: t("黑名单只使用各应用独立的隐藏路径配置。"));
 	const boot = lastSnapshot.bootState;
 	let status;
 	if (!saved && (lastSnapshot.ruleModeText || boot?.state === "failed-rule-mode")) status = t("模式文件无效，重新应用一个模式可修复。");
-	else if (!saved) status = t("当前保留旧版执行方式。应用所选模式前，请先在配置页保存所需规则。");
+	else if (!saved) status = t("等待重启完成旧版规则迁移，或点击「应用所选模式」立即生效。");
 	else if (choice !== saved) status = t("已选「{0}」，尚未应用。请先保存对应规则。", [scopeLabel(choice)]);
 	else if (emptyBlacklist())
 		status = t("没有启用的应用路径，黑名单不会对任何应用生效。");
@@ -1398,34 +1416,41 @@ function updateRuleModeView() {
 	else status = t("已保存模式：{0}。", [scopeLabel(saved)]);
 	setText("#ruleModeStatus", status);
 	$("#applyRuleModeBtn").disabled = busy || !lastSnapshot.koInfo;
-	$("#dock-apps").setAttribute("aria-controls", choice === "deny" && appDirectory ? "appsPanel" : "configPanel");
+	$("#dock-apps").setAttribute("aria-controls", choice === "deny" ? "appsPanel" : "configPanel");
+	if (!appDirectory) setText("#directoryStatus", t("新版配置资源未能加载，请重新安装模块包。"));
 }
 
-function listModeForScope(scope) {
-	return normalizeScope(scope) === "allow" ? "allow" : "deny";
+function sharedModeKey(scope) {
+	return normalizeScope(scope) === "allow" ? "allow" : "global";
+}
+
+function syncActiveSharedEditor() {
+	if (!pathList) return;
+	modePaths[activeSharedMode] = collectPaths();
+	const hideInput = $("#hideDirentsInput");
+	if (hideInput) modeHideDirents[activeSharedMode] = hideInput.checked;
+}
+
+function loadSharedEditor(scope, options = {}) {
+	if (options.syncCurrent !== false) syncActiveSharedEditor();
+	activeSharedMode = sharedModeKey(scope);
+	renderPaths(modePaths[activeSharedMode] || []);
+	const hideInput = $("#hideDirentsInput");
+	if (hideInput) hideInput.checked = modeHideDirents[activeSharedMode] !== false;
 }
 
 function syncActiveUidText() {
 	const input = $("#denyUidsInput");
-	if (input) uidTexts[activeListMode] = input.value;
-}
-
-function setActiveScopeList(scope, options = {}) {
-	if (options.syncCurrent !== false) syncActiveUidText();
-	activeListMode = listModeForScope(scope);
-	if (!packageSelections[activeListMode]) packageSelections[activeListMode] = new Set();
-	selectedPackages = packageSelections[activeListMode];
-	const input = $("#denyUidsInput");
-	if (input) input.value = linesFromText(uidTexts[activeListMode] || "").join("\n");
+	if (input) allowUidText = input.value;
 }
 
 function activeDirectUids() {
 	syncActiveUidText();
-	return linesFromText(uidTexts[listModeForScope(ruleEditorScope())] || "");
+	return linesFromText(allowUidText || "");
 }
 
-function sortedPackageList(mode) {
-	return [...(packageSelections[mode] || new Set())].sort();
+function sortedAllowPackages() {
+	return [...selectedPackages].sort();
 }
 
 // Mirror service.sh's accept-list for boolean *.conf files. The kernel
@@ -1559,10 +1584,18 @@ function setText(selector, value) {
 	if (node) node.textContent = value;
 }
 
+function updatePathListEmptyState() {
+	const empty = $("#pathListEmpty");
+	const header = $(".pathRowHeader");
+	const hasRows = pathList && pathList.children.length > 0;
+	if (empty) empty.hidden = hasRows;
+	if (header) header.hidden = !hasRows;
+}
+
 function renderPaths(paths) {
 	pathList.textContent = "";
-	const list = paths.length ? paths : DEFAULT_TARGET_PATHS;
-	for (const path of list) addPathRow(path);
+	for (const path of paths) addPathRow(path);
+	updatePathListEmptyState();
 }
 
 
@@ -1639,11 +1672,15 @@ function addPathRow(value = "", options = {}) {
 	const remove = document.createElement("button");
 	remove.type = "button";
 	remove.className = "textButton";
-	remove.addEventListener("click", () => row.remove());
+	remove.addEventListener("click", () => {
+		row.remove();
+		updatePathListEmptyState();
+	});
 
 	row.append(input, groupField, dirToggle, remove);
 	applyPathRowText(row);
 	pathList.append(row);
+	updatePathListEmptyState();
 	/*
 	 * Opt-in rather than the default. 添加 wants the caret waiting in the
 	 * new empty field, but renderPaths() rebuilds every row from disk on
@@ -1729,17 +1766,13 @@ function appMatchesQuery(app, query) {
 
 function buildAppRow(app, exemptions) {
 	const row = document.createElement("label");
-	row.className = selectedPackages.has(app.pkg) ? "appRow selected" : "appRow";
-	const allow = activeListMode === "allow";
-	if (allow) row.classList.add("allowAppRow", "switchRow");
+	row.className = selectedPackages.has(app.pkg) ? "appRow allowAppRow switchRow selected" : "appRow allowAppRow switchRow";
 
 	const checkbox = document.createElement("input");
 	checkbox.type = "checkbox";
 	checkbox.checked = selectedPackages.has(app.pkg);
-	if (allow) {
-		checkbox.setAttribute("role", "switch");
-		checkbox.setAttribute("aria-label", t("将 {0} 手动加入白名单", [app.label || app.pkg]));
-	}
+	checkbox.setAttribute("role", "switch");
+	checkbox.setAttribute("aria-label", t("将 {0} 手动加入白名单", [app.label || app.pkg]));
 	checkbox.addEventListener("change", () => {
 		if (checkbox.checked) selectedPackages.add(app.pkg);
 		else selectedPackages.delete(app.pkg);
@@ -1757,36 +1790,30 @@ function buildAppRow(app, exemptions) {
 	text.className = "pkg";
 	const name = document.createElement("span");
 	name.className = "pkgName";
-	name.textContent = app.pkg;
+	name.textContent = app.label || app.pkg;
 	text.append(name);
 	if (app.label && app.label !== app.pkg) {
 		const label = document.createElement("small");
 		label.className = "pkgLabel";
-		label.textContent = app.label;
+		label.textContent = app.pkg;
 		text.append(label);
 	}
 
 	const uid = document.createElement("div");
 	uid.className = "uid";
 	uid.textContent = app.uid;
-
-	if (allow) {
-		name.textContent = app.label || app.pkg;
-		const description = text.querySelector(".pkgLabel");
-		if (description) description.textContent = app.pkg;
-		text.append(uid);
-		if (exemptions && /^\d+$/.test(app.uid)) {
-			const effective = document.createElement("span");
-			effective.className = "pkgLabel runtimeExemption";
-			effective.textContent = exemptions.has(app.uid) ? t("共享路径：运行中已豁免") : t("共享路径：运行中未豁免");
-			text.append(effective);
-		}
-		const icon = document.createElement("span");
-		icon.className = "directoryIcon";
-		icon.setAttribute("aria-hidden", "true");
-		window.PathMaskAppDirectory?.setIcon?.(icon, app.pkg);
-		row.append(icon, text, checkbox);
-	} else row.append(checkbox, text, uid);
+	text.append(uid);
+	if (exemptions && /^\d+$/.test(app.uid)) {
+		const effective = document.createElement("span");
+		effective.className = "pkgLabel runtimeExemption";
+		effective.textContent = exemptions.has(app.uid) ? t("共享路径：运行中已豁免") : t("共享路径：运行中未豁免");
+		text.append(effective);
+	}
+	const icon = document.createElement("span");
+	icon.className = "directoryIcon";
+	icon.setAttribute("aria-hidden", "true");
+	window.PathMaskAppDirectory?.setIcon?.(icon, app.pkg);
+	row.append(icon, text, checkbox);
 	return row;
 }
 
@@ -1812,7 +1839,7 @@ function renderApps() {
 	// a loop makes the engine re-run layout for each row.
 	const fragment = document.createDocumentFragment();
 	const runningUids = (lastSnapshot.sysDenyUids || "").trim();
-	const exemptions = activeListMode === "allow" && runningRuleScope() === "allow" && /^\d+(,\d+)*$/.test(runningUids)
+	const exemptions = runningRuleScope() === "allow" && /^\d+(,\d+)*$/.test(runningUids)
 		? new Set(runningUids.split(",")) : null;
 	for (const app of shown) fragment.append(buildAppRow(app, exemptions));
 
@@ -1943,7 +1970,7 @@ function updateSummary(snapshot) {
 	const legacyLoaded = snapshot.legacyModuleText?.trim();
 	const managed = savedRuleMode(snapshot);
 	const scope = runningRuleScope(snapshot) || configuredRuleScope(snapshot);
-	const configuredTargetCount = linesFromText(snapshot.targetText || "").length || DEFAULT_TARGET_PATHS.length;
+	const configuredTargetCount = linesFromText(snapshot.targetText || "").length;
 	const resolvedTargetCount = Number.parseInt((snapshot.sysResolvedCount || "").trim(), 10);
 	const runtimeAutoCount = linesFromText(snapshot.sceneDebugfsPathsText || "").length;
 	const targetCount = loaded && Number.isFinite(resolvedTargetCount)
@@ -2017,9 +2044,8 @@ function updateHealthList() {
 	const scope = configuredRuleScope(snapshot);
 	const intentionalEmpty = emptyBlacklist(snapshot);
 	const targets = collectPaths();
-	const listScope = listModeForScope(scope);
-	const selected = [...packageSelections[listScope]];
-	const directUids = linesFromText(uidTexts[listScope] || "");
+	const selected = scope === "allow" ? [...selectedPackages] : [];
+	const directUids = scope === "allow" ? linesFromText(allowUidText || "") : [];
 	const allowSystemUids = scope === "allow" ? collectAllowSystemUids() : [];
 	const sysUids = linesFromText((snapshot.sysDenyUids || "").replace(/,/g, "\n"));
 	const loadFailCount = Number.parseInt(firstLine(snapshot.loadFailCountText), 10) || 0;
@@ -2743,7 +2769,7 @@ true
  * actual problem is "the .ko isn't on disk".
  */
 function computeVerdict(facts) {
-	if (["failed-app-profiles", "failed-rule-mode"].includes(facts.bootStateName)) {
+	if (["failed-app-profiles", "failed-rule-mode", "failed-upgrade-migration"].includes(facts.bootStateName)) {
 		return { level: FACT_BAD, headline: t(`service.sh 报告 {0}`, [facts.bootStateName]),
 			suggestions: [t(`详情：{0}`, [facts.bootStateDetail || t("无")])] };
 	}
@@ -3497,16 +3523,19 @@ async function setProcguardEnabled(enable) {
 }
 
 async function refreshConfig() {
-	const targetText = await readFile(files.targets);
-	const hideText = await readFile(files.hideDirents);
+	const legacyTargetText = await readFile(files.targets);
+	const legacyHideText = await readFile(files.hideDirents);
+	const globalTargetTextRaw = await readFile(files.globalTargets);
+	const globalHideTextRaw = await readFile(files.globalHideDirents);
+	const allowTargetTextRaw = await readFile(files.allowTargets);
+	const allowHideTextRaw = await readFile(files.allowHideDirents);
 	const scopeText = await readFile(files.scope);
 	const ruleModeText = await readFile(files.ruleMode);
+	const migrationReportText = await readFile(files.migrationReport);
 	const sysAppProfiles = savedRuleMode({ ruleModeText }) === "deny"
 		? await safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_profiles 2>/dev/null || true`) : "";
-	const denyPkgText = await readFile(files.denyPackages);
 	const allowPkgText = await readFile(files.allowPackages);
-	const denyUidText = await readFile(files.denyUids);
-	const allowUidText = await readFile(files.allowUids);
+	const allowUidTextRaw = await readFile(files.allowUids);
 	const allowSystemUidText = await readFileOrDefault(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS);
 	const waitText = await readFile(files.waitSeconds);
 	const enableSyscallHooksText = await readFile(files.enableSyscallHooks);
@@ -3534,20 +3563,33 @@ async function refreshConfig() {
 	const loadFailReasonText = await readFile(files.failReason);
 	const nowText = await safeExec(`date +%s 2>/dev/null || echo 0`);
 
-	renderPaths(linesFromText(targetText));
+	const configured = configuredRuleScope({ ruleModeText, scopeText });
+	const managed = savedRuleMode({ ruleModeText });
+	const scope = ruleScopeDraft || configured;
+	const globalTargetText = globalTargetTextRaw || (!managed && configured === "global" ? legacyTargetText : "");
+	const globalHideText = globalHideTextRaw || (!managed && configured === "global" ? legacyHideText : "");
+	const allowTargetText = allowTargetTextRaw || (!managed && configured === "allow" ? legacyTargetText : "");
+	const allowHideText = allowHideTextRaw || (!managed && configured === "allow" ? legacyHideText : "");
+	const targetText = configured === "global" ? globalTargetText : configured === "allow" ? allowTargetText : "";
+	const hideText = configured === "global" ? globalHideText : configured === "allow" ? allowHideText : "";
 	// Not parseBoolish: the toggle has to show what the kernel will be
 	// loaded with, and service.sh normalises this flag with its own,
 	// narrower case (0|false|False|no|No -> 0, anything else -> 1). A
 	// hand-edited "off" therefore still loads with hide_dirents=1, and a
 	// toggle that read it as disabled would hide that from the user.
-	$("#hideDirentsInput").checked = parseHideDirents(hideText);
+	modePaths = {
+		global: linesFromText(globalTargetText),
+		allow: linesFromText(allowTargetText),
+	};
+	modeHideDirents = {
+		global: parseHideDirents(globalHideText),
+		allow: parseHideDirents(allowHideText),
+	};
+	loadSharedEditor(scope === "deny" ? activeSharedMode : scope, { syncCurrent: false });
 	$("#enableSyscallHooksInput").checked = parseBoolish(enableSyscallHooksText, true);
 	$("#autoSceneDebugfsInput").checked = parseBoolish(autoSceneDebugfsText, DEFAULT_AUTO_SCENE_DEBUGFS);
 	applySyscallHooksToCheckboxes(syscallHooksText);
 	updateSyscallHooksDisabledState();
-	const configured = configuredRuleScope({ ruleModeText, scopeText });
-	const managed = savedRuleMode({ ruleModeText });
-	const scope = ruleScopeDraft || configured;
 	const scopeInput = document.querySelector(`input[name="scope"][value="${scope}"]`);
 	if (scopeInput) scopeInput.checked = true;
 	const writePolicyRaw = (writePolicyText || "").trim() || "passthrough";
@@ -3556,20 +3598,13 @@ async function refreshConfig() {
 	if (writePolicyInput) writePolicyInput.checked = true;
 	applyAllowSystemUidsToCheckboxes(allowSystemUidText);
 	updateAllowSystemUidsState(scope);
-	const denyPackageLines = linesFromText(denyPkgText);
 	const allowPackageLines = linesFromText(allowPkgText);
-	packageSelections = {
-		deny: new Set(denyPackageLines.length ? denyPackageLines : DEFAULT_DENY_PACKAGES),
-		allow: new Set(allowPackageLines),
-	};
-	uidTexts = {
-		deny: linesFromText(denyUidText).join("\n"),
-		allow: linesFromText(allowUidText).join("\n"),
-	};
-	setActiveScopeList(activePage === "legacy" ? normalizeScope(scopeText) : scope, { syncCurrent: false });
-	const usingUidList = configured === "allow" || (!managed && configured === "deny");
-	const pkgText = usingUidList ? (configured === "allow" ? allowPkgText : denyPkgText) : "";
-	const uidText = usingUidList ? (configured === "allow" ? allowUidText : denyUidText) : "";
+	selectedPackages = new Set(allowPackageLines);
+	allowUidText = linesFromText(allowUidTextRaw).join("\n");
+	const uidInput = $("#denyUidsInput");
+	if (uidInput) uidInput.value = allowUidText;
+	const pkgText = configured === "allow" ? allowPkgText : "";
+	const uidText = configured === "allow" ? allowUidTextRaw : "";
 	updateScopeCopy(scope);
 	$("#waitSecondsInput").value = parseWaitSeconds(waitText);
 
@@ -3577,15 +3612,18 @@ async function refreshConfig() {
 		...lastSnapshot,
 		targetText,
 		hideText,
+		globalTargetText,
+		globalHideText,
+		allowTargetText,
+		allowHideText,
 		scopeText,
 		ruleModeText,
+		migrationReportText,
 		sysAppProfiles,
 		pkgText,
 		uidText,
-		denyPkgText,
 		allowPkgText,
-		denyUidText,
-		allowUidText,
+		allowUidText: allowUidTextRaw,
 		allowSystemUidText,
 		waitText,
 		enableSyscallHooksText,
@@ -3619,6 +3657,7 @@ async function refreshConfig() {
 	renderApps();
 	await refreshTargetProbe();
 	updateSummary(lastSnapshot);
+	renderMigrationNotice(lastSnapshot);
 	renderProcguard(lastSnapshot);
 	updateAutoSceneDebugfsStatus(lastSnapshot);
 	updateHealthList();
@@ -3837,6 +3876,12 @@ function describeBootState(snapshot, moduleLoaded) {
 				level: "bad",
 				title: t("insmod 失败"),
 				body: t(`查看内核日志找 vermagic / unknown symbol / module_layout 等原因。{0}`, [detailSuffix]),
+			};
+		case "failed-upgrade-migration":
+			return {
+				level: "bad",
+				title: t("升级迁移失败"),
+				body: t(`service.sh 未能自动迁移旧版规则，请重启或点击「应用所选模式」重试。{0}`, [detailSuffix]),
 			};
 		case "paused":
 			return {
@@ -4088,21 +4133,23 @@ function readConfigurationEdits() {
 		];
 	}
 	const scope = ruleEditorScope();
+	syncActiveSharedEditor();
 	syncActiveUidText();
-	// auto_scene_debugfs.conf is owned by the Protection settings page
-	// (applyAutoSceneDebugfs), not the config-page save.
-	const entries = [
-		[files.targets, collectPaths()],
-		[files.hideDirents, [$("#hideDirentsInput").checked ? "1" : "0"]],
-	];
+	// Each mode writes only its own independent config files.
+	// auto_scene_debugfs.conf is owned by the Protection settings page.
 	if (scope === "allow") {
-		entries.push([files.allowPackages, sortedPackageList("allow")],
-			[files.allowUids, linesFromText(uidTexts.allow || "")],
-			[files.allowSystemUids, collectAllowSystemUids()]);
-	} else if (activePage === "legacy" && scope === "deny") {
-		entries.push([files.denyPackages, sortedPackageList("deny")], [files.denyUids, linesFromText(uidTexts.deny || "")]);
+		return [
+			[files.allowTargets, modePaths.allow],
+			[files.allowHideDirents, [modeHideDirents.allow ? "1" : "0"]],
+			[files.allowPackages, sortedAllowPackages()],
+			[files.allowUids, linesFromText(allowUidText || "")],
+			[files.allowSystemUids, collectAllowSystemUids()],
+		];
 	}
-	return entries;
+	return [
+		[files.globalTargets, modePaths.global],
+		[files.globalHideDirents, [modeHideDirents.global ? "1" : "0"]],
+	];
 }
 
 async function persistConfiguration(entries) {
@@ -4201,9 +4248,8 @@ async function applyRuleMode() {
 	if (mode === "deny" && !appDirectory) throw new Error(t("新版配置资源不可用，当前模式未更改。"));
 	const reload = reloadCommand();
 	const service = shellQuote(files.service);
-	// The migration of the previous model's rules is part of this transaction:
-	// the trial loads the migrated candidate, and app_profiles.conf (deny) or
-	// target_path.conf (global/allow) is replaced only after the receipt.
+	// Modes are decoupled: switching mode trial-loads that mode's own config
+	// and updates rule_mode.conf only after receiving PATHMASK_RULE_MODE_OK.
 	const script = `umask 077
 mkdir -p ${shellQuote(CONFIGDIR)} || exit 30
 cfg=${shellQuote(files.ruleMode)}
@@ -4212,86 +4258,62 @@ if [ -e "$cfg" ] || [ -L "$cfg" ]; then
 fi
 ${reloadLockShell()}
 stage=''
-work=''
 finish() {
 	[ -z "$stage" ] || rm -f "$stage"
-	[ -z "$work" ] || rm -rf "$work"
 	drop_reload_lock || true
 }
 trap finish EXIT
 take_reload_lock || exit 30
 stage=$(mktemp ${shellQuote(CONFIGDIR + "/.rule-mode.XXXXXX")}) || exit 30
-work=$(mktemp -d ${shellQuote(CONFIGDIR + "/.profile-write.XXXXXX")}) || exit 30
 mode=${shellQuote(mode)}
 printf '%s\n' "$mode" > "$stage" || exit 30
-migration=$(sh ${service} --migrate-rule-mode "$mode" "$work") || { printf '%s\n' "$migration" >&2; exit 34; }
-request=''
-active=''
-staged=''
-live=''
+chmod 0600 "$stage" || exit 30
 if [ "$mode" = deny ]; then
-	staged="$work/candidate"
-	live=${shellQuote(files.appProfiles)}
-	sh ${service} --check-app-profiles "$staged" || exit 31
-	active=$(printf '%s\n' "$migration" | sed -n 's/^PATHMASK_MIGRATION active //p')
-	case "$active" in ''|*[!0-9]*) exit 34 ;; esac
-	request="$(date +%s)$$"
-elif [ -f "$work/targets" ]; then
-	staged="$work/targets"
-	live=${shellQuote(files.targets)}
-fi
-replaced=0
-restore() {
-	[ "$replaced" = 1 ] || return 0
-	if [ -f "$work/previous" ]; then
-		mv -f "$work/previous" "$live"
-	else
-		rm -f "$live"
+	# Skip user-space [ -e ] before rmmod: an active Global (or root-hidden
+	# Allowlist) mode hides configured paths from UID 0 itself. The kernel
+	# verifies real path existence after unloading the previous module.
+	sh ${service} --check-app-profiles --no-path-check ${shellQuote(files.appProfiles)} || exit 31
+else
+	# Fail fast before rmmod if the target shared-path mode has no paths
+	# configured (and Scene auto-discovery is off), leaving the active mode intact.
+	tfile=${shellQuote(mode === "global" ? files.globalTargets : files.allowTargets)}
+	auto_scene=$(head -n 1 ${shellQuote(files.autoSceneDebugfs)} 2>/dev/null | tr -d '\\r ')
+	case "$auto_scene" in 1|true|True|yes|Yes|on|On) auto_scene=1 ;; *) auto_scene=0 ;; esac
+	if [ "$auto_scene" != 1 ] && ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$tfile" 2>/dev/null; then
+		printf '%s\\n' RULE_MODE_EMPTY_TARGETS >&2
+		exit 35
 	fi
-}
+fi
 recover() {
-	printf '%s\n' "$output" >&2
-	if restore && ( ${reload} ) >/dev/null 2>&1; then
-		printf '%s\n' RULE_MODE_UNCONFIRMED >&2
+	if ( ${reload} ) >/dev/null 2>&1; then
+		printf '%s\\n' RULE_MODE_UNCONFIRMED >&2
 		exit 32
 	fi
-	printf '%s\n' RULE_MODE_ROLLBACK_UNCONFIRMED >&2
+	printf '%s\\n' RULE_MODE_ROLLBACK_UNCONFIRMED >&2
 	exit 33
 }
-# Trial only: the stored mode and rules are unchanged until the loader
-# acknowledges the mode and, for the blacklist, the exact migrated table.
 output=$(
 	export PATHMASK_RULE_MODE_REQUEST="$mode"
-	if [ -n "$request" ]; then
-		export PATHMASK_PROFILE_REQUEST="$request" PATHMASK_APP_PROFILES_STAGE="$staged"
-	elif [ -n "$staged" ]; then
-		export PATHMASK_TARGET_PATHS_STAGE="$staged"
-	fi
 	${reload}
 ) || recover
-printf '%s\n' "$output" | grep -Fxq "PATHMASK_RULE_MODE_OK $mode" || recover
-if [ -n "$request" ]; then
-	printf '%s\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request $active" || recover
-fi
-if [ -n "$staged" ]; then
-	if [ -e "$live" ] || [ -L "$live" ]; then
-		cp -p "$live" "$work/previous" || recover
-	fi
-	replaced=1
-	mv -f "$staged" "$live" || recover
-fi
+printf '%s\\n' "$output" | grep -Fxq "PATHMASK_RULE_MODE_OK $mode" || recover
 mv "$stage" "$cfg" || recover
-sh ${service} --record-rule-mode-migration "$mode" "$work" >/dev/null 2>&1 || true
-printf '%s\n' "$output"
-printf '%s\n' "$migration"`;
+printf '%s\\n' "$output"`;
 	let output;
 	try {
 		output = await execShell(script);
 	} catch (error) {
 		await refreshConfig().catch(() => {});
-		if (error.errno === 33) throw new Error(t("模式切换失败，上一模式的运行状态也未确认。"));
-		if (error.errno === 32) throw new Error(t("未能确认模式切换；保留已保存模式。"));
-		if (error.errno === 34) throw new Error(t("无法迁移旧版规则，当前模式未更改：{0}", [error.stderr.trim() || error.message]));
+		// KernelSU WebView bridges may collapse non-zero exit codes (e.g. to 1)
+		// or pass errno as a string, so match stderr sentinels as well as errno.
+		const code = Number(error.errno);
+		const detail = `${error.stderr || ""}\n${error.message || ""}`;
+		if (code === 35 || detail.includes("RULE_MODE_EMPTY_TARGETS"))
+			throw new Error(t("「{0}」模式尚未配置隐藏路径，请先到「配置」页添加并保存。", [scopeLabel(mode)]));
+		if (code === 33 || detail.includes("RULE_MODE_ROLLBACK_UNCONFIRMED"))
+			throw new Error(t("模式切换失败，上一模式的运行状态也未确认。"));
+		if (code === 32 || detail.includes("RULE_MODE_UNCONFIRMED"))
+			throw new Error(t("未能确认模式切换；保留已保存模式。"));
 		throw error;
 	}
 	if (!linesFromText(output).includes("PATHMASK_RULE_MODE_OK " + mode))
@@ -4299,15 +4321,11 @@ printf '%s\n' "$migration"`;
 	ruleScopeDraft = "";
 	setLogContent("kernel", output);
 	await refreshConfig();
-	const summary = migrationSummary(output);
-	showToast(summary.text
-		? t("已应用「{0}」模式。", [scopeLabel(mode)]) + " " + summary.text
-		: t("已应用「{0}」模式。", [scopeLabel(mode)]));
-	if (summary.detail) statusText.textContent = summary.detail;
+	showToast(t("已应用「{0}」模式。", [scopeLabel(mode)]));
 }
 
-// Summarize the PATHMASK_MIGRATION report of an acknowledged mode switch:
-// what moved into the new model and what was skipped, with the reason.
+// Summarize the PATHMASK_MIGRATION report written by a one-time v2.8.x upgrade:
+// what moved into per-app profiles and what was skipped or capped.
 function migrationSummary(output) {
 	const rows = linesFromText(output)
 		.filter(line => line.startsWith("PATHMASK_MIGRATION "))
@@ -4317,8 +4335,8 @@ function migrationSummary(output) {
 	const newApps = pick("app-new");
 	const mergedApps = pick("app-merged").filter(row => !/ 0$/.test(row));
 	const disabledApps = pick("app-disabled").filter(row => !/ 0$/.test(row));
+	const cappedApps = pick("app-capped");
 	const migratedPaths = pick("path");
-	const sharedPaths = pick("shared-path");
 	const skippedPaths = [...pick("skip-dynamic"), ...pick("skip-invalid"), ...pick("skip-pattern")];
 	const missingPaths = pick("skip-missing");
 	const skippedPackages = pick("skip-package");
@@ -4328,8 +4346,7 @@ function migrationSummary(output) {
 	if (appCount) parts.push(t("已将旧版黑名单的 {0} 条共享路径迁移到 {1} 个应用。", [migratedPaths.length, appCount]));
 	else if (pick("app-nopath").length) parts.push(t("旧版黑名单没有可迁移的路径，未创建应用配置。"));
 	if (disabledApps.length) parts.push(t("{0} 个已停用的应用配置保持停用。", [disabledApps.length]));
-	if (sharedPaths.length) parts.push(t("已将 {0} 条逐应用路径加入共享路径。", [sharedPaths.length]));
-	if (rows.includes("profiles-invalid")) parts.push(t("逐应用配置无效，未合并其路径。"));
+	if (cappedApps.length) parts.push(t("{0} 个应用因超过 256 条路径上限已停用保留，可在配置页调整。", [cappedApps.length]));
 	const skipped = [];
 	if (skippedPaths.length) skipped.push(t("{0} 条动态或无效路径", [skippedPaths.length]));
 	if (missingPaths.length) skipped.push(t("{0} 条当前不存在的路径", [missingPaths.length]));
@@ -4338,6 +4355,8 @@ function migrationSummary(output) {
 	if (skipped.length) parts.push(t("已跳过：{0}。", [skipped.join(t("、"))]));
 	const details = [];
 	const list = items => items.slice(0, 6).join(", ") + (items.length > 6 ? " …" : "");
+	const appNameOf = row => row.split(" ")[1] || row;
+	if (cappedApps.length) details.push(t("已停用保留的应用：{0}", [list(cappedApps.map(appNameOf))]));
 	if (skippedPaths.length) details.push(t("未迁移的路径：{0}", [list(skippedPaths)]));
 	if (missingPaths.length) details.push(t("不存在的路径：{0}", [list(missingPaths)]));
 	if (skippedPackages.length) details.push(t("未迁移的应用：{0}", [list(skippedPackages)]));
@@ -4433,25 +4452,20 @@ printf 'state=paused\nupdated=%s\ndetail=paused via WebUI\n' "$(date +%s 2>/dev/
 }
 
 async function restoreDefaults() {
-	await writeLines(files.targets, DEFAULT_TARGET_PATHS);
-	await writeLines(files.hideDirents, ["1"]);
+	await writeLines(files.globalTargets, []);
+	await writeLines(files.globalHideDirents, ["1"]);
+	await writeLines(files.allowTargets, []);
+	await writeLines(files.allowHideDirents, ["1"]);
 	await writeLines(files.enableSyscallHooks, ["1"]);
 	await writeLines(files.syscallHooks, [DEFAULT_SYSCALL_HOOKS.join(",")]);
 	await writeLines(files.autoSceneDebugfs, [DEFAULT_AUTO_SCENE_DEBUGFS ? "1" : "0"]);
-	await writeLines(files.scope, ["deny"]);
-	await writeLines(files.denyPackages, DEFAULT_DENY_PACKAGES);
 	await writeLines(files.allowPackages, []);
-	await writeLines(files.denyUids, []);
 	await writeLines(files.allowUids, []);
 	await writeLines(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS);
 	await writeLines(files.waitSeconds, [String(DEFAULT_WAIT_SECONDS)]);
-	// Drop any saved rule mode so the install returns to the legacy loader
-	// (no rule_mode.conf = legacy behaviour). Writing a value would instead
-	// keep the new mode loader active with "deny". The migration marks go too,
-	// so the next mode switch migrates the restored rules from scratch.
-	const marks = ["legacy-deny", "legacy-deny.paths", "profile-paths", "profile-paths.paths"]
-		.map(name => shellQuote(`${CONFIGDIR}/.migrated-${name}`)).join(" ");
-	await execShell(`rm -f ${shellQuote(files.ruleMode)} ${marks} 2>/dev/null || true`);
+	await writeLines(files.ruleMode, ["deny"]);
+	await writeLines(files.appProfiles, []);
+	await execShell(`rm -f ${shellQuote(files.migrationReport)} ${shellQuote(CONFIGDIR)}/.migrated-* 2>/dev/null || true`);
 	ruleScopeDraft = "";
 	await refreshConfig();
 	showToast(t("已恢复默认配置，重启后生效"));
@@ -4514,25 +4528,20 @@ fi
 echo '--- legacy config ---'
 for f in ${shellQuote(LEGACY_CONFIGDIR)}/*.conf; do [ -f "$f" ] && echo "### $f" && cat "$f" && echo; done
 echo '--- target existence ---'
-if [ -f ${shellQuote(files.targets)} ]; then
-  scope=$(cat ${shellQuote(files.scope)} 2>/dev/null | head -n1 | tr -d ' \\t\\r\\n')
+scope=$(cat ${shellQuote(files.ruleMode)} 2>/dev/null | head -n1 | tr -d ' \\t\\r\\n')
+target_file=""
+if [ "$scope" = "global" ]; then target_file=${shellQuote(files.globalTargets)};
+elif [ "$scope" = "allow" ]; then target_file=${shellQuote(files.allowTargets)}; fi
+if [ -n "$target_file" ] && [ -f "$target_file" ]; then
   loaded=$(grep -c '^${MODULE_NAME} ' /proc/modules 2>/dev/null || echo 0)
-  if { [ "$scope" = "global" ] || [ "$scope" = "allow" ]; } && [ "$loaded" -gt 0 ]; then
+  if [ "$loaded" -gt 0 ]; then
     resolved=$(cat /sys/module/${MODULE_NAME}/parameters/resolved_count 2>/dev/null || echo ?)
     echo "(scope=$scope, kernel resolved $resolved target(s); skipping user-space stat probe to avoid self-hide)"
   else
-    # Probe each line: strip optional dir: prefix, translate ??? to
-    # shell *, then either glob-expand (and report HIT/EMPTY) or
-    # plain test -e for literals. Without this, lines like
-    # /dev/???/scene_mode_category are stat()ed verbatim and always
-    # come back as MISS, falsely alarming the user even when the
-    # kernel has the resolved hash dir hidden correctly.
     while IFS= read -r p || [ -n "$p" ]; do
       [ -z "$p" ] && continue
       case "$p" in \\#*) continue;; esac
       raw="$p"
-      # Strip optional any:<group>: prefix (purely for the wait
-      # logic; the path under it is checked the same way).
       case "$p" in
         any:*:*)
           rest=\${p#any:}
@@ -4543,9 +4552,6 @@ if [ -f ${shellQuote(files.targets)} ]; then
       pat=$(printf '%s' "$p" | sed 's/[?][?][?]/*/g')
       case "$pat" in
         *'*'*|*'?'*|*'['*)
-          # Glob form. Use a child shell to enable expansion;
-          # nullglob isn't available in toybox sh so we test the
-          # first match directly.
           first=$(/system/bin/sh -c "for m in $pat; do [ -e \\"\\$m\\" ] && echo \\"\\$m\\" && break; done" 2>/dev/null)
           if [ -n "$first" ]; then
             echo "HIT $raw -> $first"
@@ -4561,7 +4567,7 @@ if [ -f ${shellQuote(files.targets)} ]; then
           fi
           ;;
       esac
-    done < ${shellQuote(files.targets)}
+    done < "$target_file"
   fi
 fi
 true
@@ -4710,15 +4716,12 @@ let activePage = "home";
 let settingsTab = "general";
 
 function switchTab(tab, options = {}) {
-	if (tab === "apps") {
-		if (currentScope() !== "deny") tab = "config";
-		else if (!appDirectory) tab = "legacy";
-	}
+	if (tab === "apps" && currentScope() !== "deny") tab = "config";
 	if (tab === "settings") tab = settingsTab;
-	const page = tab === "home" ? "home" : ["apps", "appDetail", "config", "legacy"].includes(tab) ? "apps" : "settings";
+	const page = tab === "home" ? "home" : ["apps", "appDetail", "config"].includes(tab) ? "apps" : "settings";
 	if (page === "settings") settingsTab = tab;
 	$("#settingsShell").hidden = page !== "settings";
-	$(".actions").hidden = !["config", "legacy", "general"].includes(tab);
+	$(".actions").hidden = !["config", "general"].includes(tab);
 
 	let target = null;
 	for (const button of $$(".tab")) {
@@ -4729,7 +4732,7 @@ function switchTab(tab, options = {}) {
 		if (active) target = button;
 	}
 	for (const panel of $$(".tabPanel")) {
-		panel.classList.toggle("active", panel.id === (tab === "legacy" ? "config" : tab) + "Panel");
+		panel.classList.toggle("active", panel.id === tab + "Panel");
 	}
 	for (const button of $$("[data-dock-page]")) {
 		if (button.dataset.dockPage === page) button.setAttribute("aria-current", "page");
@@ -4737,17 +4740,17 @@ function switchTab(tab, options = {}) {
 	}
 	if (activePage !== tab) document.scrollingElement?.scrollTo?.(0, 0);
 	activePage = tab;
-	setActiveScopeList(ruleEditorScope());
+	if (tab === "config") loadSharedEditor(ruleEditorScope());
 	updateScopeCopy(ruleEditorScope());
 	updateRuleModeView();
 	remeasureChrome();
 	glassDock?.sync();
 	if (tab === "apps") appDirectory?.showList();
-	if (["legacy", "config"].includes(tab) && ruleEditorScope() !== "global") {
+	if (tab === "config" && ruleEditorScope() === "allow") {
 		renderApps();
-		if (!apps.length && !legacyAppLoad) {
-			legacyAppLoad = loadApps().catch(() => setText("#appListCount", t("无法读取已安装应用，可点击加载重试。")))
-				.finally(() => { legacyAppLoad = undefined; });
+		if (!apps.length && !allowAppLoad) {
+			allowAppLoad = loadApps().catch(() => setText("#appListCount", t("无法读取已安装应用，可点击加载重试。")))
+				.finally(() => { allowAppLoad = undefined; });
 		}
 	}
 	if (options.focus !== false && page === "settings" && target) target.focus();
@@ -4982,7 +4985,7 @@ for (const radio of document.querySelectorAll('input[name="scope"]')) {
 	radio.addEventListener("change", () => {
 		if (!radio.checked) return;
 		ruleScopeDraft = radio.value;
-		setActiveScopeList(ruleEditorScope());
+		if (ruleScopeDraft === "global" || ruleScopeDraft === "allow") loadSharedEditor(ruleScopeDraft);
 		updateScopeCopy(ruleEditorScope());
 		updateRuleModeView();
 		updateHealthList();
@@ -5113,9 +5116,8 @@ const appDirectory = window.PathMaskAppDirectory?.mount({
 	applyProfiles: applyAppProfileChanges,
 	canApplyProfiles: () => savedRuleMode() === "deny" && currentScope() === "deny",
 });
-$("#openLegacyRulesBtn").addEventListener("click", () => switchTab("legacy", { focus: false }));
-$("#legacyBackBtn").addEventListener("click", () => {
-	switchTab(appDirectory || currentScope() !== "deny" ? "apps" : "settings", { focus: false });
+$("#dismissMigrationBtn")?.addEventListener("click", () => {
+	void dismissMigrationNotice().catch(() => {});
 });
 updateRuleModeView();
 
