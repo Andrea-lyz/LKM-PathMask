@@ -23,29 +23,55 @@
 					<p id="statusText" data-i18n>正在读取状态...</p>
 				</div>
 			</div>
-			<div class="topActions">
-				<button id="donateBtn" class="topTextButton" type="button" title="捐赠" data-i18n-title>
-					<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-						<path d="m12 20.5-7.2-7.1a4.6 4.6 0 0 1 6.5-6.5l.7.7.7-.7a4.6 4.6 0 0 1 6.5 6.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
-					</svg>
-					<span data-i18n>捐赠</span>
-				</button>
-				<button id="refreshBtn" class="topTextButton" type="button" title="刷新" data-i18n-title>
-					<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-						<path d="M20 10a8 8 0 1 0-1.7 7M20 4v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-					</svg>
-					<span data-i18n>刷新</span>
-				</button>
-				<a class="iconButton" href="https://github.com/Andrea-lyz/LKM-PathMask" target="_blank" rel="noopener" aria-label="打开 GitHub 项目" data-i18n-aria-label title="打开 GitHub 项目" data-i18n-title>
-					<svg viewBox="0 0 24 24" aria-hidden="true">
-						<path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.02c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.08 1.84 1.24 1.84 1.24 1.08 1.84 2.82 1.31 3.51 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23A11.47 11.47 0 0 1 12 5.8c1.02 0 2.04.14 3 .41 2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/>
-					</svg>
-				</a>
+			<div class="topActionsWrap">
+				<div class="topActions">
+					<button id="donateBtn" class="topTextButton" type="button" title="捐赠" data-i18n-title>
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="m12 20.5-7.2-7.1a4.6 4.6 0 0 1 6.5-6.5l.7.7.7-.7a4.6 4.6 0 0 1 6.5 6.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+						</svg>
+						<span data-i18n>捐赠</span>
+					</button>
+					<button id="refreshBtn" class="topTextButton" type="button" title="刷新" data-i18n-title>
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M20 10a8 8 0 1 0-1.7 7M20 4v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+						</svg>
+						<span data-i18n>刷新</span>
+					</button>
+					<a class="iconButton" href="https://github.com/Andrea-lyz/LKM-PathMask" target="_blank" rel="noopener" aria-label="打开 GitHub 项目" data-i18n-aria-label title="打开 GitHub 项目" data-i18n-title>
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.02c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.08 1.84 1.24 1.84 1.24 1.08 1.84 2.82 1.31 3.51 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23A11.47 11.47 0 0 1 12 5.8c1.02 0 2.04.14 3 .41 2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/>
+						</svg>
+					</a>
+				</div>
+				<div class="actions topEditActions">
+					<button id="saveBtn" class="topActionBtn" type="button" title="保存配置" data-i18n-title aria-label="保存配置" data-i18n-aria-label>
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 0v5h7V4M8 20v-6h8v6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+						</svg>
+						<span data-i18n>保存</span>
+					</button>
+					<button id="pauseBtn" class="topActionBtn" type="button" title="暂停隐藏" data-i18n-title aria-label="暂停隐藏" data-i18n-aria-label>
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M8.5 5.5v13M15.5 5.5v13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+						</svg>
+						<span data-i18n>暂停</span>
+					</button>
+					<button id="reloadBtn" class="topActionBtn topActionPrimary" type="button" title="保存并热重载" data-i18n-title aria-label="保存并热重载" data-i18n-aria-label>
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M2 13l4.5 4.5L16 7.5M10.5 15.5l2 2L22 7.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+						</svg>
+						<span data-i18n>热重载</span>
+					</button>
+				</div>
 			</div>
 		</div>
 	</header>
 
 	<main>
+		<div id="modePreviewBanner" class="previewBanner" hidden role="status">
+			<span id="modePreviewText"></span>
+			<button id="modePreviewApplyBtn" type="button" class="tonal" data-i18n>立即切换</button>
+		</div>
 		<section id="homePanel" class="tabPanel active" aria-labelledby="dock-home" tabindex="-1">
 			<section class="summaryGrid" aria-labelledby="summaryTitle">
 				<h2 id="summaryTitle" class="summaryTitle" data-i18n>状态总览</h2>
@@ -100,12 +126,17 @@
 
 		<section id="appsPanel" class="tabPanel" aria-labelledby="dock-apps" tabindex="-1">
 			<div class="directoryBar">
-				<h1 data-i18n>应用黑名单</h1>
+				<div class="directoryTitleWrap">
+					<h1 data-i18n>应用黑名单</h1>
+					<span id="directoryCapacity" class="directoryBadge" hidden></span>
+				</div>
 				<div class="inlineControls">
+					<button id="openBatchPathsBtn" type="button" class="tonal" data-i18n>按路径批量设置</button>
 					<button id="applyProfilesBtn" type="button" class="tonal" data-i18n>应用到模块</button>
 				</div>
 			</div>
-			<p class="hint directoryNotice" data-i18n>应用草稿前会合并模块已有规则，保留没有修改的应用。</p>
+			<p class="hint directoryNotice" data-i18n>应用草稿前会合并模块已有规则，保留没有修改的应用；支持 ??? 通配符、dir: 父目录与 any:&lt;组&gt;: 前缀。</p>
+			<p id="directoryPendingBanner" class="hint directoryPendingBanner" role="status" hidden></p>
 			<section class="panel directoryPanel" aria-labelledby="dock-apps">
 				<input id="directorySearch" type="search" aria-label="搜索名称、包名或 UID" data-i18n-aria-label placeholder="搜索名称、包名或 UID" data-i18n-placeholder autocomplete="off">
 				<div class="directoryBar">
@@ -118,12 +149,27 @@
 				<ul id="directoryList" class="directoryList" hidden></ul>
 				<button id="directoryMoreBtn" type="button" class="textButton" hidden data-i18n>显示更多</button>
 			</section>
+			<details id="blacklistUidPanel" class="panel subPanel">
+				<summary><span data-i18n>手动黑名单 UID</span> <span id="manualUidCount" class="directoryBadge" hidden></span></summary>
+				<div class="directoryPanel">
+					<p class="hint" data-i18n>为应用列表之外的普通应用 UID（如双开、多用户或共享 UID，尾号 10000–19999）单独配置隐藏路径。</p>
+					<form id="manualUidForm" class="directoryPanel" novalidate>
+						<div class="directoryPathEntry">
+							<input id="manualUidInput" type="text" inputmode="numeric" aria-label="输入普通应用 UID" data-i18n-aria-label aria-describedby="manualUidError" placeholder="例如 10519 或 99910234" data-i18n-placeholder autocomplete="off" spellcheck="false">
+							<button type="submit" class="tonal" data-i18n>添加 UID</button>
+						</div>
+						<p id="manualUidError" class="hint directoryError" role="status" hidden></p>
+					</form>
+					<p id="manualUidEmpty" class="hint" hidden data-i18n>还没有手动 UID 规则。</p>
+					<ul id="manualUidList" class="directoryList" hidden></ul>
+				</div>
+			</details>
 		</section>
 
 		<section id="appDetailPanel" class="tabPanel" aria-labelledby="detailAppName" tabindex="-1">
 			<div class="directoryBar">
 				<button id="directoryBackBtn" type="button" class="textButton" data-i18n>返回应用列表</button>
-				<span class="directoryBadge" data-i18n>草稿 · 未应用</span>
+				<span id="detailDraftBadge" class="directoryBadge" data-i18n hidden>草稿 · 未应用</span>
 			</div>
 			<div class="directoryIdentity">
 				<span id="detailAppIcon" class="directoryIcon directoryIconLarge" aria-hidden="true"></span>
@@ -134,25 +180,112 @@
 				</div>
 			</div>
 			<section class="panel directoryPanel" aria-labelledby="profileOptionsTitle">
-				<h2 id="profileOptionsTitle" data-i18n>应用功能（草稿）</h2>
+				<h2 id="profileOptionsTitle" data-i18n>应用功能</h2>
 				<label class="switchRow directorySwitch"><span data-i18n>启用此应用配置</span><input id="draftEnabled" type="checkbox" role="switch"></label>
 				<label class="switchRow directorySwitch"><span data-i18n>目录列表过滤</span><input id="draftDirectoryFilter" type="checkbox" role="switch"></label>
 			</section>
 			<section class="panel directoryPanel" aria-labelledby="draftPathsTitle">
-				<div class="directoryBar"><h2 id="draftPathsTitle" data-i18n>隐藏路径</h2><span id="draftPathCount" class="directoryBadge"></span></div>
+				<div class="directoryBar">
+					<h2 id="draftPathsTitle" data-i18n>隐藏路径</h2>
+					<div class="inlineControls">
+						<button id="draftPathHelpBtn" class="iconButton" type="button" aria-label="路径配置说明" data-i18n-aria-label title="路径配置说明" data-i18n-title>
+							<svg viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-1-3h2v-6h-2v6zm0-8h2V7h-2v2z"/>
+							</svg>
+						</button>
+						<span id="draftPathCount" class="directoryBadge"></span>
+					</div>
+				</div>
 				<p id="draftPathEmpty" class="hint" hidden data-i18n>此应用还没有草稿路径。</p>
 				<ul id="draftPathList" class="directoryPathList"></ul>
 				<form id="draftPathForm" class="directoryPanel" novalidate>
-					<label for="draftPathInput" class="hint" data-i18n>添加绝对路径</label>
+					<label for="draftPathInput" class="hint" data-i18n>添加路径或通配规则（支持 ??? / dir: / any:&lt;组&gt;:）</label>
 					<div class="directoryPathEntry"><input id="draftPathInput" type="text" aria-describedby="draftPathError" maxlength="255" autocomplete="off" spellcheck="false" placeholder="/data/local/tmp/example.txt"><button type="submit" class="tonal" data-i18n>添加</button></div>
 					<p id="draftPathError" class="hint directoryError" role="status" hidden></p>
 				</form>
 			</section>
-			<p class="hint directoryNotice" data-i18n>草稿只保留在本次 WebUI 会话，不会写入或应用到模块。</p>
+			<p class="hint directoryNotice" data-i18n>更改会自动暂存到本次 WebUI 草稿，点击列表页「应用到模块」或顶部「热重载」后生效。</p>
 			<p id="draftSaveState" class="hint" role="status" aria-live="polite"></p>
 			<div class="directoryActions">
+				<button id="removeManualUidBtn" class="textButton dangerText" type="button" hidden data-i18n>删除此 UID</button>
 				<button id="discardDraftChangesBtn" class="textButton" type="button" disabled data-i18n>撤销更改</button>
 				<button id="saveAppDraftBtn" type="button" class="primary" disabled data-i18n>保存草稿</button>
+			</div>
+		</section>
+
+		<section id="batchPathsPanel" class="tabPanel" aria-labelledby="batchPathsTitle" tabindex="-1">
+			<div class="directoryBar">
+				<button id="batchBackBtn" type="button" class="textButton" data-i18n>返回应用列表</button>
+				<span class="directoryBadge" data-i18n>批量草稿</span>
+			</div>
+			<h1 id="batchPathsTitle" tabindex="-1" data-i18n>按路径批量设置</h1>
+			<p class="hint directoryNotice" data-i18n>将一条或多条隐藏路径一次性添加或移除到多个应用与手动 UID，写入草稿后在列表页统一应用。</p>
+			<section class="panel directoryPanel" aria-labelledby="batchPathsSectionTitle">
+				<div class="directoryBar">
+					<h2 id="batchPathsSectionTitle" data-i18n>隐藏路径</h2>
+					<div class="inlineControls">
+						<button id="batchPathHelpBtn" class="iconButton" type="button" aria-label="路径配置说明" data-i18n-aria-label title="路径配置说明" data-i18n-title>
+							<svg viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-1-3h2v-6h-2v6zm0-8h2V7h-2v2z"/>
+							</svg>
+						</button>
+						<span id="batchPathCount" class="directoryBadge">0</span>
+					</div>
+				</div>
+				<div id="batchExistingPathsWrap" class="directoryPanel" hidden>
+					<span class="hint" data-i18n>点选已有路径快捷填入</span>
+					<div id="batchExistingPaths" class="batchChips"></div>
+				</div>
+				<p id="batchPathEmpty" class="hint" data-i18n>还没有添加要批量处理的路径。</p>
+				<ul id="batchPathList" class="directoryPathList"></ul>
+				<form id="batchPathForm" class="directoryPanel" novalidate>
+					<label for="batchPathInput" class="hint" data-i18n>添加路径或通配规则（支持 ??? / dir: / any:&lt;组&gt;:）</label>
+					<div class="directoryPathEntry">
+						<input id="batchPathInput" type="text" aria-describedby="batchPathError" maxlength="255" autocomplete="off" spellcheck="false" placeholder="/data/local/tmp/example.txt">
+						<button type="submit" class="tonal" data-i18n>添加</button>
+					</div>
+					<p id="batchPathError" class="hint directoryError" role="status" hidden></p>
+				</form>
+			</section>
+			<section class="panel directoryPanel" aria-labelledby="batchActionTitle">
+				<h2 id="batchActionTitle" data-i18n>批量操作</h2>
+				<div class="segmented segmentedTwo" role="radiogroup" aria-labelledby="batchActionTitle">
+					<label>
+						<input type="radio" name="batchAction" value="add" checked>
+						<span data-i18n>添加到所选目标</span>
+					</label>
+					<label>
+						<input type="radio" name="batchAction" value="remove">
+						<span data-i18n>从所选目标移除</span>
+					</label>
+				</div>
+				<div id="batchAddOptions" class="directoryPanel">
+					<label class="switchRow directorySwitch"><span data-i18n>同时启用所选目标配置</span><input id="batchEnableTarget" type="checkbox" role="switch" checked></label>
+					<label class="switchRow directorySwitch"><span data-i18n>同时开启目录列表过滤</span><input id="batchFilterDir" type="checkbox" role="switch" checked></label>
+				</div>
+			</section>
+			<section class="panel directoryPanel" aria-labelledby="batchTargetsTitle">
+				<div class="directoryBar">
+					<h2 id="batchTargetsTitle" data-i18n>选择目标应用与 UID</h2>
+					<span id="batchSelectedCount" class="directoryBadge"></span>
+				</div>
+				<input id="batchTargetSearch" type="search" aria-label="搜索名称、包名或 UID" data-i18n-aria-label placeholder="搜索名称、包名或 UID" data-i18n-placeholder autocomplete="off">
+				<div class="batchTargetToolbar">
+					<label class="miniToggle"><input id="batchSystemInput" type="checkbox"><span data-i18n>包含系统应用</span></label>
+					<div class="inlineControls">
+						<button id="batchSelectVisibleBtn" type="button" class="textButton" data-i18n>全选当前结果</button>
+						<button id="batchClearTargetsBtn" type="button" class="textButton" data-i18n>清空选择</button>
+					</div>
+				</div>
+				<label for="batchExtraUidsInput" class="hint" data-i18n>附带手动 UID（可选，逗号或换行分隔，尾号 10000–19999）</label>
+				<input id="batchExtraUidsInput" type="text" autocomplete="off" spellcheck="false" placeholder="例如 99910234, 1010519" data-i18n-placeholder>
+				<p id="batchTargetStatus" class="hint" role="status" aria-live="polite"></p>
+				<ul id="batchTargetList" class="directoryList" hidden></ul>
+				<button id="batchMoreBtn" type="button" class="textButton" hidden data-i18n>显示更多</button>
+			</section>
+			<p id="batchStatus" class="hint" role="status" aria-live="polite"></p>
+			<div class="directoryActions">
+				<button id="batchWriteDraftBtn" type="button" class="primary" disabled data-i18n>批量写入草稿</button>
 			</div>
 		</section>
 
@@ -287,7 +420,7 @@
 					</div>
 					<label class="switchRow">
 						<span data-i18n-lead>
-							启用隔离防护(procguard)
+							启用隔离防护(procguard) <em class="immediateTag" data-i18n>切换即生效</em>
 							<small class="hint" data-i18n-html>
 								隔离进程会从 zygote 继承 gid 3009(AID_READPROC)，可以遍历全部 <code>/proc/&lt;pid&gt;</code> 并读取任意进程的 mountinfo / cmdline / maps，借此发现 Magisk/KSU 模块挂载(LSPosed Privisolated 披露)。启用后由 procguard.ko 在内核 <code>in_group_p()</code> 处让该 gid 对隔离 UID(90000-99999)失效，<code>/proc/self</code> 不受影响。开关默认关闭，由你决定是否启用。
 							</small>
@@ -297,7 +430,7 @@
 					<p id="procguardStats" class="hint" data-i18n>正在读取状态…</p>
 					<label class="switchRow autoSceneRow">
 						<span data-i18n-lead>
-							自动识别 Scene debugfs
+							自动识别 Scene debugfs <em class="immediateTag" data-i18n>切换即生效</em>
 							<small id="autoSceneDebugfsStatus" class="hint" hidden></small>
 						</span>
 						<input id="autoSceneDebugfsInput" type="checkbox" role="switch">
@@ -307,6 +440,7 @@
 				<section class="panel">
 					<div class="sectionTitle">
 						<h2 id="writePolicyTitle" data-i18n>写入行为伪装</h2>
+						<span class="immediateTag" data-i18n>切换即生效</span>
 					</div>
 					<div class="segmented" role="group" aria-labelledby="writePolicyTitle">
 						<label>
@@ -364,9 +498,11 @@
 					</div>
 					<div class="buttonGrid">
 						<button id="validateConfigBtn" type="button" data-i18n>校验配置</button>
+						<button id="pruneStaleBtn" type="button" data-i18n>移除过时配置</button>
 						<button id="copyReportBtn" type="button" data-i18n>复制诊断报告</button>
 						<button id="historyBtn" type="button" data-i18n>历史诊断</button>
 						<button id="resetDefaultsBtn" type="button" data-i18n>恢复默认配置</button>
+						<button id="undoResetBtn" type="button" hidden data-i18n>撤销上次恢复</button>
 					</div>
 				</section>
 			</section>
@@ -404,14 +540,6 @@
 		</section>
 	</main>
 
-	<footer class="actions liquidGlass liquidSurface" hidden>
-		<div class="chromeInner actionsInner">
-			<button id="saveBtn" type="button" data-i18n>保存配置</button>
-			<button id="pauseBtn" class="textButton" type="button" data-i18n>暂停隐藏</button>
-			<button id="reloadBtn" class="primary" type="button" data-i18n>保存并热重载</button>
-		</div>
-	</footer>
-
 	<nav id="mainDock" class="liquidDock liquidGlass" aria-label="主导航" data-i18n-aria-label>
 		<button id="dock-home" class="liquidDockItem" type="button" data-dock-page="home" aria-controls="homePanel" aria-current="page">
 			<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 11 12 4l9 7v8a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
@@ -426,6 +554,25 @@
 			<span data-i18n>设置</span>
 		</button>
 	</nav>
+
+	<div id="confirmModal" class="modal" hidden>
+		<div class="modalBackdrop" data-modal-close="confirmModal"></div>
+		<div class="modalCard donateCard" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+			<div class="modalHeader">
+				<h2 id="confirmModalTitle"></h2>
+				<button class="iconButton" type="button" data-modal-close="confirmModal" aria-label="关闭" data-i18n-aria-label>
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="M5.7 4.29 4.29 5.71 10.59 12l-6.3 6.29 1.42 1.42L12 13.41l6.29 6.3 1.42-1.42L13.41 12l6.3-6.29-1.42-1.42L12 10.59z"/>
+					</svg>
+				</button>
+			</div>
+			<div class="modalBody directoryPanel">
+				<p id="confirmModalMessage"></p>
+				<ul id="confirmModalList" class="healthList" hidden></ul>
+				<div id="confirmModalActions" class="directoryActions"></div>
+			</div>
+		</div>
+	</div>
 
 	<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

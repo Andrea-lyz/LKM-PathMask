@@ -5,6 +5,7 @@
 	const maxPaths = 256;
 	const maxConfigBytes = 131072;
 	const maxUser = 21474;
+	const maxUid = 2147483647;
 	const packagePattern = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)*$/;
 
 	function byteLength(text) {
@@ -17,11 +18,46 @@
 		return count;
 	}
 
-	function validPath(path) {
-		return typeof path === "string" && path === path.trim() && path.startsWith("/")
-			&& !/^\/+$/u.test(path) && path.length <= 255 && !/[,;\x00-\x1f\x7f]/.test(path)
-			&& byteLength(path) <= 255;
+	function stripPathPrefixes(path) {
+		let inner = String(path || "");
+		if (/^any:[A-Za-z0-9_-]+:/.test(inner)) inner = inner.replace(/^any:[A-Za-z0-9_-]+:/, "");
+		if (inner.startsWith("dir:")) inner = inner.slice(4);
+		return inner;
 	}
+
+	function isDynamicPath(path) {
+		if (typeof path !== "string") return false;
+		if (/^(?:any:[A-Za-z0-9_-]+:|dir:)/.test(path)) return true;
+		return /\?\?\?|[*?[]/.test(path);
+	}
+
+	function validPath(path) {
+		if (typeof path !== "string" || path !== path.trim() || path.length > 255
+			|| /[,;\x00-\x1f\x7f]/.test(path) || byteLength(path) > 255) return false;
+		const noGroup = path.replace(/^any:[A-Za-z0-9_-]+:/, "");
+		const hasDir = noGroup.startsWith("dir:");
+		const inner = hasDir ? noGroup.slice(4) : noGroup;
+		if (!inner.startsWith("/") || /^\/+$/u.test(inner)) return false;
+		if (hasDir) {
+			const trimmed = inner.replace(/\/+$/u, "");
+			if (trimmed.lastIndexOf("/") <= 0) return false;
+		}
+		return true;
+	}
+
+	function validAppUid(value) {
+		const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value)
+			: typeof value === "string" ? value.trim() : "";
+		if (!/^[1-9][0-9]*$/.test(text)) return null;
+		const uid = Number(text);
+		if (!Number.isSafeInteger(uid) || uid > maxUid) return null;
+		const appId = uid % 100000;
+		return appId >= 10000 && appId <= 19999 ? uid : null;
+	}
+
+	const uidKey = uid => "uid:" + uid;
+	const isUidKey = key => typeof key === "string" && key.startsWith("uid:") && validAppUid(key.slice(4)) !== null;
+	const uidFromKey = key => typeof key === "string" && key.startsWith("uid:") ? validAppUid(key.slice(4)) : null;
 
 	function appKey(app) {
 		const uid = /^\d+$/.test(app.uid) ? Number(app.uid) : NaN;
@@ -29,17 +65,25 @@
 		return user + ":" + app.pkg;
 	}
 
-	const keyOf = row => (row.userId ?? "?") + ":" + row.packageName;
+	const keyOf = row => row.uid !== undefined ? uidKey(row.uid) : (row.userId ?? "?") + ":" + row.packageName;
 	const record = value => !!value && typeof value === "object" && !Array.isArray(value);
-	function cleanProfile(row) {
-		if (!record(row) || typeof row.packageName !== "string" || row.packageName.length > 255
-			|| !packagePattern.test(row.packageName)
-			|| !(row.userId === null || Number.isSafeInteger(row.userId) && row.userId >= 0 && row.userId <= maxUser)
-			|| typeof row.enabled !== "boolean" || typeof row.filterDirectory !== "boolean"
+	function cleanFlagsAndPaths(row) {
+		if (!record(row) || typeof row.enabled !== "boolean" || typeof row.filterDirectory !== "boolean"
 			|| !Array.isArray(row.paths) || row.paths.length > maxPaths
 			|| !row.paths.every(validPath) || new Set(row.paths).size !== row.paths.length) return null;
-		return { packageName: row.packageName, userId: row.userId, enabled: row.enabled,
-			filterDirectory: row.filterDirectory, paths: row.paths.slice() };
+		return { enabled: row.enabled, filterDirectory: row.filterDirectory, paths: row.paths.slice() };
+	}
+	function cleanProfile(row) {
+		const base = cleanFlagsAndPaths(row);
+		if (!base) return null;
+		if (row.uid !== undefined) {
+			const uid = validAppUid(row.uid);
+			return uid === null ? null : { uid, ...base };
+		}
+		if (typeof row.packageName !== "string" || row.packageName.length > 255
+			|| !packagePattern.test(row.packageName)
+			|| !(row.userId === null || Number.isSafeInteger(row.userId) && row.userId >= 0 && row.userId <= maxUser)) return null;
+		return { packageName: row.packageName, userId: row.userId, ...base };
 	}
 
 	function decodeRules(text) {
@@ -50,9 +94,13 @@
 		for (const line of text.split(/\r?\n/)) {
 			if (/^ *$|^#/.test(line)) continue;
 			const header = /^app +(0|[1-9][0-9]*) +([^ ]+) +([01]) +([01]) *$/.exec(line);
-			if (header) {
-				const profile = cleanProfile({ userId: Number(header[1]), packageName: header[2],
-					enabled: header[3] === "1", filterDirectory: header[4] === "1", paths: [] });
+			const uidHeader = header ? null : /^uid +([1-9][0-9]*) +([01]) +([01]) *$/.exec(line);
+			if (header || uidHeader) {
+				const profile = header
+					? cleanProfile({ userId: Number(header[1]), packageName: header[2],
+						enabled: header[3] === "1", filterDirectory: header[4] === "1", paths: [] })
+					: cleanProfile({ uid: uidHeader[1],
+						enabled: uidHeader[2] === "1", filterDirectory: uidHeader[3] === "1", paths: [] });
 				if (!profile || profiles.size >= maxProfiles || profiles.has(keyOf(profile))) return null;
 				current = { enabled: profile.enabled, filterDirectory: profile.filterDirectory, paths: [] };
 				profiles.set(keyOf(profile), current);
@@ -70,18 +118,28 @@
 		const out = [];
 		let pathCount = 0;
 		for (const [key, value] of [...profiles].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-			const match = /^(0|[1-9][0-9]*):(.+)$/.exec(key);
-			if (!match) return null;
-			const row = cleanProfile({ ...value, userId: Number(match[1]), packageName: match[2] });
+			const uid = uidFromKey(key);
+			let row = null;
+			if (uid !== null) {
+				row = cleanProfile({ ...value, uid });
+			} else {
+				const match = /^(0|[1-9][0-9]*):(.+)$/.exec(key);
+				if (match) row = cleanProfile({ ...value, userId: Number(match[1]), packageName: match[2] });
+			}
 			if (!row) return null;
 			if (row.enabled) pathCount += row.paths.length;
 			if (pathCount > maxPaths) return null;
-			out.push("app " + row.userId + " " + row.packageName + " " + Number(row.enabled) + " " + Number(row.filterDirectory));
+			out.push(row.uid !== undefined
+				? "uid " + row.uid + " " + Number(row.enabled) + " " + Number(row.filterDirectory)
+				: "app " + row.userId + " " + row.packageName + " " + Number(row.enabled) + " " + Number(row.filterDirectory));
 			for (const path of row.paths) out.push("path " + path);
 		}
 		const text = out.length ? out.join("\n") + "\n" : "";
 		return byteLength(text) <= maxConfigBytes ? { text, pathCount } : null;
 	}
 
-	window.PathMaskProfileDrafts = Object.freeze({ validPath, appKey, decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes });
+	window.PathMaskProfileDrafts = Object.freeze({
+		validPath, stripPathPrefixes, isDynamicPath, validAppUid, appKey, uidKey, isUidKey, uidFromKey,
+		decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes,
+	});
 })();

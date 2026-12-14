@@ -4,7 +4,7 @@
 	font: var(--md-sys-typescale-body-large);
 	/* Heights include wrapped labels and device insets (see observeChromeOffsets). */
 	scroll-padding-top: calc(var(--topbar-h, 4rem) + var(--tabs-h, 3rem) + var(--space-2));
-	scroll-padding-bottom: calc(var(--actions-h, 0px) + var(--glass-dock-clearance));
+	scroll-padding-bottom: var(--glass-dock-clearance);
 }
 
 *, *::before, *::after {
@@ -15,7 +15,7 @@ body {
 	min-height: 100vh;
 	min-height: 100dvh;
 	margin: 0;
-	padding-bottom: calc(var(--actions-h, 0px) + var(--glass-dock-clearance));
+	padding-bottom: var(--glass-dock-clearance);
 	overflow-wrap: anywhere;
 }
 
@@ -140,7 +140,7 @@ button:disabled {
 	background: var(--md-sys-color-surface);
 }
 
-.topbarInner, .appIdentity, .topActions {
+.topbarInner, .appIdentity {
 	display: flex;
 	min-width: 0;
 	align-items: center;
@@ -201,16 +201,64 @@ button:disabled {
 	color: var(--md-sys-color-error);
 }
 
-.topActions {
+.topActionsWrap {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
 	flex: none;
 	margin-inline-start: auto;
+	gap: 2px;
+}
+
+.topActions, .topEditActions {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(4.25rem, auto));
+	justify-items: center;
+	align-items: center;
 	gap: var(--space-1);
+}
+
+.topEditActions[hidden] {
+	display: none;
 }
 
 .topTextButton {
 	--button-fg: var(--md-sys-color-on-surface-variant);
 	min-width: var(--touch-target);
 	padding-inline: var(--space-3);
+}
+
+.topActionBtn {
+	--button-bg: transparent;
+	--button-fg: var(--md-sys-color-on-surface-variant);
+	--button-outline: transparent;
+	display: inline-flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 2px;
+	width: 100%;
+	min-width: var(--touch-target);
+	min-height: 2.75rem;
+	padding: 4px 2px;
+	border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.topActionBtn svg {
+	width: 1.25rem;
+	height: 1.25rem;
+	flex: none;
+}
+
+.topActionBtn span {
+	font-size: 0.6875rem;
+	font-weight: 600;
+	line-height: 1.1;
+	white-space: nowrap;
+}
+
+.topActionBtn.topActionPrimary {
+	--button-fg: var(--md-sys-color-primary);
 }
 
 .tabs {
@@ -353,6 +401,65 @@ main {
 	display: block;
 	font: var(--md-sys-typescale-title-large);
 	font-variant-numeric: tabular-nums;
+}
+
+.metric[hidden] {
+	display: none;
+}
+
+.metricWarning {
+	--metric-bg: var(--status-warning-container);
+	--metric-fg: var(--status-on-warning-container);
+	--metric-label: var(--status-on-warning-container);
+}
+
+.previewBanner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3);
+	padding: var(--space-2) var(--space-4);
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-large);
+	background: var(--status-warning-container);
+	color: var(--status-on-warning-container);
+	font: var(--md-sys-typescale-body-medium);
+}
+
+.previewBanner[hidden] {
+	display: none;
+}
+
+.previewBanner button {
+	flex: none;
+}
+
+.immediateTag {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px var(--space-2);
+	margin-inline-start: var(--space-1);
+	border-radius: var(--md-sys-shape-corner-full);
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+	font: var(--md-sys-typescale-label-medium);
+	vertical-align: middle;
+}
+
+.topActionBtn, .hasPendingBadge {
+	position: relative;
+}
+
+.hasPendingDot::after {
+	content: "";
+	position: absolute;
+	top: 4px;
+	right: 6px;
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--md-sys-color-error);
+	box-shadow: 0 0 0 1.5px var(--md-sys-color-surface);
 }
 
 .panel {
@@ -741,29 +848,10 @@ textarea {
 	margin-top: var(--space-3);
 }
 
-.actions {
-	position: fixed;
-	z-index: 19;
-	inset: auto 0 calc(var(--glass-dock-height) + var(--glass-dock-bottom) + var(--space-2));
-	border-top: 1px solid var(--md-sys-color-outline-variant);
-	background: var(--md-sys-color-surface-container);
-}
-
-.actionsInner {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr);
-	gap: var(--space-2);
-	padding-block: var(--space-2);
-}
-
-.actions button {
-	padding-inline: var(--space-2);
-}
-
 .toast {
 	position: fixed;
 	z-index: 30;
-	inset: auto var(--gutter) calc(var(--actions-h, 0px) + var(--glass-dock-clearance));
+	inset: auto var(--gutter) var(--glass-dock-clearance);
 	width: auto;
 	max-width: 32rem;
 	max-height: 40vh;
@@ -785,8 +873,13 @@ textarea {
 	padding: var(--space-4);
 }
 
-.modal[hidden], .toast[hidden], .hint[hidden], .verdictBox[hidden] {
+.modal[hidden], .toast[hidden], .hint[hidden], .verdictBox[hidden], .healthList[hidden] {
 	display: none;
+}
+
+#confirmModalList {
+	max-height: 40vh;
+	overflow-y: auto;
 }
 
 .modalBackdrop {
@@ -1011,6 +1104,15 @@ textarea {
 }
 
 @media (max-width: 36rem) {
+	.topActions, .topEditActions {
+		grid-template-columns: repeat(3, 3rem);
+	}
+
+	.topActions .topTextButton, .topActions .iconButton {
+		min-height: 2.5rem;
+		height: 2.5rem;
+	}
+
 	.topTextButton {
 		position: relative;
 		width: var(--touch-target);
@@ -1071,15 +1173,6 @@ textarea {
 
 	.panel {
 		padding: var(--space-5);
-	}
-
-	.actionsInner {
-		grid-template-columns: repeat(3, minmax(0, auto));
-		justify-content: end;
-	}
-
-	.actions button {
-		padding-inline: var(--space-4);
 	}
 }
 

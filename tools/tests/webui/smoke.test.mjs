@@ -122,9 +122,13 @@ async function bootPage(options = {}) {
 	return page;
 }
 
-// Wait for the load-time refreshConfig + automatic diagnostic to finish.
-async function bootReady(page, label = "诊断已生成") {
-	await waitFor(page, () => page.$("#statusText").textContent === label, `status "${label}"`);
+// Wait for the load-time refreshConfig to finish (startup no longer auto-runs diagnostics).
+async function bootReady(page, label = "") {
+	await waitFor(page, () => {
+		if (page.pm().busy) return false;
+		const text = page.$("#statusText").textContent;
+		return label ? text === label : (text === "模块已加载" || text === "模块未加载");
+	}, label ? `status "${label}"` : "initial config load");
 	return page;
 }
 
@@ -171,16 +175,46 @@ function assertEqual(actual, expected, message) {
 
 /* ------------------------------------------------------------------ */
 
-test("page boots without an error reaching #statusText", async () => {
+test("page boots without an error reaching #statusText and skips auto-diagnostic", async () => {
 	const page = await bootReady(await bootPage());
 	try {
 		const status = page.$("#statusText").textContent;
 		assert(!/脚本错误|Script error|Promise 错误|ERROR:/.test(status),
 			`status line reports a failure: ${status}`);
 		assertEqual(page.thrown.length, 0, `uncaught errors during boot: ${page.thrown.join(" | ")}`);
-		assert(page.$("#verdictBox").hidden === false, "verdict box should be revealed after a diagnostic run");
+		assert(page.$("#verdictBox").hidden === true, "startup must not auto-run diagnostics");
+		assert(!page.stub.calls.some(c => c.includes("logcat -d -s pathmask")), "startup does not run logcat diagnostic");
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#verdictBox").hidden === false, "manual diagnostic run");
 		assert(page.$("#reportOutput").value.includes("PathMask"), "report textarea should be filled in");
 	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("read-only diagnostics run asynchronously without locking unrelated controls", async () => {
+	let wedgeDiag = false;
+	const page = await bootReady(await bootPage({ execTimeoutMs: 400, stub: {
+		hang: (cmd) => wedgeDiag && cmd.includes("logcat -d -s pathmask"),
+	} }));
+	try {
+		wedgeDiag = true;
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => page.$("#runDiagnosticBtn").disabled === true, "diagnostic button locked while in flight");
+		assertEqual(page.$("#saveBtn").disabled, true, "save is disabled off editor pages");
+		assertEqual(page.$("#pauseBtn").disabled, false, "pause remains interactive during read-only diagnostic");
+		assertEqual(page.$("#reloadBtn").disabled, false, "reload remains interactive during read-only diagnostic");
+		assertEqual(page.$("#refreshBtn").disabled, false, "refresh remains interactive during read-only diagnostic");
+		assertEqual(page.$("#loadAppsBtn").disabled, false, "load apps remains interactive during read-only diagnostic");
+		page.$("#dock-settings").click();
+		assertEqual(page.$("#saveBtn").disabled, false, "save is enabled on general editor during read-only diagnostic");
+		page.$("#dock-apps").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "navigation stays responsive during diagnostic");
+		wedgeDiag = false;
+		await waitFor(page, () => page.$("#runDiagnosticBtn").disabled === false, "diagnostic recovers after timeout");
+	} finally {
+		wedgeDiag = false;
 		await settle(page);
 		page.close();
 	}
@@ -541,6 +575,8 @@ test("whitelist diagnostics and rows honor the active UID set", async () => {
 		if (command.includes("/parameters/deny_uids")) return { stdout: "0,1000,2000" };
 	} } }));
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "whitelist diagnostic");
 		assert(!page.pm().lastSnapshot.facts.stale.scope && !page.pm().lastSnapshot.facts.stale.denyUids, "a dormant config is not a stale running scope");
 		page.$("#dock-apps").click();
 		await waitFor(page, () => page.$$(".allowAppRow").length === 3, "manual whitelist");
@@ -560,6 +596,8 @@ test("blacklist diagnosis uses stored profiles instead of dormant shared paths",
 		if (command.includes("--check-app-profiles")) return { stdout: "" };
 	} } }));
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "blacklist diagnostic");
 		assertEqual(page.pm().lastSnapshot.facts.confTargetCount, 0, "dormant paths not counted");
 		assertEqual(page.pm().lastSnapshot.facts.appPathCount, 1, "path count comes from the kernel receipt");
 		page.$('#homePanel input[value="global"]').click();
@@ -578,10 +616,10 @@ test("the glass Dock reuses production pages and keeps the current settings subp
 		assertEqual(page.$$("#mainDock .liquidDockItem").length, 3, "three real Dock items");
 		assertEqual(page.$$("#mainDock .liquidPill").length, 1, "one glass indicator");
 		assert(page.$("#homePanel").classList.contains("active"), "home is initial");
-		assert(page.$(".actions").hidden, "home hides editing actions");
+		assert(!page.$(".actions").hidden, "home shows topbar quick actions");
 		page.$("#dock-apps").click();
 		assert(page.$("#appsPanel").classList.contains("active"), "apps opens the installed-app directory");
-		assert(page.$(".actions").hidden, "directory cannot apply changes");
+		assert(!page.$(".actions").hidden, "directory keeps topbar quick actions visible");
 		assert(!page.$("#openLegacyRulesBtn"), "legacy rules entry is removed from Settings");
 		page.$("#dock-home").click();
 		page.$('#homePanel input[name="scope"][value="global"]').click();
@@ -590,7 +628,9 @@ test("the glass Dock reuses production pages and keeps the current settings subp
 		assert(!page.$(".actions").hidden, "editing keeps save and reload available");
 		page.$("#dock-settings").click();
 		assert(page.$("#generalPanel").classList.contains("active"), "settings opens general");
+		assert(!page.$(".actions").hidden, "settings keeps topbar quick actions visible");
 		page.$("#tab-logs").click();
+		assert(!page.$(".actions").hidden, "settings subpages keep topbar quick actions visible");
 		assertEqual(page.$('#mainDock [aria-current="page"]').id, "dock-settings", "subpage preserves Dock selection");
 		page.$("#dock-home").click();
 		assert(page.$("#settingsShell").hidden, "leaving settings hides its contents");
@@ -647,13 +687,13 @@ test("the installed app directory keeps per-app drafts isolated and never applie
 		page.$(".directoryRow").click();
 		assertEqual(JSON.stringify(paths()), JSON.stringify([sample]), "draft survives page changes");
 		assert(page.$("#draftDirectoryFilter").checked, "restores draft feature");
-		assertEqual(page.stub.calls.length, shellCalls, "draft flow performs no shell calls");
+		assertEqual(page.stub.calls.slice(shellCalls).filter((c) => !c.includes("#PM_PROFILE_PROBE")).length, 0, "draft flow performs no write or list shell calls");
 		page.$("#directoryBackBtn").click();
 		search("1000");
 		assertEqual(page.$$(".directoryRow").length, 0, "system apps are hidden by default");
 		page.$("#directorySystemInput").click();
 		await waitFor(page, () => page.$$(".directoryRow").length === 1, "include system apps");
-		assertEqual(page.stub.calls.length, shellCalls, "native reader needs no shell fallback");
+		assertEqual(page.stub.calls.slice(shellCalls).filter((c) => !c.includes("#PM_PROFILE_PROBE")).length, 0, "native reader needs no shell fallback");
 	} finally {
 		await settle(page);
 		page.close();
@@ -750,7 +790,9 @@ function profileBridge({ initial = null, noReceipt = false } = {}) {
 async function saveNewProfile(page) {
 	page.$("#dock-apps").click();
 	await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory");
-	page.$(".directoryRow").click();
+	const target = page.$$("#directoryList .directoryRow").find(row => !row.querySelector(".directoryBadge"))
+		|| page.$("#directoryList .directoryRow");
+	target.click();
 	const pkg = page.$("#detailAppPackage").textContent;
 	const path = "/data/local/tmp/new-profile";
 	const input = page.$("#draftPathInput");
@@ -897,14 +939,214 @@ test("profile codec rejects ambiguous and overlong paths", async () => {
 		}
 		assert(codec.validPath("/" + "a".repeat(254)), "255 bytes accepted");
 		assert(codec.decodeRules("path /fixture") === null, "orphan path is not an empty config");
-		const profiles = codec.decodeRules("app 0 com.example.fixture 1 0\npath /fixture/owner\napp 10 com.example.fixture 0 1\npath /fixture/work\n");
-		assert(profiles?.has("0:com.example.fixture") && profiles.has("10:com.example.fixture"), "Android users remain distinct");
+		const profiles = codec.decodeRules("app 0 com.example.fixture 1 0\npath /fixture/owner\napp 10 com.example.fixture 0 1\npath /fixture/work\nuid 99910234 1 1\npath /fixture/dual\n");
+		assert(profiles?.has("0:com.example.fixture") && profiles.has("10:com.example.fixture") && profiles.has("uid:99910234"),
+			"Android users and manual UIDs remain distinct");
+		const encoded = codec.encodeRules(profiles);
+		assert(encoded && encoded.text.includes("uid 99910234 1 1\npath /fixture/dual\n") && encoded.pathCount === 2,
+			"codec round-trips manual UID rules");
+		for (const badUid of ["0", "1000", "2000", "9999", "20000", "99000", "010123", "2147483648"]) {
+			assert(codec.validAppUid(badUid) === null, "reject non-ordinary UID " + badUid);
+			assert(codec.decodeRules("uid " + badUid + " 1 1\npath /fixture/a\n") === null, "reject invalid stored uid " + badUid);
+		}
+		assertEqual(codec.validAppUid("10519"), 10519, "ordinary user-0 UID accepted");
+		assertEqual(codec.validAppUid("99910234"), 99910234, "ordinary multi-user UID accepted");
+	} finally { await settle(page); page.close(); }
+});
+
+test("manual blacklist UID rules can be added, applied with deduplicated receipt, and removed", async () => {
+	const root = "/data/adb/pathmask/";
+	const initial = "app 0 com.chunqiunativecheck 1 0\npath /data/local/tmp/shared\n";
+	let onDisk = initial;
+	const stagedChunks = [];
+	const page = await bootReady(await bootPage({ stub: {
+		conf: {
+			[root + "rule_mode.conf"]: "deny",
+			[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+		},
+		respond(command) {
+			if (command.includes("profile_snapshot || exit 22")) {
+				return { stdout: "a".repeat(64) + "\n" + Buffer.from(onDisk).toString("base64") };
+			}
+			if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+				stagedChunks.length = 0;
+				return { stdout: "/data/adb/pathmask/.profile-write.uid001\n" };
+			}
+			if (command.includes(">> '/data/adb/pathmask/.profile-write.uid001/candidate'")) {
+				stagedChunks.push(command);
+				return { stdout: "" };
+			}
+			if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+				// Simulate deduplication (2 raw paths -> 1 kernel path) when app+uid overlap,
+				// or exact 1 path after manual UID deletion.
+				const committed = /grep -Fxq "PATHMASK_APP_PROFILES_OK \$request (\d+)"/.exec(command)?.[1] || "1";
+				return { stdout: "PATHMASK_APP_PROFILES_OK 12345 " + committed + "\n" };
+			}
+		},
+	} }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+
+		// Reject non-ordinary UIDs such as 2000 (shell).
+		page.$("#manualUidInput").value = "2000";
+		page.$("#manualUidForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assert(!page.$("#manualUidError").hidden, "non-ordinary UID shows validation error");
+		assert(page.$("#appsPanel").classList.contains("active"), "stays on list on invalid UID");
+
+		// Add ordinary multi-user/shared UID 99910234 -> opens detail editor.
+		page.$("#manualUidInput").value = "99910234";
+		page.$("#manualUidForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assert(page.$("#appDetailPanel").classList.contains("active"), "valid UID opens detail editor");
+		assertEqual(page.$("#detailAppName").textContent, "UID 99910234", "detail title shows UID");
+
+		page.$("#draftEnabled").checked = true;
+		fireChange(page, page.$("#draftEnabled"));
+		page.$("#draftDirectoryFilter").checked = true;
+		fireChange(page, page.$("#draftDirectoryFilter"));
+		page.$("#draftPathInput").value = "/data/local/tmp/shared";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		page.$("#saveAppDraftBtn").click();
+		page.$("#directoryBackBtn").click();
+
+		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "manual UID row rendered");
+		assertEqual(page.$("#manualUidCount").textContent, "1", "manual UID badge count updated");
+
+		// Apply to module (accepts deduplicated receipt count <= encoded pathCount).
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("内核已确认 1"), "manual UID applied");
+		assert(stagedChunks.some(c => c.includes("uid 99910234 1 1") && c.includes("/data/local/tmp/shared")),
+			"staged config includes manual uid rule");
+		onDisk = initial + "uid 99910234 1 1\npath /data/local/tmp/shared\n";
+
+		// Remove manual UID rule and apply again -> prunes uid block from staged config.
+		page.$("#manualUidList .directoryRow").click();
+		assert(!page.$("#removeManualUidBtn").hidden, "remove button visible for manual UID");
+		page.$("#removeManualUidBtn").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "returns to list after marking UID for removal");
+		assert(page.$("#manualUidList .directoryRow").textContent.includes("待删除"), "shows pending removal badge");
+
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$$("#manualUidList .directoryRow").length === 0, "manual UID removed after apply");
+		assert(!stagedChunks.some(c => c.includes("uid 99910234")), "pruned uid rule from staged config");
+	} finally { await settle(page); page.close(); }
+});
+
+test("batch-by-path editor adds and removes paths across multiple apps and manual UIDs", async () => {
+	const existing = "app 0 com.chunqiunativecheck 1 1\npath /data/local/tmp/reused\n";
+	const page = await bootReady(await bootPage({ stub: profileBridge({ initial: existing }) }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+
+		page.$("#openBatchPathsBtn").click();
+		assert(page.$("#batchPathsPanel").classList.contains("active"), "opens batch-by-path subpage");
+		assert(!page.$("#batchExistingPathsWrap").hidden, "shows existing paths for quick reuse");
+
+		// Tap existing path chip + add a new path.
+		const chip = page.$("#batchExistingPaths .batchChip");
+		assertEqual(chip.textContent, "/data/local/tmp/reused", "lists existing path chip");
+		chip.click();
+		assertEqual(page.$("#batchExistingPaths .batchChip").getAttribute("aria-pressed"), "true", "chip toggles selected");
+
+		page.$("#batchPathInput").value = "/data/local/tmp/batch-new";
+		page.$("#batchPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assertEqual(page.$$("#batchPathList code").length, 2, "two paths staged in batch panel");
+
+		// Select two apps and add an extra manual UID.
+		const cb1 = page.$('input[data-batch-key="0:com.eltavine.duckdetector"]');
+		const cb2 = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cb1.checked = true; fireChange(page, cb1);
+		cb2.checked = true; fireChange(page, cb2);
+		page.$("#batchExtraUidsInput").value = "99910234";
+		page.$("#batchExtraUidsInput").dispatchEvent(new page.window.Event("input", { bubbles: true }));
+		assert(!page.$("#batchWriteDraftBtn").disabled, "write batch draft enabled");
+
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#appsPanel").classList.contains("active"), "returns to app list after batch write");
+		assert(page.$("#profileApplyState").textContent.includes("已为 3 个目标写入 2 条路径草稿"), "announces batch summary");
+		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "extra manual UID appears in manual UID list");
+		assert(!page.$("#applyProfilesBtn").disabled, "apply button enabled for batch drafts");
+
+		// Inspect one app to verify both paths, enabled, and filterDirectory were set.
+		page.$('.directoryRow[data-directory-key="0:luna.safe.luna"]').click();
+		assert(page.$("#draftEnabled").checked && page.$("#draftDirectoryFilter").checked, "batch enabled rule and directory filter");
+		const paths = page.$$("#draftPathList code").map(n => n.textContent);
+		assert(paths.includes("/data/local/tmp/reused") && paths.includes("/data/local/tmp/batch-new"), "both batch paths added");
+		page.$("#directoryBackBtn").click();
+
+		// Batch remove /data/local/tmp/batch-new from luna.safe.luna.
+		page.$("#openBatchPathsBtn").click();
+		page.$("#batchPathInput").value = "/data/local/tmp/batch-new";
+		const removeRadio = page.$('input[name="batchAction"][value="remove"]');
+		removeRadio.checked = true; fireChange(page, removeRadio);
+		assert(page.$("#batchAddOptions").hidden, "add-only options hide in remove mode");
+		const cbLuna = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cbLuna.checked = true; fireChange(page, cbLuna);
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#profileApplyState").textContent.includes("已从 1 个目标移除 1 条路径草稿"), "announces batch removal");
+
+		page.$('.directoryRow[data-directory-key="0:luna.safe.luna"]').click();
+		const remaining = page.$$("#draftPathList code").map(n => n.textContent);
+		assertEqual(remaining.length, 1, "removed path is gone while other path stays");
+		assertEqual(remaining[0], "/data/local/tmp/reused", "unremoved path preserved");
+	} finally { await settle(page); page.close(); }
+});
+
+test("directory pins enabled and saved apps to top and keeps position when disabling until refresh", async () => {
+	// Alphabetical labels: Duck Detector < Luna < Native Check.
+	// Native Check is enabled, Luna has a disabled saved rule, Duck Detector is unconfigured.
+	const initial = [
+		"app 0 com.chunqiunativecheck 1 1",
+		"path /data/local/tmp/native",
+		"app 0 luna.safe.luna 0 0",
+		"path /data/local/tmp/luna",
+		"",
+	].join("\n");
+	const page = await bootReady(await bootPage({ stub: profileBridge({ initial }) }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		const order = () => page.$$("#directoryList .directoryRow").map(row => row.dataset.directoryKey);
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:com.chunqiunativecheck",
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+		]), "pins enabled first, then saved-disabled, then unconfigured alphabetically");
+
+		// Disable and clear Native Check, save draft, and return to main list -> position must NOT jump.
+		page.$('.directoryRow[data-directory-key="0:com.chunqiunativecheck"]').click();
+		page.$("#draftEnabled").checked = false;
+		fireChange(page, page.$("#draftEnabled"));
+		page.$("#draftDirectoryFilter").checked = false;
+		fireChange(page, page.$("#draftDirectoryFilter"));
+		page.$("#draftPathList button").click();
+		page.$("#saveAppDraftBtn").click();
+		page.$("#directoryBackBtn").click();
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:com.chunqiunativecheck",
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+		]), "cancelling config preserves row position on return to list");
+
+		// Next explicit list refresh re-sorts according to updated enabled/saved state.
+		page.$("#refreshDirectoryBtn").click();
+		await waitFor(page, () => order()[0] === "0:luna.safe.luna", "refresh updates list order");
+		assertEqual(JSON.stringify(order()), JSON.stringify([
+			"0:luna.safe.luna",
+			"0:com.eltavine.duckdetector",
+			"0:com.chunqiunativecheck",
+		]), "cleared Native Check moves back to alphabetical unconfigured order after refresh");
 	} finally { await settle(page); page.close(); }
 });
 
 test("log tabs publish their state as toggle buttons", async () => {
 	const page = await bootReady(await bootPage());
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#statusText").textContent === "诊断已生成", "diagnostic populates logs");
 		assertEqual(page.$(".logTabs").getAttribute("role"), "group", "log tabs are a group, not a tablist");
 		page.$('.logTab[data-log="kernel"]').click();
 		assertEqual(page.$('.logTab[data-log="kernel"]').getAttribute("aria-pressed"), "true", "pressed state follows the visible log");
@@ -1038,11 +1280,14 @@ test("toast is a live region so feedback is announced", async () => {
 test("switching language translates markup and already-rendered text", async () => {
 	const page = await bootReady(await bootPage());
 	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#verdictBox").hidden === false, "diagnostic renders verdict");
 		page.$("#dock-settings").click();
 		page.$('.langOption[data-lang="en"]').click();
 		await sleep(30);
 		assertEqual(page.document.documentElement.lang, "en", "<html lang> follows the switch");
-		assertEqual(page.$("#saveBtn").textContent, "Save config", "static button translated");
+		assertEqual(page.$("#saveBtn").textContent.trim(), "Save", "static button translated");
+		assertEqual(page.$("#saveBtn").getAttribute("title"), "Save config", "static button title translated");
 		assertEqual(page.$("#moduleState").textContent, "Loaded", "summary card translated");
 		assertEqual(page.$("#tab-general").getAttribute("aria-selected"), "true", "tab state survives the switch");
 		// The verdict box is built from JS strings; before the fix it was
@@ -1056,7 +1301,8 @@ test("switching language translates markup and already-rendered text", async () 
 		// including the inline <code> inside hints.
 		page.$('.langOption[data-lang="zh"]').click();
 		await sleep(30);
-		assertEqual(page.$("#saveBtn").textContent, "保存配置", "switching back restores Chinese");
+		assertEqual(page.$("#saveBtn").textContent.trim(), "保存", "switching back restores Chinese");
+		assertEqual(page.$("#saveBtn").getAttribute("title"), "保存配置", "switching back restores Chinese title");
 		assert(page.$(".switchRow .hint code") !== null, "inline <code> in a hint survives the round trip");
 		assertEqual(page.$("#moduleState").textContent, "已加载", "dynamic text restored");
 	} finally {
@@ -1109,9 +1355,13 @@ test("an unanswered exec times out, releases the busy lock, and recovers", async
 		assert(/超时|timed out/.test(page.$("#toast").textContent),
 			`toast should explain the timeout, got: ${page.$("#toast").textContent}`);
 		await waitFor(page, () => page.pm().busy === false, "busy to be released");
-		for (const sel of ["#refreshBtn", "#saveBtn", "#reloadBtn", "#pauseBtn", "#runDiagnosticBtn"]) {
+		assertEqual(page.$("#saveBtn").disabled, true, "#saveBtn stays disabled on non-editor home page");
+		for (const sel of ["#refreshBtn", "#reloadBtn", "#pauseBtn", "#runDiagnosticBtn"]) {
 			assertEqual(page.$(sel).disabled, false, `${sel} must be usable again after a timeout`);
 		}
+		page.$("#dock-settings").click();
+		assertEqual(page.$("#saveBtn").disabled, false, "#saveBtn is usable on general editor after timeout");
+		page.$("#dock-home").click();
 		assertEqual(page.stub.pending.length, 1, "exactly one command was left unanswered");
 
 		// The abandoned command finishes late. The manager calls the
@@ -1203,6 +1453,427 @@ test("the system-apps toggle snaps back when another action is running", async (
 		assertEqual(toggle.checked, before, "the toggle must not change while busy");
 		assert(!page.stub.calls.slice(callsBefore).some((c) => c.includes("pm list packages")),
 			"no app load while busy");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("blacklist wildcard and prefix rules validate and accept dynamic kernel receipts", async () => {
+	const baseBridge = profileBridge();
+	const conf = {
+		...baseBridge.conf,
+		"/data/adb/pathmask/boot_state": "state=loaded\nrule_mode=deny",
+	};
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("#PM_PROFILE_PROBE")) {
+					return { stdout: "GLOB_HIT\tdir:/dev/???/scene_mode_category\t2\nGLOB_EMPTY\t/data/local/tmp/nope_???/x\nOK\tany:g1:/data/local/tmp/ok\n" };
+				}
+				if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+					return { stdout: "PATHMASK_APP_PROFILES_OK 12345 0\n" };
+				}
+				return baseBridge.respond(command);
+			},
+		},
+	}));
+	try {
+		const codec = page.window.PathMaskProfileDrafts;
+		assert(codec.validPath("dir:/dev/???/scene_mode_category"), "accepts dir: + ??? wildcard");
+		assert(codec.validPath("any:grp_1:dir:/dev/???/scene"), "accepts any:<group>:dir: + ???");
+		assert(!codec.validPath("dir:any:grp_1:/dev/???/scene"), "rejects reversed prefix order");
+		assert(!codec.validPath("dir:/top"), "rejects dir:/top collapsing to root");
+
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory rows");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		const add = path => {
+			page.$("#draftPathInput").value = path;
+			page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		};
+		add("dir:/dev/???/scene_mode_category");
+		add("/data/local/tmp/nope_???/x");
+		add("any:g1:/data/local/tmp/ok");
+		page.$("#draftEnabled").click();
+		await waitFor(page, () => page.$$("#draftPathList .pathProbeBadge").length === 3, "probe pills rendered");
+		const pills = page.$$("#draftPathList .pathProbeBadge").map(n => n.textContent);
+		assertEqual(JSON.stringify(pills), JSON.stringify(["匹配 2 项", "暂未匹配", "存在"]), "shows glob/empty/ok probe pills");
+
+		page.$("#directoryBackBtn").click();
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("内核已确认 0"), "accepts dynamic 0-target receipt");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+function applyShellConfWrite(command, conf, stagedRef) {
+	if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+		stagedRef.value = "";
+		return { stdout: "/data/adb/pathmask/.profile-write.mock00\n" };
+	}
+	if (command.includes(">> '/data/adb/pathmask/.profile-write.mock00/candidate'")) {
+		const m = /printf '%s' '([\s\S]*)' >> '\/data\/adb\/pathmask\/\.profile-write\.mock00\/candidate'/.exec(command);
+		if (m) stagedRef.value += m[1].replace(/'\\''/g, "'");
+		return { stdout: "" };
+	}
+	const trunc = /: > '([^']+)'$/.exec(command);
+	if (trunc) {
+		conf[trunc[1]] = "";
+		return { stdout: "" };
+	}
+	const writeMatch = /; printf '%s\\n' (.+) > '([^']+)'$/.exec(command);
+	if (writeMatch) {
+		const vals = [];
+		const re = /'((?:[^']|'\\'')*)'/g;
+		let item;
+		while ((item = re.exec(writeMatch[1])) !== null) {
+			vals.push(item[1].replace(/'\\''/g, "'"));
+		}
+		conf[writeMatch[2]] = vals.join("\n") + "\n";
+		return { stdout: "" };
+	}
+	return null;
+}
+
+test("auto-saving drafts update pending state on change and submit from topbar reload", async () => {
+	const initial = "app 0 luna.safe.luna 1 0\npath /data/local/tmp/existing-profile\n";
+	const baseBridge = profileBridge({ initial });
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: baseBridge.conf,
+			respond(command) {
+				if (command.includes("#PM_PROFILE_PROBE")) return { stdout: "OK\t/data/local/tmp/existing-profile\nOK\t/data/local/tmp/auto-saved\n" };
+				return baseBridge.respond(command);
+			},
+		},
+	}));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		assertEqual(page.$("#detailDraftBadge").hidden, true, "saved app without edits hides draft badge");
+		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能", "saved app without edits hides draft heading suffix");
+		page.$("#draftPathInput").value = "/data/local/tmp/auto-saved";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		assertEqual(page.$("#draftSaveState").textContent, "已保存草稿（未应用）", "detail view marks auto-staged draft");
+		assertEqual(page.$("#detailDraftBadge").hidden, false, "edited app shows draft badge");
+		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能（草稿）", "edited app shows draft heading suffix");
+		// Go back WITHOUT clicking #saveAppDraftBtn — 2-layer auto-sync must retain draft.
+		page.$("#directoryBackBtn").click();
+		assert(!page.$("#directoryPendingBanner").hidden, "pending banner appears automatically on back");
+		assert(page.$("#reloadBtn").classList.contains("hasPendingDot"), "topbar reload button shows pending dot");
+
+		// Test #discardDraftChangesBtn inside detail panel reverts to stored paths.
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		assertEqual(page.$$("#draftPathList code").map(n => n.textContent).length, 2, "auto-staged path persists");
+		page.$("#discardDraftChangesBtn").click();
+		assertEqual(page.$$("#draftPathList code").map(n => n.textContent).length, 1, "discard reverts to stored path");
+		assertEqual(page.$("#detailDraftBadge").hidden, true, "discard hides draft badge again");
+		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能", "discard removes draft heading suffix");
+		page.$("#directoryBackBtn").click();
+		assert(page.$("#directoryPendingBanner").hidden, "pending banner clears after discard");
+		assert(!page.$("#reloadBtn").classList.contains("hasPendingDot"), "pending dot clears after discard");
+
+		// Re-add path, go back, and submit directly via topbar #reloadBtn (armed from #appsPanel).
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		page.$("#draftPathInput").value = "/data/local/tmp/auto-saved";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		page.$("#directoryBackBtn").click();
+		page.$("#reloadBtn").click();
+		await waitFor(page, () => page.$("#directoryPendingBanner").hidden === true && page.$("#profileApplyState").textContent.includes("内核已确认"), "topbar reload applies pending drafts directly");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("pre-apply missing literal path dialog supports prune, disable, and cancel", async () => {
+	const baseBridge = profileBridge();
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: baseBridge.conf,
+			respond(command) {
+				if (command.includes("#PM_PROFILE_PROBE")) {
+					return { stdout: "MISS\t/data/local/tmp/missing-one\nOK\t/data/local/tmp/still-here\n" };
+				}
+				return baseBridge.respond(command);
+			},
+		},
+	}));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		const add = path => {
+			page.$("#draftPathInput").value = path;
+			page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		};
+		add("/data/local/tmp/missing-one");
+		add("/data/local/tmp/still-here");
+		page.$("#draftEnabled").click();
+		page.$("#directoryBackBtn").click();
+
+		// 1. Cancel preserves draft untouched.
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "confirm modal opens for missing literal path");
+		const cancelBtn = page.$$("#confirmModalActions button").find(b => b.textContent.includes("取消"));
+		cancelBtn.click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === true && page.$("#profileApplyState").textContent.includes("已取消应用"), "cancel keeps drafts");
+
+		// 2. Prune drops missing path and commits the remaining valid path.
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "confirm modal opens again");
+		const pruneBtn = page.$$("#confirmModalActions button").find(b => b.textContent.includes("跳过失效路径"));
+		pruneBtn.click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("内核已确认 1"), "prune strips missing path and commits 1 path");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("reset confirmation modal backs up config and undo restores it", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "global_target_path.conf"]: "/data/local/tmp/before-reset\n",
+		[root + "boot_state"]: "state=loaded\nrule_mode=global",
+	};
+	const backup = {};
+	const stagedRef = { value: "" };
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
+					if (command.includes('for f in "$bdir"/*.conf')) {
+						for (const [k, v] of Object.entries(backup)) conf[k] = v;
+						for (const k of Object.keys(backup)) delete backup[k];
+						return { stdout: "OK\n" };
+					}
+					for (const [k, v] of Object.entries(conf)) {
+						if (k.endsWith(".conf")) backup[k] = v;
+					}
+					return { stdout: "" };
+				}
+				if (command.includes("[ -d ") && command.includes(".last-reset-backup") && command.includes("echo yes")) {
+					return { stdout: Object.keys(backup).length ? "yes\n" : "" };
+				}
+				const written = applyShellConfWrite(command, conf, stagedRef);
+				if (written) return written;
+			},
+		},
+	}));
+	try {
+		assertEqual(page.$("#undoResetBtn").hidden, true, "undo button hidden initially");
+		page.$("#dock-settings").click();
+		page.$('.tab[data-tab="diagnosis"]').click();
+
+		// Cancel leaves config intact.
+		page.$("#resetDefaultsBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "reset modal opens");
+		assert(page.$("#confirmModalMessage").textContent.includes("全局（1 条路径）"), "modal counts affected global paths");
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes("取消")).click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === true, "reset modal closes");
+		assert(conf[root + "global_target_path.conf"].includes("before-reset"), "cancel preserves global targets");
+
+		// Confirm creates backup and clears config, showing undo button.
+		page.$("#resetDefaultsBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "reset modal reopens");
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes("确认恢复")).click();
+		await waitFor(page, () => page.$("#toast").textContent.includes("已恢复默认配置"), "defaults restored");
+		assertEqual(conf[root + "rule_mode.conf"].trim(), "deny", "reset defaults rule_mode to deny");
+		assertEqual(conf[root + "global_target_path.conf"].trim(), "", "reset clears global targets");
+		assertEqual(page.$("#undoResetBtn").hidden, false, "undo button becomes visible");
+
+		// Undo restores prior files.
+		page.$("#undoResetBtn").click();
+		await waitFor(page, () => page.$("#toast").textContent.includes("已还原上次恢复前"), "undo toast shown");
+		assertEqual(conf[root + "rule_mode.conf"].trim(), "global", "undo restores rule_mode");
+		assert(conf[root + "global_target_path.conf"].includes("before-reset"), "undo restores global target path");
+		assertEqual(page.$("#undoResetBtn").hidden, true, "undo button hides after restore");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("prune stale configs removes uninstalled apps and missing paths while sparing globs and active global mode", async () => {
+	const root = "/data/adb/pathmask/";
+	let runningMode = "deny";
+	const conf = {
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+		[root + "app_profiles.conf"]: [
+			"app 0 luna.safe.luna 1 0",
+			"path /data/local/tmp/ok",
+			"path /data/local/tmp/missing",
+			"path dir:/dev/???/scene_mode_category",
+			"app 0 com.uninstalled.app 1 0",
+			"path /data/local/tmp/ok",
+		].join("\n") + "\n",
+		[root + "allow_packages.conf"]: "luna.safe.luna\ncom.uninstalled.allow\n",
+		[root + "global_target_path.conf"]: "/data/local/tmp/global-miss\n",
+	};
+	const stagedRef = { value: "" };
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("/parameters/scope_mode")) return { stdout: runningMode + "\n" };
+				if (command.includes("profile_snapshot || exit 22")) {
+					const body = conf[root + "app_profiles.conf"] || "";
+					return { stdout: "a".repeat(64) + "\n" + Buffer.from(body).toString("base64") };
+				}
+				if (command.includes("profile-write.mock00/candidate' '/data/adb/pathmask/app_profiles.conf'")) {
+					conf[root + "app_profiles.conf"] = stagedRef.value;
+					return { stdout: "" };
+				}
+				if (command.includes('mv "$candidate"') || command.includes("PATHMASK_APP_PROFILES_OK")) {
+					conf[root + "app_profiles.conf"] = stagedRef.value;
+					return { stdout: "PATHMASK_APP_PROFILES_OK 12345 1\n" };
+				}
+				if (command.includes("#PM_PROFILE_PROBE")) {
+					return { stdout: "OK\t/data/local/tmp/ok\nMISS\t/data/local/tmp/missing\nMISS\t/data/local/tmp/global-miss\n" };
+				}
+				if (command.includes("list packages --user 0")) {
+					return { stdout: "package:luna.safe.luna uid:10123\n" };
+				}
+				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
+					return { stdout: "" };
+				}
+				const written = applyShellConfWrite(command, conf, stagedRef);
+				if (written) return written;
+			},
+		},
+	}));
+	try {
+		page.$("#dock-settings").click();
+		page.$('.tab[data-tab="diagnosis"]').click();
+		page.$("#pruneStaleBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "prune modal opens");
+		const listText = page.$("#confirmModalList").textContent;
+		assert(listText.includes("com.uninstalled.app"), "flags uninstalled blacklist app");
+		assert(listText.includes("com.uninstalled.allow"), "flags uninstalled whitelist app");
+		assert(listText.includes("/data/local/tmp/missing"), "flags missing literal blacklist path");
+		assert(listText.includes("/data/local/tmp/global-miss"), "flags missing global path when deny active");
+		assert(!listText.includes("dir:/dev/???/scene_mode_category"), "spares wildcard rule");
+
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes("确认移除")).click();
+		await waitFor(page, () => page.$("#toast").textContent.includes("已移除 2 个过时应用与 2 条失效路径"), "prune toast reports exact removals");
+		assert(conf[root + "app_profiles.conf"].includes("luna.safe.luna"), "keeps installed app");
+		assert(conf[root + "app_profiles.conf"].includes("dir:/dev/???/scene_mode_category"), "keeps wildcard path");
+		assert(!conf[root + "app_profiles.conf"].includes("/data/local/tmp/missing"), "removes missing literal path");
+		assert(!conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "removes uninstalled app");
+		assertEqual(conf[root + "allow_packages.conf"].trim(), "luna.safe.luna", "removes uninstalled whitelist pkg");
+		assertEqual(conf[root + "global_target_path.conf"].trim(), "", "removes missing global path");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("hot-reload failure automatically restores edited config", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "global_target_path.conf"]: "/data/local/tmp/good-path\n",
+		[root + "global_hide_dirents.conf"]: "1\n",
+		[root + "boot_state"]: "state=loaded\nrule_mode=global",
+	};
+	let loaded = true;
+	const stagedRef = { value: "" };
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("PATHMASK_REQUIRE_RELOAD_RECEIPT=1")) {
+					const hasBad = conf[root + "global_target_path.conf"].includes("/data/local/tmp/bad-path");
+					loaded = !hasBad;
+					return { stdout: hasBad ? "" : "PATHMASK_RELOAD_OK active\n" };
+				}
+				const written = applyShellConfWrite(command, conf, stagedRef);
+				if (written) return written;
+				if (command.includes("/parameters/scope_mode")) return { stdout: loaded ? "global" : "" };
+				if (!loaded && (command.includes("grep '^pathmask '") || command.includes("cat /proc/modules"))) return { stdout: "" };
+			},
+		},
+	}));
+	try {
+		page.$("#dock-apps").click();
+		page.$("#addPathBtn").click();
+		const inputs = page.$$('#pathList .pathRow input[type="text"]');
+		inputs[1].value = "/data/local/tmp/bad-path";
+		page.$("#reloadBtn").click();
+		await waitFor(page, () => page.$("#toast").textContent.includes("已自动回滚到上一份配置"), "auto-rollback toast shown");
+		assert(!conf[root + "global_target_path.conf"].includes("/data/local/tmp/bad-path"), "edited global path rolled back");
+		assert(conf[root + "global_target_path.conf"].includes("/data/local/tmp/good-path"), "previous global path intact");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("pause/resume toggle, mode preview banner, and home blacklist rule count stay in sync", async () => {
+	const root = "/data/adb/pathmask/";
+	let loaded = true;
+	const conf = {
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+		[root + "app_profiles.conf"]: "app 0 luna.safe.luna 1 0\npath /data/local/tmp/a\napp 0 app.two 0 0\npath /data/local/tmp/b\n",
+		[root + "global_target_path.conf"]: "/data/local/tmp/g\n",
+	};
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("PATHMASK_REQUIRE_RELOAD_RECEIPT=1")) {
+					loaded = true;
+					conf[root + "boot_state"] = "state=loaded\nrule_mode=deny";
+					return { stdout: "PATHMASK_RELOAD_OK active\n" };
+				}
+				if (command.includes("state=paused")) {
+					loaded = false;
+					conf[root + "boot_state"] = "state=paused\nupdated=1\ndetail=paused via WebUI";
+					return { stdout: "" };
+				}
+				if (command.includes("profile_snapshot || exit 22")) {
+					return { stdout: "a".repeat(64) + "\n" + Buffer.from(conf[root + "app_profiles.conf"]).toString("base64") };
+				}
+				if (command.includes("/parameters/scope_mode")) return { stdout: loaded ? "deny" : "" };
+				if (!loaded && (command.includes("grep '^pathmask '") || command.includes("cat /proc/modules"))) return { stdout: "" };
+			},
+		},
+	}));
+	try {
+		assertEqual(page.$("#uidMetricLabel").textContent, "启用规则", "blacklist shows enabled rule label on home");
+		assertEqual(page.$("#uidCount").textContent, "1", "counts 1 enabled rule in app_profiles.conf");
+		assertEqual(page.$("#pauseBtn").dataset.paused, "0", "pause button initially active");
+
+		// Preview global mode without applying -> shows #modePreviewBanner.
+		page.$('input[name="scope"][value="global"]').click();
+		page.$("#dock-apps").click();
+		assertEqual(page.$("#modePreviewBanner").hidden, false, "preview banner shows when editing non-active mode");
+		assert(page.$("#modePreviewText").textContent.includes("全局"), "preview banner mentions previewed mode");
+		page.$('input[name="scope"][value="deny"]').click();
+		page.$("#dock-apps").click();
+		assertEqual(page.$("#modePreviewBanner").hidden, true, "preview banner hides when back on active mode");
+
+		// Pause -> Resume toggle.
+		page.$("#dock-home").click();
+		page.$("#pauseBtn").click();
+		await waitFor(page, () => page.$("#pauseBtn").dataset.paused === "1", "pause flips button to resume");
+		assertEqual(page.$("#moduleState").textContent, "已暂停", "home summary shows Paused state");
+		page.$("#pauseBtn").click();
+		await waitFor(page, () => page.$("#pauseBtn").dataset.paused === "0", "resume restores pause button");
+		assertEqual(page.$("#moduleState").textContent, "已加载", "home summary shows Loaded state after resume");
 	} finally {
 		await settle(page);
 		page.close();

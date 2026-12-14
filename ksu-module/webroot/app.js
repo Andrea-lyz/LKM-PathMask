@@ -114,6 +114,7 @@ const files = {
 	appProfiles: `${CONFIGDIR}/app_profiles.conf`,
 	ruleMode: `${CONFIGDIR}/rule_mode.conf`,
 	migrationReport: `${CONFIGDIR}/v2_migration_report`,
+	resetBackupDir: `${CONFIGDIR}/.last-reset-backup`,
 };
 
 let apps = [];
@@ -125,6 +126,9 @@ let modePaths = { global: [], allow: [] };
 let modeHideDirents = { global: true, allow: true };
 let activeSharedMode = "global";
 let busy = false;
+let mutationBusy = false;
+const pendingReads = new Set();
+let configRefreshSeq = 0;
 let lastSnapshot = {};
 let logPages = { status: [], config: [], kernel: [], script: [] };
 let activeLog = "status";
@@ -132,6 +136,8 @@ let activeLogPage = 0;
 let lastReport = "";
 let lastValidation = { errors: [], warnings: [], ok: [] };
 let bootPollHandle = null;
+let confirmDialogResolver = null;
+let appDirectory = null;
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -245,19 +251,16 @@ const EN_TEXT = {
 	"合并后的规则无效或超过上限。": "The merged profiles are invalid or exceed the limit.",
 	"无法创建规则暂存文件。": "Unable to create a staging file for the profiles.",
 	"没有收到内核生效确认。": "No confirmation was received from the kernel.",
-	"请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。": "Enter a non-root absolute path of at most 255 bytes without commas or semicolons.",
-	"应用草稿前会合并模块已有规则，保留没有修改的应用。": "Applying drafts merges them with the module configuration, preserving other apps.",
 	"搜索名称、包名或 UID": "Search by name, package, or UID",
 	"包含系统应用": "Include system apps",
 	"显示更多": "Show more",
 	"返回应用列表": "Back to app list",
 	"草稿 · 未应用": "Draft · not applied",
+	"应用功能": "App features",
 	"应用功能（草稿）": "App features (draft)",
 	"启用此应用配置": "Enable this app profile",
 	"目录列表过滤": "Directory listing filter",
 	"此应用还没有草稿路径。": "This app has no draft paths.",
-	"添加绝对路径": "Add an absolute path",
-	"草稿只保留在本次 WebUI 会话，不会写入或应用到模块。": "Drafts stay in this WebUI session and are never written to or applied by the module.",
 	"撤销更改": "Discard changes",
 	"保存草稿": "Save draft",
 	"有草稿": "Has draft",
@@ -265,7 +268,6 @@ const EN_TEXT = {
 	"没有匹配的应用": "No matching apps",
 	"已显示 {0} 个，共匹配 {1} 个应用": "Showing {0} of {1} matching apps",
 	"这条路径已经添加。": "That path has already been added.",
-	"草稿有未保存的更改": "The draft has unsaved changes",
 	"已保存草稿（未应用）": "Draft saved (not applied)",
 	"此草稿的路径数量已达上限。": "This draft has reached the path limit.",
 	"防护": "Guard",
@@ -707,10 +709,6 @@ const EN_TEXT = {
 		"Enabled but not loaded yet: toggle the switch again or hot reload",
 	"已停用：隔离进程仍可遍历 /proc": "Disabled: isolated processes can still walk /proc",
 	"隔离防护已启用": "Isolated-process guard enabled",
-	"自动诊断中（Scene 后台监视完成）...": "Running diagnostics (Scene background watch finished)...",
-	"自动诊断中（开机完成）...": "Running diagnostics (boot finished)...",
-	"自动诊断中...": "Running diagnostics...",
-	"自动诊断中（页面加载）...": "Running diagnostics (page load)...",
 	"开机服务正在准备": "The boot service is starting",
 	"service.sh 已开始执行，正在加载配置。":
 		"service.sh has started and is loading the configuration.",
@@ -799,7 +797,6 @@ const EN_TEXT = {
 	"热重载完成": "Hot reload done",
 	"隐藏已暂停，热重载可恢复": "Hiding paused; a hot reload resumes it",
 	"隐藏已暂停": "Hiding paused",
-	"已恢复默认配置，重启后生效": "Defaults restored; takes effect after a reboot",
 	"logcat 不可读（{0}）": "logcat unreadable ({0})",
 	"诊断已生成": "Diagnostics generated",
 	"诊断报告已生成": "Diagnostic report generated",
@@ -896,6 +893,126 @@ const EN_TEXT = {
 	"语法组合": "Combining the prefixes",
 	"三种前缀可叠加，固定顺序为 <code>any:&lt;组&gt;:dir:&lt;path&gt;</code>。WebUI 自动按勾选项拼装写入，手工编辑 conf 也按这个顺序。":
 		"The three prefixes stack, always in the order <code>any:&lt;group&gt;:dir:&lt;path&gt;</code>. The WebUI assembles them from the checkboxes, and hand-edited conf files use the same order.",
+
+	// Manual blacklist UID rules & batch-by-path editor.
+	"按路径批量设置": "Batch by path",
+	"手动黑名单 UID": "Manual blacklist UIDs",
+	"为应用列表之外的普通应用 UID（如双开、多用户或共享 UID，尾号 10000–19999）单独配置隐藏路径。":
+		"Configure per-UID hidden paths for ordinary app UIDs outside the app list (such as dual apps, secondary users, or shared UIDs; app ID 10000–19999).",
+	"输入普通应用 UID": "Enter an ordinary app UID",
+	"例如 10519 或 99910234": "e.g. 10519 or 99910234",
+	"添加 UID": "Add UID",
+	"还没有手动 UID 规则。": "No manual UID rules yet.",
+	"删除此 UID": "Remove UID",
+	"用户 {0} · 对应 {1}": "User {0} · matches {1}",
+	"用户 {0} · 手动黑名单 UID": "User {0} · manual blacklist UID",
+	"普通应用 UID（{0}）": "Ordinary app UID ({0})",
+	"待删除": "Pending removal",
+	"{0} 条路径": "{0} path(s)",
+	"请输入有效的普通应用 UID（尾号 10000–19999，例如 10519 或 99910234）。":
+		"Enter a valid ordinary app UID (app ID 10000–19999, e.g. 10519 or 99910234).",
+	"批量草稿": "Batch draft",
+	"将一条或多条隐藏路径一次性添加或移除到多个应用与手动 UID，写入草稿后在列表页统一应用。":
+		"Add or remove one or more hidden paths across multiple apps and manual UIDs in one step, then apply from the list page.",
+	"点选已有路径快捷填入": "Tap an existing path to reuse",
+	"还没有添加要批量处理的路径。": "No paths added for batch editing yet.",
+	"批量操作": "Batch action",
+	"添加到所选目标": "Add to selected targets",
+	"从所选目标移除": "Remove from selected targets",
+	"同时启用所选目标配置": "Enable selected target rules",
+	"同时开启目录列表过滤": "Enable directory listing filter",
+	"选择目标应用与 UID": "Select target apps & UIDs",
+	"全选当前结果": "Select visible",
+	"清空选择": "Clear selection",
+	"附带手动 UID（可选，逗号或换行分隔，尾号 10000–19999）":
+		"Additional manual UIDs (optional, comma/newline separated, app ID 10000–19999)",
+	"例如 99910234, 1010519": "e.g. 99910234, 1010519",
+	"批量写入草稿": "Write batch draft",
+	"已选 {0} 个": "{0} selected",
+	"手动 UID": "Manual UID",
+	"已包含": "Included",
+	"包含 {0}/{1}": "Has {0}/{1}",
+	"没有匹配的目标": "No matching targets",
+	"已显示 {0} 个，共匹配 {1} 个目标": "Showing {0} of {1} matching targets",
+	"共 {0} 个可选目标": "{0} targets available",
+	"请先添加至少一条隐藏路径。": "Add at least one hidden path first.",
+	"无效的普通应用 UID：{0}（尾号须在 10000–19999）。":
+		"Invalid ordinary app UID: {0} (app ID must be 10000–19999).",
+	"请至少选择一个应用或填写一个手动 UID。":
+		"Select at least one app or enter a manual UID.",
+	"单个目标的路径数超过 {0} 条上限，未写入草稿。":
+		"One target would exceed the {0}-path limit; draft was not written.",
+	"合并后启用的路径总数为 {0} 条，超过 {1} 条上限，未写入草稿。":
+		"Combined active paths would reach {0}, exceeding the {1}-path limit; draft was not written.",
+	"已为 {0} 个目标写入 {1} 条路径草稿，点击「应用到模块」生效。":
+		"Wrote {1} path(s) into drafts for {0} target(s); click Apply to module to activate.",
+	"已从 {0} 个目标移除 {1} 条路径草稿，点击「应用到模块」生效。":
+		"Removed {1} path(s) from drafts for {0} target(s); click Apply to module to activate.",
+	"保存": "Save",
+	"暂停": "Pause",
+	"热重载": "Reload",
+	"恢复": "Resume",
+	"暂停隐藏": "Pause hiding",
+	"恢复隐藏": "Resume hiding",
+	"隐藏已恢复": "Hiding resumed",
+	"已暂停": "Paused",
+	"启用规则": "Enabled rules",
+	"正在恢复隐藏...": "Resuming hiding...",
+	"立即切换": "Switch now",
+	"应用草稿前会合并模块已有规则，保留没有修改的应用；支持 ??? 通配符、dir: 父目录与 any:<组>: 前缀。":
+		"Pending drafts merge with existing module rules, keeping untouched apps; supports ??? wildcards, dir: parent prefix, and any:<group>: OR groups.",
+	"添加路径或通配规则（支持 ??? / dir: / any:<组>:）":
+		"Add a path or wildcard rule (supports ??? / dir: / any:<group>:)",
+	"更改会自动暂存到本次 WebUI 草稿，点击列表页「应用到模块」或顶部「热重载」后生效。":
+		"Changes are staged automatically in this WebUI session; click Apply to module or Reload in the header to activate.",
+	"请输入有效路径或通配规则（支持 ??? / dir: / any:<组>:，不超过 255 字节且不含逗号分号）。":
+		"Enter a valid path or wildcard rule (supports ??? / dir: / any:<group>:, <= 255 bytes, no commas or semicolons).",
+	"已启用 {0} 个 · {1}/256 路径": "{0} enabled · {1}/256 paths",
+	"有 {0} 个应用或 UID 存在未应用草稿，点击「应用到模块」或顶部「热重载」生效。":
+		"{0} app/UID draft(s) pending; click Apply to module or Reload in the header to activate.",
+	"切换即生效": "Applies immediately",
+	"正在编辑：{0}（尚未切换，当前运行：{1}）": "Editing: {0} (preview only, running: {1})",
+	"移除过时配置": "Prune stale config",
+	"撤销上次恢复": "Undo last reset",
+	"正在扫描过时配置...": "Scanning for stale configuration...",
+	"未发现过时配置，所有应用与路径均有效。": "No stale configuration found; all apps and paths are valid.",
+	"正在移除过时配置...": "Removing stale configuration...",
+	"确定移除过时配置": "Prune stale configuration?",
+	"以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）：":
+		"The following entries point to uninstalled apps or missing literal paths (wildcard rules and root-hidden active targets were skipped):",
+	"确认移除": "Remove selected",
+	"取消": "Cancel",
+	"已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。":
+		"Removed {0} uninstalled app(s) and {1} missing path(s) (backup saved; click Undo last reset to restore).",
+	"确定恢复默认配置？": "Reset all settings to defaults?",
+	"将清空黑名单（{0} 个应用/UID）、全局（{1} 条路径）和白名单（{2} 条路径、{3} 个应用）配置；重置前会自动备份，可随时撤销。":
+		"This clears Blacklist ({0} profile(s)), Global ({1} path(s)), and Whitelist ({2} path(s), {3} app(s)). A backup will be saved automatically so you can undo.",
+	"确认恢复": "Reset to defaults",
+	"已恢复默认配置（已自动备份，可点「撤销上次恢复」还原）":
+		"Defaults restored (backup saved; click Undo last reset to revert)",
+	"正在撤销恢复...": "Restoring previous backup...",
+	"已还原上次恢复前的配置。": "Previous configuration restored from backup.",
+	"没有找到可还原的备份。": "No backup available to restore.",
+	"热重载失败，已自动回滚到上一份配置。": "Hot reload failed; automatically rolled back to previous config.",
+	"热重载失败且回滚未确认，请查看诊断。": "Hot reload failed and rollback could not be verified; check diagnostics.",
+	"存在": "Exists",
+	"不存在": "Missing",
+	"匹配 {0} 项": "{0} match(es)",
+	"暂未匹配": "No matches yet",
+	"发现不存在的隐藏路径": "Missing hidden paths detected",
+	"以下已启用应用包含当前不存在的静态路径，直接应用会导致整批黑名单校验失败。请选择处理方式：":
+		"These enabled entries contain literal paths that do not exist right now, which would fail validation for the whole batch. Choose how to proceed:",
+	"跳过失效路径并应用": "Drop missing paths & apply",
+	"停用相关应用并应用": "Disable affected apps & apply",
+	"正在校验并应用逐应用规则...": "Validating and applying per-app rules...",
+	"已取消应用，草稿仍保留。": "Apply cancelled; drafts were preserved.",
+	"当前路径处于激活的全局模式遮罩下（已跳过直接检查）":
+		"Paths under active Global mode are hidden from root (probe skipped)",
+	"[黑名单] 已卸载应用（用户 {0}）": "[Blacklist] Uninstalled app (user {0})",
+	"[黑名单] 不存在路径": "[Blacklist] Missing path",
+	"[白名单] 已卸载应用": "[Whitelist] Uninstalled app",
+	"[白名单] 不存在路径": "[Whitelist] Missing path",
+	"[全局] 不存在路径": "[Global] Missing path",
 };
 
 /*
@@ -1077,7 +1194,6 @@ function observeChromeOffsets() {
 	const measurements = [
 		[$(".topbar"), "--topbar-h"],
 		[$(".tabs"), "--tabs-h"],
-		[$(".actions"), "--actions-h"],
 	].filter(([element]) => element);
 
 	applyChromeOffsets = () => {
@@ -1099,22 +1215,21 @@ function remeasureChrome() {
 	applyChromeOffsets();
 }
 
-const actionButtons = [
-	"#refreshBtn",
-	"#loadAppsBtn",
+const mutationButtons = [
 	"#saveBtn",
 	"#pauseBtn",
 	"#reloadBtn",
-	"#addPathBtn",
-	"#runDiagnosticBtn",
-	"#validateConfigBtn",
-	"#copyReportBtn",
-	"#copyReportBtn2",
 	"#resetDefaultsBtn",
-	"#refreshLogsBtn",
-	"#prevLogBtn",
-	"#nextLogBtn",
 ].map($).filter(Boolean);
+
+const readButtonsByKey = {
+	refresh: ["#refreshBtn"].map($).filter(Boolean),
+	apps: ["#loadAppsBtn"].map($).filter(Boolean),
+	diagnostics: ["#runDiagnosticBtn", "#refreshLogsBtn"].map($).filter(Boolean),
+	validate: ["#validateConfigBtn"].map($).filter(Boolean),
+	prune: ["#pruneStaleBtn"].map($).filter(Boolean),
+	history: ["#historyBtn"].map($).filter(Boolean),
+};
 
 function shellQuote(value) {
 	return `'${String(value).replace(/'/g, "'\\''")}'`;
@@ -1148,6 +1263,18 @@ const EXEC_TIMEOUT_MS = (() => {
 	return Number.isFinite(override) && override > 0 ? override : 90000;
 })();
 
+const MAX_CONCURRENT_EXEC = 6;
+let activeExecCount = 0;
+const execWaitQueue = [];
+
+function pumpExecQueue() {
+	while (activeExecCount < MAX_CONCURRENT_EXEC && execWaitQueue.length) {
+		const start = execWaitQueue.shift();
+		activeExecCount += 1;
+		start();
+	}
+}
+
 function execShell(command, options = {}) {
 	const bridge = getKsuBridge();
 	if (!bridge) throw new Error(t("KernelSU WebUI API 不可用"));
@@ -1155,68 +1282,70 @@ function execShell(command, options = {}) {
 	const timeoutMs = options.timeoutMs || EXEC_TIMEOUT_MS;
 
 	return new Promise((resolve, reject) => {
-		const callbackName = `pathmask_exec_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-		let timer = 0;
+		const start = () => {
+			const callbackName = `pathmask_exec_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+			let timer = 0;
+			let settled = false;
 
-		// Single exit point so the watchdog and the callback can never
-		// both settle the promise, and neither leaks the global or the
-		// timer.
-		const settle = (finish, value) => {
-			if (timer) {
-				clearTimeout(timer);
-				timer = 0;
-			}
-			delete window[callbackName];
-			finish(value);
-		};
-
-		window[callbackName] = (errno, stdout, stderr) => {
-			if (errno && errno !== 0) {
-				const err = new Error(stderr || stdout || t("命令失败：{errno}", { errno }));
-				// Preserve the raw fields so callers that want to
-				// distinguish "command refused" (errno=1, stderr=
-				// 'Permission denied') from "command produced no
-				// output" can branch on them. Old callers that just
-				// look at error.message keep working.
-				err.errno = errno;
-				err.stderr = stderr || "";
-				err.stdout = stdout || "";
-				settle(reject, err);
-				return;
-			}
-			settle(resolve, stdout || "");
-		};
-
-		timer = setTimeout(() => {
-			timer = 0;
-			// Leave a self-removing no-op rather than deleting the
-			// global: the abandoned command is still running in the root
-			// shell, and when it finally finishes the manager evaluates
-			// `callbackName(...)` in the page. A missing global there is a
-			// ReferenceError that the error traps above would paint into
-			// #statusText long after the user has moved on.
-			window[callbackName] = () => {
+			// Single exit point so the watchdog and the callback can never
+			// both settle the promise, and neither leaks the global, timer,
+			// or concurrency slot.
+			const settle = (finish, value) => {
+				if (settled) return;
+				settled = true;
+				if (timer) {
+					clearTimeout(timer);
+					timer = 0;
+				}
 				delete window[callbackName];
+				activeExecCount = Math.max(0, activeExecCount - 1);
+				pumpExecQueue();
+				finish(value);
 			};
-			const err = new Error(t("命令超时（{0} 秒），已放弃等待", [Math.round(timeoutMs / 1000)]));
-			err.timeout = true;
-			reject(err);
-		}, timeoutMs);
 
-		try {
-			bridge.exec(command, JSON.stringify({}), callbackName);
-		} catch (error) {
+			window[callbackName] = (errno, stdout, stderr) => {
+				if (errno && errno !== 0) {
+					const err = new Error(stderr || stdout || t("命令失败：{errno}", { errno }));
+					err.errno = errno;
+					err.stderr = stderr || "";
+					err.stdout = stdout || "";
+					settle(reject, err);
+					return;
+				}
+				settle(resolve, stdout || "");
+			};
+
+			timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				timer = 0;
+				// Leave a self-removing no-op rather than deleting the
+				// global: the abandoned command is still running in the root
+				// shell, and when it finally finishes the manager evaluates
+				// `callbackName(...)` in the page.
+				window[callbackName] = () => {
+					delete window[callbackName];
+				};
+				activeExecCount = Math.max(0, activeExecCount - 1);
+				pumpExecQueue();
+				const err = new Error(t("命令超时（{0} 秒），已放弃等待", [Math.round(timeoutMs / 1000)]));
+				err.timeout = true;
+				reject(err);
+			}, timeoutMs);
+
 			try {
-				bridge.exec(command, callbackName);
-			} catch (fallbackError) {
-				// Report the first failure: it is the one that came
-				// from the documented three-argument form, so it says
-				// something true about the bridge. The retry's error
-				// usually just complains about a malformed options
-				// argument and hides the real cause.
-				settle(reject, error);
+				bridge.exec(command, JSON.stringify({}), callbackName);
+			} catch (error) {
+				try {
+					bridge.exec(command, callbackName);
+				} catch (fallbackError) {
+					settle(reject, error);
+				}
 			}
-		}
+		};
+
+		execWaitQueue.push(start);
+		pumpExecQueue();
 	});
 }
 
@@ -1260,28 +1389,64 @@ function showToast(message) {
 	}, 4200);
 }
 
-function setBusy(nextBusy, message) {
-	busy = nextBusy;
-	for (const button of actionButtons) button.disabled = nextBusy;
-	for (const radio of $$('input[name="scope"]')) radio.disabled = nextBusy;
+function syncActionControls(message) {
+	busy = mutationBusy || pendingReads.size > 0;
+	const saveBtn = $("#saveBtn");
+	const reloadBtn = $("#reloadBtn");
+	const canSaveHere = activePage === "config" || activePage === "general";
+	for (const button of mutationButtons) {
+		if (button === saveBtn) button.disabled = mutationBusy || !canSaveHere;
+		else button.disabled = mutationBusy;
+	}
+	for (const radio of $$('input[name="scope"]')) radio.disabled = mutationBusy;
+	for (const [key, buttons] of Object.entries(readButtonsByKey)) {
+		const locked = pendingReads.has(key) || (mutationBusy && key !== "history");
+		for (const button of buttons) button.disabled = locked;
+	}
+	if (reloadBtn) {
+		const hasPending = (activePage === "apps" && !!appDirectory?.hasPendingDrafts())
+			|| (!!ruleScopeDraft && ruleScopeDraft !== savedRuleMode());
+		reloadBtn.classList.toggle("hasPendingDot", hasPending);
+	}
 	updateRuleModeView();
 	if (message) statusText.textContent = message;
 }
 
 async function runAction(message, action) {
-	if (busy) {
+	if (mutationBusy) {
 		showToast(t("正在处理，请稍等"));
 		return;
 	}
 
-	setBusy(true, message);
+	mutationBusy = true;
+	syncActionControls(message);
 	try {
 		return await action();
 	} catch (error) {
 		showToast(error.message);
 		throw error;
 	} finally {
-		setBusy(false);
+		mutationBusy = false;
+		syncActionControls();
+	}
+}
+
+async function runReadAction(key, message, action) {
+	if (pendingReads.has(key) || (mutationBusy && key !== "history")) {
+		showToast(t("正在处理，请稍等"));
+		return;
+	}
+
+	pendingReads.add(key);
+	syncActionControls(message);
+	try {
+		return await action();
+	} catch (error) {
+		showToast(error.message);
+		throw error;
+	} finally {
+		pendingReads.delete(key);
+		syncActionControls();
 	}
 }
 
@@ -1396,6 +1561,20 @@ async function dismissMigrationNotice() {
 	renderMigrationNotice(lastSnapshot);
 }
 
+function updateModePreviewBanner() {
+	const banner = $("#modePreviewBanner");
+	if (!banner) return;
+	const saved = savedRuleMode();
+	const choice = currentScope();
+	const previewing = ["apps", "config"].includes(activePage) && !!saved && choice !== saved;
+	banner.hidden = !previewing;
+	if (previewing) {
+		setText("#modePreviewText", t("正在编辑：{0}（尚未切换，当前运行：{1}）", [scopeLabel(choice), scopeLabel(saved)]));
+	}
+	const applyBtn = $("#modePreviewApplyBtn");
+	if (applyBtn) applyBtn.disabled = mutationBusy || !lastSnapshot.koInfo;
+}
+
 function updateRuleModeView() {
 	const choice = currentScope();
 	const editor = ruleEditorScope();
@@ -1415,9 +1594,10 @@ function updateRuleModeView() {
 		status = t("模式已保存，但当前未确认加载。");
 	else status = t("已保存模式：{0}。", [scopeLabel(saved)]);
 	setText("#ruleModeStatus", status);
-	$("#applyRuleModeBtn").disabled = busy || !lastSnapshot.koInfo;
+	$("#applyRuleModeBtn").disabled = mutationBusy || !lastSnapshot.koInfo;
 	$("#dock-apps").setAttribute("aria-controls", choice === "deny" ? "appsPanel" : "configPanel");
 	if (!appDirectory) setText("#directoryStatus", t("新版配置资源未能加载，请重新安装模块包。"));
+	updateModePreviewBanner();
 }
 
 function sharedModeKey(scope) {
@@ -1965,9 +2145,27 @@ function renderHealth(items) {
 	}
 }
 
+function updatePauseButtonState(paused) {
+	const pauseBtn = $("#pauseBtn");
+	if (!pauseBtn) return;
+	pauseBtn.dataset.paused = paused ? "1" : "0";
+	const label = pauseBtn.querySelector("span");
+	const icon = pauseBtn.querySelector("svg");
+	const fullTitle = paused ? t("恢复隐藏") : t("暂停隐藏");
+	pauseBtn.setAttribute("title", fullTitle);
+	pauseBtn.setAttribute("aria-label", fullTitle);
+	if (label) label.textContent = paused ? t("恢复") : t("暂停");
+	if (icon) {
+		icon.innerHTML = paused
+			? '<path d="M8 5.5v13l10.5-6.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>'
+			: '<path d="M8.5 5.5v13M15.5 5.5v13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>';
+	}
+}
+
 function updateSummary(snapshot) {
-	const loaded = snapshot.moduleText?.trim();
-	const legacyLoaded = snapshot.legacyModuleText?.trim();
+	const loaded = !!(snapshot.moduleText || "").trim();
+	const legacyLoaded = !!(snapshot.legacyModuleText || "").trim();
+	const paused = !loaded && !legacyLoaded && snapshot.bootState?.state === "paused";
 	const managed = savedRuleMode(snapshot);
 	const scope = runningRuleScope(snapshot) || configuredRuleScope(snapshot);
 	const configuredTargetCount = linesFromText(snapshot.targetText || "").length;
@@ -1980,15 +2178,34 @@ function updateSummary(snapshot) {
 	const configUidCount = linesFromText(snapshot.uidText || "").length +
 		(scope === "allow" ? parseAllowSystemUidsText(snapshot.allowSystemUidText || "").size : 0);
 
-	setText("#moduleState", loaded ? t("已加载") : legacyLoaded ? t("旧模块已加载") : t("未加载"));
+	const moduleStateNode = $("#moduleState");
+	const metricCard = moduleStateNode?.closest(".metric");
+	setText("#moduleState", loaded ? t("已加载") : paused ? t("已暂停") : legacyLoaded ? t("旧模块已加载") : t("未加载"));
+	if (metricCard) {
+		metricCard.classList.toggle("metricWarning", paused);
+		metricCard.classList.toggle("metricEmphasis", !paused);
+	}
+	updatePauseButtonState(paused);
 	setText("#scopeState", scopeLabel(scope));
-	setText("#uidMetricLabel", scope === "allow" ? t("白名单 UID") : scope === "deny" ? t("黑名单 UID") : t("作用 UID"));
+	setText("#uidMetricLabel", managed === "deny" ? t("启用规则")
+		: scope === "allow" ? t("白名单 UID") : scope === "deny" ? t("黑名单 UID") : t("作用 UID"));
 	const pathCount = /^\d+ (\d+)$/.exec((snapshot.sysAppProfiles || "").trim());
 	setText("#targetCount", managed === "deny" ? (pathCount?.[1] || (loaded ? "—" : "0")) : String(targetCount));
-	setText("#uidCount", managed === "deny" || managed === "global" ? "—" : String(sysUidCount || configUidCount));
+	let denyRuleCount = 0;
+	if (managed === "deny") {
+		const summary = appDirectory?.getProfileSummary?.();
+		if (snapshot.appProfilesParsed) {
+			for (const rule of snapshot.appProfilesParsed.values()) {
+				if (rule.enabled && rule.paths.length) denyRuleCount += 1;
+			}
+		} else if (summary) {
+			denyRuleCount = summary.enabledProfiles;
+		}
+	}
+	setText("#uidCount", managed === "global" ? "—" : managed === "deny" ? String(denyRuleCount) : String(sysUidCount || configUidCount));
 	updateScopeCopy(ruleEditorScope());
 	updateRuleModeView();
-	statusText.textContent = loaded ? t("模块已加载") : t("模块未加载");
+	statusText.textContent = loaded ? t("模块已加载") : paused ? t("隐藏已暂停，热重载可恢复") : t("模块未加载");
 }
 
 function updateAutoSceneDebugfsStatus(snapshot = lastSnapshot) {
@@ -2189,8 +2406,8 @@ function renderLogPage() {
 	activeLogPage = Math.max(0, Math.min(activeLogPage, pages.length - 1));
 	$("#logOutput").value = pages[activeLogPage] || "";
 	$("#logPageInfo").textContent = `${activeLogPage + 1} / ${pages.length}`;
-	$("#prevLogBtn").disabled = busy || activeLogPage <= 0;
-	$("#nextLogBtn").disabled = busy || activeLogPage >= pages.length - 1;
+	$("#prevLogBtn").disabled = activeLogPage <= 0;
+	$("#nextLogBtn").disabled = activeLogPage >= pages.length - 1;
 }
 
 function setLogContent(key, text) {
@@ -3523,45 +3740,95 @@ async function setProcguardEnabled(enable) {
 }
 
 async function refreshConfig() {
-	const legacyTargetText = await readFile(files.targets);
-	const legacyHideText = await readFile(files.hideDirents);
-	const globalTargetTextRaw = await readFile(files.globalTargets);
-	const globalHideTextRaw = await readFile(files.globalHideDirents);
-	const allowTargetTextRaw = await readFile(files.allowTargets);
-	const allowHideTextRaw = await readFile(files.allowHideDirents);
-	const scopeText = await readFile(files.scope);
-	const ruleModeText = await readFile(files.ruleMode);
-	const migrationReportText = await readFile(files.migrationReport);
-	const sysAppProfiles = savedRuleMode({ ruleModeText }) === "deny"
-		? await safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_profiles 2>/dev/null || true`) : "";
-	const allowPkgText = await readFile(files.allowPackages);
-	const allowUidTextRaw = await readFile(files.allowUids);
-	const allowSystemUidText = await readFileOrDefault(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS);
-	const waitText = await readFile(files.waitSeconds);
-	const enableSyscallHooksText = await readFile(files.enableSyscallHooks);
-	const syscallHooksText = await readFile(files.syscallHooks);
-	const autoSceneDebugfsText = await readFile(files.autoSceneDebugfs);
-	const sceneDebugfsPathsText = await readFile(files.sceneDebugfsPaths);
-	const sceneDebugfsStateText = await readFile(files.sceneDebugfsState);
-	const bootStateText = await readFile(files.bootState);
-	const moduleText = await safeExec(`grep '^${MODULE_NAME} ' /proc/modules || true`);
-	const legacyModuleText = await safeExec(`grep '^${LEGACY_MODULE_NAME} ' /proc/modules || true`);
-	const sysScopeText = await safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/scope_mode ] && cat /sys/module/${MODULE_NAME}/parameters/scope_mode || true`);
-	const sysDenyUids = await safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/deny_uids ] && cat /sys/module/${MODULE_NAME}/parameters/deny_uids || true`);
-	const sysResolvedCount = await safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/resolved_count ] && cat /sys/module/${MODULE_NAME}/parameters/resolved_count || true`);
-	const procguardConfText = await readFile(files.procguardConf);
-	const writePolicyText = await readFile(files.writeOpPolicy);
-	const procguardModuleText = await safeExec(`grep '^${PROCGUARD_MODULE_NAME} ' /proc/modules || true`);
-	const procguardKoInfo = await safeExec(`[ -f ${shellQuote(files.procguardKo)} ] && echo present || echo missing`);
-	const procguardHits = await safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits || true`);
-	const procguardMissed = await safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed || true`);
-	const procguardGid = await safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid || true`);
-	const koInfo = await safeExec(`[ -f ${shellQuote(files.ko)} ] && ls -l ${shellQuote(files.ko)} || echo missing`);
-	const moduleFlags = await safeExec(`ls -1 ${shellQuote(MODDIR)}/disable ${shellQuote(MODDIR)}/remove 2>/dev/null || true`);
-	const legacyConfigInfo = await safeExec(`[ -d ${shellQuote(LEGACY_CONFIGDIR)} ] && echo ${shellQuote(LEGACY_CONFIGDIR)} || true`);
-	const loadFailCountText = await readFile(files.failCount);
-	const loadFailReasonText = await readFile(files.failReason);
-	const nowText = await safeExec(`date +%s 2>/dev/null || echo 0`);
+	const seq = ++configRefreshSeq;
+	const [
+		legacyTargetText,
+		legacyHideText,
+		globalTargetTextRaw,
+		globalHideTextRaw,
+		allowTargetTextRaw,
+		allowHideTextRaw,
+		scopeText,
+		ruleModeText,
+		migrationReportText,
+		sysAppProfilesRaw,
+		allowPkgText,
+		allowUidTextRaw,
+		allowSystemUidText,
+		waitText,
+		enableSyscallHooksText,
+		syscallHooksText,
+		autoSceneDebugfsText,
+		sceneDebugfsPathsText,
+		sceneDebugfsStateText,
+		bootStateText,
+		moduleText,
+		legacyModuleText,
+		sysScopeText,
+		sysDenyUids,
+		sysResolvedCount,
+		procguardConfText,
+		writePolicyText,
+		procguardModuleText,
+		procguardKoInfo,
+		procguardHits,
+		procguardMissed,
+		procguardGid,
+		koInfo,
+		moduleFlags,
+		legacyConfigInfo,
+		loadFailCountText,
+		loadFailReasonText,
+		nowText,
+		appProfilesText,
+		resetBackupExists,
+	] = await Promise.all([
+		readFile(files.targets),
+		readFile(files.hideDirents),
+		readFile(files.globalTargets),
+		readFile(files.globalHideDirents),
+		readFile(files.allowTargets),
+		readFile(files.allowHideDirents),
+		readFile(files.scope),
+		readFile(files.ruleMode),
+		readFile(files.migrationReport),
+		safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_profiles 2>/dev/null || true`),
+		readFile(files.allowPackages),
+		readFile(files.allowUids),
+		readFileOrDefault(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS),
+		readFile(files.waitSeconds),
+		readFile(files.enableSyscallHooks),
+		readFile(files.syscallHooks),
+		readFile(files.autoSceneDebugfs),
+		readFile(files.sceneDebugfsPaths),
+		readFile(files.sceneDebugfsState),
+		readFile(files.bootState),
+		safeExec(`grep '^${MODULE_NAME} ' /proc/modules || true`),
+		safeExec(`grep '^${LEGACY_MODULE_NAME} ' /proc/modules || true`),
+		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/scope_mode ] && cat /sys/module/${MODULE_NAME}/parameters/scope_mode || true`),
+		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/deny_uids ] && cat /sys/module/${MODULE_NAME}/parameters/deny_uids || true`),
+		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/resolved_count ] && cat /sys/module/${MODULE_NAME}/parameters/resolved_count || true`),
+		readFile(files.procguardConf),
+		readFile(files.writeOpPolicy),
+		safeExec(`grep '^${PROCGUARD_MODULE_NAME} ' /proc/modules || true`),
+		safeExec(`[ -f ${shellQuote(files.procguardKo)} ] && echo present || echo missing`),
+		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits || true`),
+		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed || true`),
+		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid || true`),
+		safeExec(`[ -f ${shellQuote(files.ko)} ] && ls -l ${shellQuote(files.ko)} || echo missing`),
+		safeExec(`ls -1 ${shellQuote(MODDIR)}/disable ${shellQuote(MODDIR)}/remove 2>/dev/null || true`),
+		safeExec(`[ -d ${shellQuote(LEGACY_CONFIGDIR)} ] && echo ${shellQuote(LEGACY_CONFIGDIR)} || true`),
+		readFile(files.failCount),
+		readFile(files.failReason),
+		safeExec(`date +%s 2>/dev/null || echo 0`),
+		readFile(files.appProfiles),
+		safeExec(`[ -d ${shellQuote(files.resetBackupDir)} ] && echo yes || true`),
+	]);
+	if (seq !== configRefreshSeq) return;
+	const sysAppProfiles = savedRuleMode({ ruleModeText }) === "deny" ? sysAppProfilesRaw : "";
+	const appProfilesParsed = window.PathMaskProfileDrafts?.decodeRules(appProfilesText || "") || null;
+	const undoBtn = $("#undoResetBtn");
+	if (undoBtn) undoBtn.hidden = resetBackupExists.trim() !== "yes";
 
 	const configured = configuredRuleScope({ ruleModeText, scopeText });
 	const managed = savedRuleMode({ ruleModeText });
@@ -3652,17 +3919,22 @@ async function refreshConfig() {
 		legacyConfigInfo,
 		loadFailCountText,
 		loadFailReasonText,
+		appProfilesText,
+		appProfilesParsed,
 	};
 
 	renderApps();
-	await refreshTargetProbe();
+	await Promise.all([
+		refreshTargetProbe(),
+		appDirectory?.reloadStored(),
+	]);
+	if (seq !== configRefreshSeq) return;
 	updateSummary(lastSnapshot);
 	renderMigrationNotice(lastSnapshot);
 	renderProcguard(lastSnapshot);
 	updateAutoSceneDebugfsStatus(lastSnapshot);
 	updateHealthList();
 	scheduleBootPolling(lastSnapshot.bootState);
-	await appDirectory?.reloadStored();
 }
 
 function parseWaitSeconds(text) {
@@ -3731,7 +4003,8 @@ function scheduleBootPolling(bootState) {
 			readFile(files.sceneDebugfsState),
 			readFile(files.sceneDebugfsPaths),
 			safeExec(`grep '^${MODULE_NAME} ' /proc/modules || true`),
-		]).then(([text, sceneText, scenePathsText, moduleText]) => {
+			safeExec(`date +%s 2>/dev/null || echo 0`),
+		]).then(([text, sceneText, scenePathsText, moduleText, nowText]) => {
 			const next = parseBootState(text);
 			const nextScene = parseSceneDebugfsState(sceneText);
 			const wasWaiting = lastSnapshot.bootState && BOOT_WAITING_STATES.has(lastSnapshot.bootState.state);
@@ -3742,56 +4015,20 @@ function scheduleBootPolling(bootState) {
 			lastSnapshot.sceneDebugfsState = nextScene;
 			lastSnapshot.sceneDebugfsPathsText = scenePathsText;
 			lastSnapshot.moduleText = moduleText;
-			return safeExec(`date +%s 2>/dev/null || echo 0`).then((nowText) => {
-				lastSnapshot.nowEpoch = Number.parseInt((nowText || "0").trim(), 10) || 0;
-				updateSummary(lastSnapshot);
-				updateAutoSceneDebugfsStatus(lastSnapshot);
-				updateHealthList();
-				const stillBootWaiting = BOOT_WAITING_STATES.has(next.state);
-				const stillSceneWaiting = SCENE_BACKGROUND_STATES.has(nextScene.status);
-				if (!stillBootWaiting && !stillSceneWaiting) {
-					stopBootPolling();
-					// Transition: was waiting, now terminal. Run one
-					// auto-diagnostic so the verdict box reflects the
-					// final boot outcome without the user having to
-					// click. Guarded by `wasWaiting` so we don't fire
-					// twice in a row if the poll catches the state
-					// after a previous tick already saw it terminal.
-					if (wasWaiting || wasSceneWaiting) {
-						autoRunDiagnostic(wasSceneWaiting
-							? t("自动诊断中（Scene 后台监视完成）...")
-							: t("自动诊断中（开机完成）..."));
-					}
+			lastSnapshot.nowEpoch = Number.parseInt((nowText || "0").trim(), 10) || 0;
+			updateSummary(lastSnapshot);
+			updateAutoSceneDebugfsStatus(lastSnapshot);
+			updateHealthList();
+			const stillBootWaiting = BOOT_WAITING_STATES.has(next.state);
+			const stillSceneWaiting = SCENE_BACKGROUND_STATES.has(nextScene.status);
+			if (!stillBootWaiting && !stillSceneWaiting) {
+				stopBootPolling();
+				if (wasWaiting || wasSceneWaiting) {
+					void refreshConfig().catch(() => {});
 				}
-			});
+			}
 		}).catch(() => {});
 	}, BOOT_POLL_INTERVAL_MS);
-}
-
-/*
- * Run diagnostics in the background without claiming the busy lock
- * (so the user can still interact with checkboxes etc. while we
- * poll). Failure is silent -- this is best-effort. The status text
- * reflects the operation only briefly so it doesn't block ordinary
- * UI feedback.
- */
-function autoRunDiagnostic(msg) {
-	if (busy) {
-		// User is doing something; defer until they're done. We'll
-		// catch it next time refreshConfig completes (page bootstrap)
-		// or next boot poll transition.
-		return;
-	}
-	const prev = statusText.textContent;
-	statusText.textContent = msg || t("自动诊断中...");
-	refreshDiagnostics()
-		.then(() => {
-			// statusText is overwritten by refreshDiagnostics on
-			// success ("诊断已生成"), leave it as is.
-		})
-		.catch(() => {
-			statusText.textContent = prev;
-		});
 }
 
 function describeBootState(snapshot, moduleLoaded) {
@@ -4036,7 +4273,20 @@ async function validateConfig(options = {}) {
 		errors.push(t(`模块文件不存在：{0}`, [files.ko]));
 	}
 
-	await refreshTargetProbe(paths);
+	const needsPkgProbe = (scope === "deny" || scope === "allow") && packages.length > 0;
+	const [, packageProbe] = await Promise.all([
+		refreshTargetProbe(paths),
+		needsPkgProbe ? safeExec(`
+for p in ${packages.map(shellQuote).join(" ")}; do
+	if [ -f /data/system/packages.list ] && grep -q "^$p " /data/system/packages.list 2>/dev/null; then
+		echo "OK $p"
+	else
+		echo "MISS $p"
+	fi
+done
+true
+`) : Promise.resolve(""),
+	]);
 	if (lastSnapshot.targetProbeHidden) {
 		const resolved = Number.isFinite(lastSnapshot.targetResolvedCount) ? lastSnapshot.targetResolvedCount : -1;
 		if (resolved >= 0 && resolved < paths.length) {
@@ -4052,17 +4302,7 @@ async function validateConfig(options = {}) {
 		}
 	}
 
-	if ((scope === "deny" || scope === "allow") && packages.length) {
-		const packageProbe = await safeExec(`
-for p in ${packages.map(shellQuote).join(" ")}; do
-	if [ -f /data/system/packages.list ] && grep -q "^$p " /data/system/packages.list 2>/dev/null; then
-		echo "OK $p"
-	else
-		echo "MISS $p"
-	fi
-done
-true
-`);
+	if (needsPkgProbe) {
 		const packageProbeLines = linesFromText(packageProbe);
 		const missingPackages = packageProbeLines.filter((line) => line.startsWith("MISS "));
 		if (missingPackages.length === packages.length && directUids.length === 0 && allowSystemUids.length === 0) {
@@ -4094,6 +4334,7 @@ function showValidation(errors, warnings, throwOnError) {
 
 async function saveConfig() {
 	const editor = activePage;
+	if (editor !== "config" && editor !== "general") return;
 	const entries = readConfigurationEdits();
 	const pending = editor === "config" && ruleScopeDraft && ruleScopeDraft !== savedRuleMode();
 	if (editor !== "general") await validateConfig({ throwOnError: true });
@@ -4153,7 +4394,7 @@ function readConfigurationEdits() {
 }
 
 async function persistConfiguration(entries) {
-	for (const [path, values] of entries) await writeLines(path, values);
+	await Promise.all(entries.map(([path, values]) => writeLines(path, values)));
 }
 
 // Shell helpers for the reload lock shared with scene-debugfs-watch.sh. The
@@ -4205,12 +4446,17 @@ drop_reload_lock() {
 
 // Mode trials and profile commits already own this lock. Other reloads and
 // pause take it here so a late background reload can't undo the action.
+// Always isolate inside a subshell: KernelSU/libsu executes commands in a
+// persistent root shell, so a top-level `exit` would kill the shell session
+// and a top-level `trap ... EXIT` would never run until the shell died.
 function withReloadLock(command) {
-	return `mkdir -p ${shellQuote(CONFIGDIR)} || exit 30
+	return `(
+mkdir -p ${shellQuote(CONFIGDIR)} || exit 30
 ${reloadLockShell()}
 trap 'drop_reload_lock || true' EXIT
 take_reload_lock || exit 30
-${command}`;
+${command}
+)`;
 }
 
 function reloadCommand() {
@@ -4223,24 +4469,51 @@ dmesg | grep -Ei 'pathmask|procguard|nohello|unknown symbol|invalid module|exec 
 exit "$rc"`;
 }
 
-async function reloadSavedSettings() {
-	let output;
+async function snapshotConfigEntries(entries) {
+	const contents = await Promise.all(entries.map(([path]) => readFile(path)));
+	return entries.map(([path], index) => [path, linesFromText(contents[index] || "")]);
+}
+
+async function reloadSavedSettings(options = {}) {
+	const { rollbackEntries = null } = options;
+	let output = "";
+	let failed = false;
 	try {
 		output = await execShell(withReloadLock(reloadCommand()));
-	} catch (_) {
-		await refreshDiagnostics().catch(() => {});
-		throw new Error(t("热重载未确认生效，请查看诊断。"));
+	} catch (error) {
+		failed = true;
+		const detail = [error?.stdout, error?.stderr, error?.message].filter(Boolean).join("\n");
+		if (detail) setLogContent("kernel", detail);
 	}
-	setLogContent("kernel", output);
-	await refreshDiagnostics();
-	const receipts = linesFromText(output);
-	const unloaded = !lastSnapshot.moduleText?.trim();
-	if (receipts.includes("PATHMASK_RELOAD_OK empty-blacklist") && unloaded) return "empty";
-	// Only Scene's late mount is configured and the watcher will load it.
-	if (receipts.includes("PATHMASK_RELOAD_OK scene-pending") && unloaded) return "scene-pending";
-	if (!receipts.includes("PATHMASK_RELOAD_OK active") || unloaded)
-		throw new Error(t("热重载未确认生效，请查看诊断。"));
-	return "active";
+	if (!failed) {
+		setLogContent("kernel", output);
+		await refreshConfig();
+		const receipts = linesFromText(output);
+		const unloaded = !lastSnapshot.moduleText?.trim();
+		if (receipts.includes("PATHMASK_RELOAD_OK empty-blacklist") && unloaded) return "empty";
+		// Only Scene's late mount is configured and the watcher will load it.
+		if (receipts.includes("PATHMASK_RELOAD_OK scene-pending") && unloaded) return "scene-pending";
+		if (receipts.includes("PATHMASK_RELOAD_OK active") && !unloaded) return "active";
+	}
+	if (rollbackEntries) {
+		try {
+			await persistConfiguration(rollbackEntries);
+			const rbOut = await execShell(withReloadLock(reloadCommand()));
+			const rbReceipts = linesFromText(rbOut);
+			const rbOk = rbReceipts.includes("PATHMASK_RELOAD_OK active")
+				|| rbReceipts.includes("PATHMASK_RELOAD_OK empty-blacklist")
+				|| rbReceipts.includes("PATHMASK_RELOAD_OK scene-pending");
+			await refreshConfig().catch(() => {});
+			if (rbOk) throw new Error(t("热重载失败，已自动回滚到上一份配置。"));
+		} catch (rbError) {
+			if (rbError.message === t("热重载失败，已自动回滚到上一份配置。")) throw rbError;
+			await refreshConfig().catch(() => {});
+			throw new Error(t("热重载失败且回滚未确认，请查看诊断。"));
+		}
+		throw new Error(t("热重载失败且回滚未确认，请查看诊断。"));
+	}
+	await refreshConfig().catch(() => {});
+	throw new Error(t("热重载未确认生效，请查看诊断。"));
 }
 
 async function applyRuleMode() {
@@ -4250,7 +4523,8 @@ async function applyRuleMode() {
 	const service = shellQuote(files.service);
 	// Modes are decoupled: switching mode trial-loads that mode's own config
 	// and updates rule_mode.conf only after receiving PATHMASK_RULE_MODE_OK.
-	const script = `umask 077
+	const script = `(
+umask 077
 mkdir -p ${shellQuote(CONFIGDIR)} || exit 30
 cfg=${shellQuote(files.ruleMode)}
 if [ -e "$cfg" ] || [ -L "$cfg" ]; then
@@ -4298,7 +4572,8 @@ output=$(
 ) || recover
 printf '%s\\n' "$output" | grep -Fxq "PATHMASK_RULE_MODE_OK $mode" || recover
 mv "$stage" "$cfg" || recover
-printf '%s\\n' "$output"`;
+printf '%s\\n' "$output"
+)`;
 	let output;
 	try {
 		output = await execShell(script);
@@ -4411,18 +4686,36 @@ async function applyAutoSceneDebugfs() {
 
 async function reloadModule() {
 	const editor = activePage;
-	const entries = readConfigurationEdits();
-	if (editor !== "general") await validateConfig({ throwOnError: true, requireModuleFile: true });
-	await persistConfiguration(entries);
+	let rollbackEntries = null;
+	if (editor === "config" || editor === "general") {
+		const entries = readConfigurationEdits();
+		if (editor !== "general") await validateConfig({ throwOnError: true, requireModuleFile: true });
+		const prevEntries = await snapshotConfigEntries(entries);
+		const defaultLinesFor = (path) => {
+			if (path === files.globalHideDirents || path === files.allowHideDirents || path === files.enableSyscallHooks) return ["1"];
+			if (path === files.syscallHooks) return [DEFAULT_SYSCALL_HOOKS.join(",")];
+			if (path === files.waitSeconds) return [String(DEFAULT_WAIT_SECONDS)];
+			if (path === files.allowSystemUids) return DEFAULT_ALLOW_SYSTEM_UIDS;
+			return [];
+		};
+		const changed = prevEntries.some(([path, prevLines], i) => {
+			const effectivePrev = prevLines.length ? prevLines : defaultLinesFor(path);
+			const nextLines = entries[i][1];
+			return effectivePrev.length !== nextLines.length || effectivePrev.some((line, j) => line !== nextLines[j]);
+		});
+		if (changed) rollbackEntries = prevEntries;
+		await persistConfiguration(entries);
+	}
 	// Only an explicit choice switches modes. Without a saved mode the
 	// displayed scope is derived from legacy scope_mode.conf, and applying it
 	// would silently move an upgraded install onto per-app-only blacklist rules.
-	if (editor === "config" && ruleScopeDraft && ruleScopeDraft !== savedRuleMode()) {
+	if ((editor === "config" || editor === "home") && ruleScopeDraft && ruleScopeDraft !== savedRuleMode()) {
 		await applyRuleMode();
 		return;
 	}
 	statusText.textContent = t("正在热重载...");
-	if (await reloadSavedSettings() === "empty") {
+	const result = await reloadSavedSettings({ rollbackEntries });
+	if (result === "empty") {
 		showToast(t("没有启用的应用路径，黑名单不会对任何应用生效。"));
 		return;
 	}
@@ -4446,29 +4739,281 @@ if grep -q '^${MODULE_NAME} ' /proc/modules 2>/dev/null; then
 fi
 if grep -q '^${MODULE_NAME} ' /proc/modules 2>/dev/null; then exit 21; fi
 printf 'state=paused\nupdated=%s\ndetail=paused via WebUI\n' "$(date +%s 2>/dev/null || echo 0)" > ${shellQuote(files.bootState)}`));
-	await refreshDiagnostics();
+	await refreshConfig();
 	statusText.textContent = t("隐藏已暂停，热重载可恢复");
 	showToast(t("隐藏已暂停"));
 }
 
+async function resumeHiding() {
+	statusText.textContent = t("正在恢复隐藏...");
+	const result = await reloadSavedSettings();
+	showToast(result === "empty" ? t("没有启用的应用路径，黑名单不会对任何应用生效。")
+		: result === "scene-pending" ? t("热重载完成，后台继续等待 Scene 启动")
+			: t("隐藏已恢复"));
+}
+
+function snapshotConfBackupShell() {
+	return `bdir=${shellQuote(files.resetBackupDir)}
+umask 077
+rm -rf "$bdir" 2>/dev/null || true
+mkdir -p "$bdir" || exit 1
+chmod 0700 "$bdir" 2>/dev/null || true
+for f in ${shellQuote(CONFIGDIR)}/*.conf; do
+	[ -f "$f" ] && [ ! -L "$f" ] && cp "$f" "$bdir/" || true
+done`;
+}
+
+async function confirmAndRestoreDefaults() {
+	const profileInfo = await readAppProfileConfig().catch(() => null);
+	const profileCount = profileInfo ? profileInfo.profiles.size : 0;
+	const globalCount = modePaths.global.length;
+	const allowPathCount = modePaths.allow.length;
+	const allowAppCount = selectedPackages.size + linesFromText(allowUidText || "").length;
+	const choice = await openConfirmDialog({
+		title: t("确定恢复默认配置？"),
+		message: t("将清空黑名单（{0} 个应用/UID）、全局（{1} 条路径）和白名单（{2} 条路径、{3} 个应用）配置；重置前会自动备份，可随时撤销。", [profileCount, globalCount, allowPathCount, allowAppCount]),
+		actions: [
+			{ id: "confirm", label: t("确认恢复"), cls: "primary" },
+			{ id: "cancel", label: t("取消"), cls: "textButton" },
+		],
+	});
+	if (choice !== "confirm") return;
+	await runAction(t("正在恢复默认配置..."), restoreDefaults).catch(() => {});
+}
+
 async function restoreDefaults() {
-	await writeLines(files.globalTargets, []);
-	await writeLines(files.globalHideDirents, ["1"]);
-	await writeLines(files.allowTargets, []);
-	await writeLines(files.allowHideDirents, ["1"]);
-	await writeLines(files.enableSyscallHooks, ["1"]);
-	await writeLines(files.syscallHooks, [DEFAULT_SYSCALL_HOOKS.join(",")]);
-	await writeLines(files.autoSceneDebugfs, [DEFAULT_AUTO_SCENE_DEBUGFS ? "1" : "0"]);
-	await writeLines(files.allowPackages, []);
-	await writeLines(files.allowUids, []);
-	await writeLines(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS);
-	await writeLines(files.waitSeconds, [String(DEFAULT_WAIT_SECONDS)]);
-	await writeLines(files.ruleMode, ["deny"]);
-	await writeLines(files.appProfiles, []);
-	await execShell(`rm -f ${shellQuote(files.migrationReport)} ${shellQuote(CONFIGDIR)}/.migrated-* 2>/dev/null || true`);
+	await execShell(snapshotConfBackupShell());
+	await Promise.all([
+		writeLines(files.globalTargets, []),
+		writeLines(files.globalHideDirents, ["1"]),
+		writeLines(files.allowTargets, []),
+		writeLines(files.allowHideDirents, ["1"]),
+		writeLines(files.enableSyscallHooks, ["1"]),
+		writeLines(files.syscallHooks, [DEFAULT_SYSCALL_HOOKS.join(",")]),
+		writeLines(files.autoSceneDebugfs, [DEFAULT_AUTO_SCENE_DEBUGFS ? "1" : "0"]),
+		writeLines(files.allowPackages, []),
+		writeLines(files.allowUids, []),
+		writeLines(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS),
+		writeLines(files.waitSeconds, [String(DEFAULT_WAIT_SECONDS)]),
+		writeLines(files.ruleMode, ["deny"]),
+		writeLines(files.appProfiles, []),
+		execShell(`rm -f ${shellQuote(files.migrationReport)} ${shellQuote(CONFIGDIR)}/.migrated-* 2>/dev/null || true`),
+	]);
 	ruleScopeDraft = "";
 	await refreshConfig();
-	showToast(t("已恢复默认配置，重启后生效"));
+	showToast(t("已恢复默认配置（已自动备份，可点「撤销上次恢复」还原）"));
+}
+
+async function undoLastReset() {
+	const restored = await execShell(`bdir=${shellQuote(files.resetBackupDir)}
+if [ ! -d "$bdir" ]; then echo MISSING; exit 0; fi
+mkdir -p ${shellQuote(CONFIGDIR)} || exit 1
+for f in "$bdir"/*.conf; do
+	[ -f "$f" ] && cp "$f" ${shellQuote(CONFIGDIR)}/ || true
+done
+rm -rf "$bdir" 2>/dev/null || true
+echo OK`);
+	if (restored.trim() === "MISSING") {
+		showToast(t("没有找到可还原的备份。"));
+		await refreshConfig();
+		return;
+	}
+	ruleScopeDraft = "";
+	await refreshConfig();
+	showToast(t("已还原上次恢复前的配置。"));
+}
+
+async function probePathStatusMap(rawPaths) {
+	const map = new Map();
+	const codec = window.PathMaskProfileDrafts;
+	const unique = [...new Set((rawPaths || []).map(p => String(p || "").trim()).filter(Boolean))];
+	if (!unique.length) return map;
+	const lines = unique.map(raw => {
+		const inner = codec ? codec.stripPathPrefixes(raw) : raw;
+		const pattern = inner.replace(/\?\?\?/g, "*");
+		const isGlob = /[*?[]/.test(pattern);
+		const qRaw = shellQuote(raw);
+		if (isGlob) {
+			return `c=0; set +f; for m in ${pattern}; do [ -e "$m" ] && c=$((c + 1)); done; set -f; if [ "$c" -gt 0 ]; then printf 'GLOB_HIT\\t%s\\t%s\\n' ${qRaw} "$c"; else printf 'GLOB_EMPTY\\t%s\\n' ${qRaw}; fi`;
+		}
+		return `if [ -e ${shellQuote(inner)} ]; then printf 'OK\\t%s\\n' ${qRaw}; else printf 'MISS\\t%s\\n' ${qRaw}; fi`;
+	});
+	const out = await safeExec(`#PM_PROFILE_PROBE\n${lines.join("\n")}`);
+	for (const line of (out || "").split(/\r?\n/)) {
+		const parts = line.split("\t");
+		if (parts[0] === "OK" && parts[1]) map.set(parts[1], { status: "ok" });
+		else if (parts[0] === "MISS" && parts[1]) map.set(parts[1], { status: "miss" });
+		else if (parts[0] === "GLOB_HIT" && parts[1]) map.set(parts[1], { status: "glob-hit", count: Number(parts[2]) || 1 });
+		else if (parts[0] === "GLOB_EMPTY" && parts[1]) map.set(parts[1], { status: "glob-empty" });
+	}
+	return map;
+}
+
+async function writeEncodedAppProfiles(text) {
+	const prefix = CONFIGDIR + "/.profile-write.";
+	const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
+	if (!work.startsWith(prefix) || !/^[a-zA-Z0-9]{6}$/.test(work.slice(prefix.length)))
+		throw new Error(t("无法创建规则暂存文件。"));
+	const candidate = work + "/candidate";
+	const cleanup = `rm -f ${shellQuote(candidate)}; rmdir ${shellQuote(work)} 2>/dev/null`;
+	try {
+		await execShell(`umask 077; : > ${shellQuote(candidate)}`);
+		const lines = text.match(/[^\n]*\n/g) || [];
+		for (let i = 0; i < lines.length; i += 24) {
+			const chunk = lines.slice(i, i + 24).join("");
+			await execShell(`printf '%s' ${shellQuote(chunk)} >> ${shellQuote(candidate)}`);
+		}
+		await execShell(`chmod 0600 ${shellQuote(candidate)} && mv ${shellQuote(candidate)} ${shellQuote(files.appProfiles)} && rmdir ${shellQuote(work)} 2>/dev/null || true`);
+	} catch (error) {
+		await execShell(cleanup).catch(() => {});
+		throw error;
+	}
+}
+
+async function pruneStaleConfigs() {
+	const codec = window.PathMaskProfileDrafts;
+	const profileInfo = await readAppProfileConfig().catch(() => null);
+	const loaded = !!(lastSnapshot.moduleText || "").trim();
+	const runningScope = loaded ? runningRuleScope() : "";
+	const skipGlobalPaths = runningScope === "global";
+	const exemptUids = (lastSnapshot.sysDenyUids || "").split(",").map(s => s.trim()).filter(Boolean);
+	const skipAllowPaths = runningScope === "allow" && !exemptUids.includes("0");
+
+	const usersToQuery = new Set();
+	if (profileInfo) {
+		for (const key of profileInfo.profiles.keys()) {
+			const m = /^(0|[1-9][0-9]*):.+$/.exec(key);
+			if (m) usersToQuery.add(Number(m[1]));
+		}
+	}
+	const allowPkgs = sortedAllowPackages();
+	if (allowPkgs.length) usersToQuery.add(0);
+
+	const literalPaths = new Set();
+	if (profileInfo && codec) {
+		for (const rule of profileInfo.profiles.values()) {
+			for (const p of rule.paths) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+		}
+	}
+	if (!skipGlobalPaths && codec) {
+		for (const p of modePaths.global) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+	}
+	if (!skipAllowPaths && codec) {
+		for (const p of modePaths.allow) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+	}
+
+	const userList = [...usersToQuery];
+	const [pathStatus, ...pkgOutputs] = await Promise.all([
+		probePathStatusMap([...literalPaths]),
+		...userList.map(u => safeExec(
+			`(cmd package list packages --user ${u} -U 2>/dev/null < /dev/null || pm list packages --user ${u} -U 2>/dev/null < /dev/null)` +
+			(u === 0 ? ` | { grep '^package:' || awk '{ print "package:" $1 }' /data/system/packages.list 2>/dev/null || true; }` : "")
+		)),
+	]);
+
+	const installedByUser = new Map();
+	userList.forEach((u, idx) => {
+		const pkgs = new Set();
+		for (const line of (pkgOutputs[idx] || "").split(/\r?\n/)) {
+			const m = /^package:([A-Za-z0-9_.]+)/.exec(line.trim());
+			if (m) pkgs.add(m[1]);
+		}
+		if (pkgs.size > 0) installedByUser.set(u, pkgs);
+	});
+
+	const items = [];
+	let removedApps = 0;
+	let removedPaths = 0;
+	const prunedProfiles = new Map();
+	let profilesChanged = false;
+	if (profileInfo && codec) {
+		for (const [key, rule] of profileInfo.profiles) {
+			const appMatch = /^(0|[1-9][0-9]*):(.+)$/.exec(key);
+			if (appMatch) {
+				const uidUser = Number(appMatch[1]);
+				const pkg = appMatch[2];
+				const installed = installedByUser.get(uidUser);
+				if (installed && !installed.has(pkg)) {
+					removedApps += 1;
+					profilesChanged = true;
+					items.push({ level: "bad", title: t("[黑名单] 已卸载应用（用户 {0}）", [uidUser]), body: pkg });
+					continue;
+				}
+			}
+			const miss = rule.paths.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss");
+			if (miss.length) {
+				removedPaths += miss.length;
+				profilesChanged = true;
+				items.push({ level: "warn", title: t("[黑名单] 不存在路径"), body: `${key}: ${miss.join(", ")}` });
+				const kept = rule.paths.filter(p => !miss.includes(p));
+				if (kept.length) prunedProfiles.set(key, { ...rule, paths: kept });
+			} else {
+				prunedProfiles.set(key, { ...rule, paths: rule.paths.slice() });
+			}
+		}
+	}
+
+	const installed0 = installedByUser.get(0);
+	const staleAllowPkgs = installed0 ? allowPkgs.filter(p => !installed0.has(p)) : [];
+	for (const pkg of staleAllowPkgs) {
+		removedApps += 1;
+		items.push({ level: "bad", title: t("[白名单] 已卸载应用"), body: pkg });
+	}
+	const staleGlobalPaths = !skipGlobalPaths && codec
+		? modePaths.global.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+	for (const p of staleGlobalPaths) {
+		removedPaths += 1;
+		items.push({ level: "warn", title: t("[全局] 不存在路径"), body: p });
+	}
+	const staleAllowPaths = !skipAllowPaths && codec
+		? modePaths.allow.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+	for (const p of staleAllowPaths) {
+		removedPaths += 1;
+		items.push({ level: "warn", title: t("[白名单] 不存在路径"), body: p });
+	}
+
+	if (!items.length) {
+		showToast(skipGlobalPaths
+			? t("当前路径处于激活的全局模式遮罩下（已跳过直接检查）")
+			: t("未发现过时配置，所有应用与路径均有效。"));
+		return;
+	}
+
+	const choice = await openConfirmDialog({
+		title: t("确定移除过时配置"),
+		message: t("以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）："),
+		items,
+		actions: [
+			{ id: "confirm", label: t("确认移除"), cls: "primary" },
+			{ id: "cancel", label: t("取消"), cls: "textButton" },
+		],
+	});
+	if (choice !== "confirm") return;
+
+	await runAction(t("正在移除过时配置..."), async () => {
+		await execShell(snapshotConfBackupShell());
+		const tasks = [];
+		if (profilesChanged && codec) {
+			const encoded = codec.encodeRules(prunedProfiles);
+			if (!encoded) throw new Error(t("合并后的规则无效或超过上限。"));
+			tasks.push(writeEncodedAppProfiles(encoded.text));
+		}
+		if (staleGlobalPaths.length) {
+			const nextGlobal = modePaths.global.filter(p => !staleGlobalPaths.includes(p));
+			tasks.push(writeLines(files.globalTargets, nextGlobal));
+		}
+		if (staleAllowPaths.length) {
+			const nextAllow = modePaths.allow.filter(p => !staleAllowPaths.includes(p));
+			tasks.push(writeLines(files.allowTargets, nextAllow));
+		}
+		if (staleAllowPkgs.length) {
+			const nextAllowPkgs = allowPkgs.filter(p => !staleAllowPkgs.includes(p));
+			tasks.push(writeLines(files.allowPackages, nextAllowPkgs));
+		}
+		await Promise.all(tasks);
+		await refreshConfig();
+		showToast(t("已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。", [removedApps, removedPaths]));
+	});
 }
 
 function currentWaitSeconds() {
@@ -4478,9 +5023,9 @@ function currentWaitSeconds() {
 }
 
 async function refreshDiagnostics() {
-	await refreshConfig();
-
-	const statusLog = await safeExec(`
+	const [, statusLog, configLog, scriptProbe, modulePropRaw] = await Promise.all([
+		refreshConfig(),
+		safeExec(`
 echo '--- basic ---'
 date 2>/dev/null || true
 uname -a 2>/dev/null || true
@@ -4500,9 +5045,8 @@ echo '--- load failure guard ---'
 [ -f ${shellQuote(files.failCount)} ] && echo "load_fail_count=$(cat ${shellQuote(files.failCount)} 2>/dev/null)" || echo "load_fail_count=0"
 [ -f ${shellQuote(files.failReason)} ] && echo "load_fail_reason=$(cat ${shellQuote(files.failReason)} 2>/dev/null)"
 true
-`);
-
-	const configLog = await safeExec(`
+`),
+		safeExec(`
 echo '--- persistent config ---'
 for f in ${shellQuote(CONFIGDIR)}/*.conf; do [ -f "$f" ] && echo "### $f" && cat "$f" && echo; done
 echo '--- boot state ---'
@@ -4571,15 +5115,16 @@ if [ -n "$target_file" ] && [ -f "$target_file" ]; then
   fi
 fi
 true
-`);
-
-	// logcat is a separate trip because on stricter ROMs it returns
-	// `Operation not permitted` -- we want to surface that distinctly
-	// from "no pathmask lines logged" instead of swallowing it. The raw
-	// stderr is what gets stored; the wording is produced by
-	// scriptLogReasonText() at render time so it follows a language
-	// switch like every other report line.
-	const scriptProbe = await probeExec(`logcat -d -s pathmask nohello 2>&1 | tail -n 300`);
+`),
+		// logcat is a separate trip because on stricter ROMs it returns
+		// `Operation not permitted` -- we want to surface that distinctly
+		// from "no pathmask lines logged" instead of swallowing it. The raw
+		// stderr is what gets stored; the wording is produced by
+		// scriptLogReasonText() at render time so it follows a language
+		// switch like every other report line.
+		probeExec(`logcat -d -s pathmask nohello 2>&1 | tail -n 300`),
+		safeExec(`grep '^version=' ${shellQuote(MODDIR + "/module.prop")} 2>/dev/null | head -n1`),
+	]);
 	let scriptLog = "";
 	let scriptLogDetail = "";
 	if (scriptProbe.ok) {
@@ -4589,7 +5134,7 @@ true
 		scriptLogDetail = scriptProbe.stderr || scriptProbe.error || `errno=${scriptProbe.errno}`;
 	}
 
-	const moduleProp = (firstLine(await safeExec(`grep '^version=' ${shellQuote(MODDIR + "/module.prop")} 2>/dev/null | head -n1`)) || "").replace(/^version=/, "");
+	const moduleProp = (firstLine(modulePropRaw) || "").replace(/^version=/, "");
 
 	// Snapshot has the latest config-driven facts; gather kernel /
 	// module / dmesg signals next, then run the verdict engine and
@@ -4718,10 +5263,10 @@ let settingsTab = "general";
 function switchTab(tab, options = {}) {
 	if (tab === "apps" && currentScope() !== "deny") tab = "config";
 	if (tab === "settings") tab = settingsTab;
-	const page = tab === "home" ? "home" : ["apps", "appDetail", "config"].includes(tab) ? "apps" : "settings";
+	const page = tab === "home" ? "home" : ["apps", "appDetail", "batchPaths", "config"].includes(tab) ? "apps" : "settings";
 	if (page === "settings") settingsTab = tab;
 	$("#settingsShell").hidden = page !== "settings";
-	$(".actions").hidden = !["config", "general"].includes(tab);
+	$(".actions").hidden = ["appDetail", "batchPaths"].includes(tab);
 
 	let target = null;
 	for (const button of $$(".tab")) {
@@ -4742,7 +5287,7 @@ function switchTab(tab, options = {}) {
 	activePage = tab;
 	if (tab === "config") loadSharedEditor(ruleEditorScope());
 	updateScopeCopy(ruleEditorScope());
-	updateRuleModeView();
+	syncActionControls();
 	remeasureChrome();
 	glassDock?.sync();
 	if (tab === "apps") appDirectory?.showList();
@@ -4823,10 +5368,58 @@ function closeModal(id) {
 	const modal = document.getElementById(id);
 	if (!modal) return;
 	modal.hidden = true;
+	if (id === "confirmModal" && confirmDialogResolver) {
+		const resolve = confirmDialogResolver;
+		confirmDialogResolver = null;
+		resolve(null);
+	}
 	if (modalRestoreFocus && document.contains(modalRestoreFocus)) {
 		modalRestoreFocus.focus();
 	}
 	modalRestoreFocus = null;
+}
+
+function openConfirmDialog({ title = "", message = "", items = [], actions = [] } = {}) {
+	if (confirmDialogResolver) {
+		const prev = confirmDialogResolver;
+		confirmDialogResolver = null;
+		prev(null);
+	}
+	$("#confirmModalTitle").textContent = title;
+	$("#confirmModalMessage").textContent = message;
+	const list = $("#confirmModalList");
+	list.textContent = "";
+	for (const item of items) {
+		const li = document.createElement("li");
+		li.className = `healthItem ${item.level || "warn"}`;
+		const strong = document.createElement("strong");
+		strong.textContent = item.title || "";
+		const span = document.createElement("span");
+		span.textContent = item.body || "";
+		li.append(strong, span);
+		list.append(li);
+	}
+	list.hidden = items.length === 0;
+	const bar = $("#confirmModalActions");
+	bar.textContent = "";
+	return new Promise((resolve) => {
+		confirmDialogResolver = resolve;
+		const listActions = actions.length ? actions : [{ id: "cancel", label: t("取消"), cls: "textButton" }];
+		for (const action of listActions) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = action.cls || "";
+			btn.textContent = action.label;
+			btn.addEventListener("click", () => {
+				const done = confirmDialogResolver;
+				confirmDialogResolver = null;
+				closeModal("confirmModal");
+				if (done) done(action.id);
+			});
+			bar.append(btn);
+		}
+		openModal("confirmModal");
+	});
 }
 
 function trapModalFocus(event) {
@@ -4885,11 +5478,15 @@ function handleTablistKeys(event, selector) {
 
 $("#addPathBtn").addEventListener("click", () => addPathRow("", { focus: true }));
 $("#pathHelpBtn").addEventListener("click", () => openModal("pathHelpModal"));
+$("#draftPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal"));
+$("#batchPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal"));
+$("#modePreviewApplyBtn")?.addEventListener("click", () =>
+	runAction(t("正在应用所选模式..."), applyRuleMode).catch(() => {}));
 $("#donateBtn").addEventListener("click", () => openModal("donateModal"));
-$("#historyBtn").addEventListener("click", () => runAction(t("正在加载历史诊断..."), openHistoryModal).catch(() => {}));
+$("#historyBtn").addEventListener("click", () => runReadAction("history", t("正在加载历史诊断..."), openHistoryModal).catch(() => {}));
 $("#historyCopyBtn").addEventListener("click", () => copyText($("#historyView").value).catch((error) => showToast(error.message)));
-$("#loadAppsBtn").addEventListener("click", () => runAction(t("正在加载应用..."), loadApps).catch(() => {}));
-$("#refreshBtn").addEventListener("click", () => runAction(t("正在刷新..."), refreshConfig).catch(() => {}));
+$("#loadAppsBtn").addEventListener("click", () => runReadAction("apps", t("正在加载应用..."), loadApps).catch(() => {}));
+$("#refreshBtn").addEventListener("click", () => runReadAction("refresh", t("正在刷新..."), refreshConfig).catch(() => {}));
 
 // Live-update the per-syscall sub-panel disabled state when the master
 // toggle is flipped, so it visibly tracks the dependency without waiting
@@ -4923,19 +5520,37 @@ $("#showSystemInput").addEventListener("change", (event) => {
 		showToast(t("正在处理，请稍等"));
 		return;
 	}
-	runAction(t("正在加载应用..."), loadApps).catch(() => {});
+	runReadAction("apps", t("正在加载应用..."), loadApps).catch(() => {});
 });
 $("#applyRuleModeBtn").addEventListener("click", () =>
 	runAction(t("正在应用所选模式..."), applyRuleMode).catch(() => {}));
 $("#saveBtn").addEventListener("click", () => runAction(t("正在保存..."), saveConfig).catch(() => {}));
-$("#pauseBtn").addEventListener("click", () => runAction(t("正在暂停隐藏..."), pauseHiding).catch(() => {}));
-$("#reloadBtn").addEventListener("click", () => runAction(t("正在热重载..."), reloadModule).catch(() => {}));
-$("#runDiagnosticBtn").addEventListener("click", () => runAction(t("正在生成诊断..."), refreshDiagnostics).catch(() => {}));
-$("#validateConfigBtn").addEventListener("click", () => runAction(t("正在校验配置..."), () => validateConfig({ stored: true })).catch(() => {}));
-$("#refreshLogsBtn").addEventListener("click", () => runAction(t("正在刷新日志..."), refreshDiagnostics).catch(() => {}));
+$("#pauseBtn").addEventListener("click", () => {
+	if ($("#pauseBtn").dataset.paused === "1") {
+		runAction(t("正在恢复隐藏..."), resumeHiding).catch(() => {});
+		return;
+	}
+	runAction(t("正在暂停隐藏..."), pauseHiding).catch(() => {});
+});
+$("#reloadBtn").addEventListener("click", () => {
+	if (activePage === "apps" && appDirectory?.hasPendingDrafts?.()) {
+		if (mutationBusy) {
+			showToast(t("正在处理，请稍等"));
+			return;
+		}
+		void appDirectory.applyPendingDrafts().catch(() => {});
+		return;
+	}
+	runAction(t("正在热重载..."), reloadModule).catch(() => {});
+});
+$("#runDiagnosticBtn").addEventListener("click", () => runReadAction("diagnostics", t("正在生成诊断..."), refreshDiagnostics).catch(() => {}));
+$("#validateConfigBtn").addEventListener("click", () => runReadAction("validate", t("正在校验配置..."), () => validateConfig({ stored: true })).catch(() => {}));
+$("#pruneStaleBtn")?.addEventListener("click", () => runReadAction("prune", t("正在扫描过时配置..."), pruneStaleConfigs).catch(() => {}));
+$("#refreshLogsBtn").addEventListener("click", () => runReadAction("diagnostics", t("正在刷新日志..."), refreshDiagnostics).catch(() => {}));
 $("#copyReportBtn").addEventListener("click", () => copyText(lastReport || buildReport()).catch((error) => showToast(error.message)));
 $("#copyReportBtn2").addEventListener("click", () => copyText($("#reportOutput").value).catch((error) => showToast(error.message)));
-$("#resetDefaultsBtn").addEventListener("click", () => runAction(t("正在恢复默认配置..."), restoreDefaults).catch(() => {}));
+$("#resetDefaultsBtn").addEventListener("click", () => void confirmAndRestoreDefaults().catch(() => {}));
+$("#undoResetBtn")?.addEventListener("click", () => runAction(t("正在撤销恢复..."), undoLastReset).catch(() => {}));
 $("#prevLogBtn").addEventListener("click", () => {
 	activeLogPage -= 1;
 	renderLogPage();
@@ -5008,7 +5623,6 @@ initTabs();
 observeChromeOffsets();
 const glassDock = window.PathMaskGlass?.mountDock($("#mainDock"));
 window.PathMaskGlass?.mountSurface($(".topbar"), "liquid-glass-topbar");
-window.PathMaskGlass?.mountSurface($(".actions"), "liquid-glass-actions");
 // Read the checked bytes and fingerprint from the same snapshot. Neither a
 // broken read nor a malformed on-disk ruleset is treated as an empty one.
 function appProfileSnapshotShell() {
@@ -5048,16 +5662,31 @@ printf '%s\n%s' "$fingerprint" "$encoded"`);
 async function applyAppProfileChanges(changes, baseline) {
 	if (savedRuleMode() !== "deny" || currentScope() !== "deny")
 		throw new Error(t("请先在主页应用所选模式。"));
-	if (busy) throw new Error(t("正在处理，请稍等"));
+	if (mutationBusy) throw new Error(t("正在处理，请稍等"));
 	return runAction(t("正在应用逐应用规则..."), async () => {
+		const codec = window.PathMaskProfileDrafts;
 		const { fingerprint, profiles } = await readAppProfileConfig();
 		for (const [key, value] of changes) {
 			if (JSON.stringify(profiles.get(key)) !== JSON.stringify(baseline.get(key)))
 				throw new Error(t("同一应用的配置已被修改。请记下未应用的更改，重新打开 WebUI 后再编辑。"));
-			profiles.set(key, value);
+			if (codec.isUidKey(key) && !value.enabled && !value.filterDirectory && !value.paths.length)
+				profiles.delete(key);
+			else
+				profiles.set(key, value);
 		}
-		const result = window.PathMaskProfileDrafts.encodeRules(profiles);
+		const result = codec.encodeRules(profiles);
 		if (!result) throw new Error(t("合并后的规则无效或超过上限。"));
+		const hasUidProfiles = [...profiles.keys()].some(key => codec.isUidKey(key));
+		const hasDynamicPaths = [...profiles.values()].some(
+			rule => rule.enabled && rule.paths.some(p => codec.isDynamicPath(p)),
+		);
+		const ackShell = hasDynamicPaths
+			? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+[ -n "$ack_count" ] && [ "$ack_count" -ge 0 ] && [ "$ack_count" -le ${codec.maxPaths} ] || exit 27`
+			: hasUidProfiles && result.pathCount > 0
+				? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+[ -n "$ack_count" ] && [ "$ack_count" -ge 1 ] && [ "$ack_count" -le ${result.pathCount} ] || exit 27`
+				: `printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27`;
 
 		const prefix = CONFIGDIR + "/.profile-write.";
 		const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
@@ -5076,7 +5705,8 @@ async function applyAppProfileChanges(changes, baseline) {
 			}
 			// After handoff the shell owns cleanup even if the bridge times out.
 			handedOff = true;
-			const output = await execShell(`${appProfileSnapshotShell()}
+			const output = await execShell(`(
+${appProfileSnapshotShell()}
 ${reloadLockShell()}
 finish() {
 	${cleanup} || true
@@ -5092,22 +5722,30 @@ sh ${shellQuote(files.service)} --check-app-profiles "$candidate" || exit 25
 request="$(date +%s)$$"
 export PATHMASK_PROFILE_REQUEST="$request" PATHMASK_APP_PROFILES_STAGE="$candidate"
 output=$(${reloadCommand()}) || { printf '%s\n' "$output" >&2; exit 26; }
-printf '%s\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27
+${ackShell}
 profile_snapshot && [ "$fingerprint" = "$expected" ] || exit 24
 mv "$candidate" "$cfg" || exit 28
-printf '%s\n' "$output"`);
-			if (!new RegExp("^PATHMASK_APP_PROFILES_OK [0-9]+ " + result.pathCount + "$", "m").test(output))
+printf '%s\n' "$output"
+)`);
+			const ackMatch = /^PATHMASK_APP_PROFILES_OK [0-9]+ ([0-9]+)$/m.exec(output);
+			const committed = ackMatch ? Number(ackMatch[1]) : -1;
+			const ackOk = hasDynamicPaths
+				? (committed >= 0 && committed <= codec.maxPaths)
+				: hasUidProfiles && result.pathCount > 0
+					? (committed >= 1 && committed <= result.pathCount)
+					: committed === result.pathCount;
+			if (!ackOk)
 				throw new Error(t("没有收到内核生效确认。"));
 			setLogContent("kernel", output);
 			await refreshConfig().catch(() => {});
-			return { profiles, pathCount: result.pathCount };
+			return { profiles, pathCount: committed };
 		} finally {
 			if (!handedOff) await execShell(cleanup).catch(() => {});
 		}
 	});
 }
 
-const appDirectory = window.PathMaskAppDirectory?.mount({
+appDirectory = window.PathMaskAppDirectory?.mount({
 	t,
 	readApps: readInstalledApps,
 	matches: appMatchesQuery,
@@ -5115,6 +5753,9 @@ const appDirectory = window.PathMaskAppDirectory?.mount({
 	readProfiles: async () => (await readAppProfileConfig()).profiles,
 	applyProfiles: applyAppProfileChanges,
 	canApplyProfiles: () => savedRuleMode() === "deny" && currentScope() === "deny",
+	probePaths: probePathStatusMap,
+	confirmDialog: openConfirmDialog,
+	onDraftChange: () => syncActionControls(),
 });
 $("#dismissMigrationBtn")?.addEventListener("click", () => {
 	void dismissMigrationNotice().catch(() => {});
@@ -5122,21 +5763,7 @@ $("#dismissMigrationBtn")?.addEventListener("click", () => {
 updateRuleModeView();
 
 try {
-	runAction(t("正在读取配置..."), refreshConfig).then(() => {
-		// Auto-run diagnostics on page load when service.sh has
-		// already finished (loaded / skipped-* / failed-*). For
-		// waiting states we let scheduleBootPolling pick up the
-		// transition and trigger then. For paused / unknown we
-		// still run -- the verdict will reflect the actual state.
-		const state = (lastSnapshot.bootState && lastSnapshot.bootState.state) || "";
-		if (state && !BOOT_WAITING_STATES.has(state)) {
-			autoRunDiagnostic(t("自动诊断中（页面加载）..."));
-		} else if (!state) {
-			// No boot_state file at all -- service.sh likely never
-			// ran. Still run a diagnostic so the verdict catches it.
-			autoRunDiagnostic(t("自动诊断中（页面加载）..."));
-		}
-	}).catch((error) => {
+	runReadAction("refresh", t("正在读取配置..."), refreshConfig).catch((error) => {
 		statusText.textContent = t("读取失败");
 		showToast(error.message);
 	});

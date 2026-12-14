@@ -867,7 +867,9 @@ APP_PROFILE_COUNT=0
 
 profile_cleanup() {
 	[ -n "$PROFILE_WORK" ] || return 0
-	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/rules" "$PROFILE_WORK"/user-*
+	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/raw-rules" \
+		"$PROFILE_WORK/rules" "$PROFILE_WORK/groups-seen" "$PROFILE_WORK/groups-ok" \
+		"$PROFILE_WORK"/user-*
 	rmdir "$PROFILE_WORK" 2>/dev/null || true
 }
 
@@ -1783,7 +1785,7 @@ if [ -n "$PROFILE_REQUEST" ]; then
 fi
 # Shared-path modes never read the dormant app profile file.
 if [ "$RULE_MODE" = deny ]; then
-	if ! profile_compile "$PROFILE_SOURCE" 0; then
+	if ! profile_compile "$PROFILE_SOURCE" 2; then
 		PROFILE_FAILURE="$APP_PROFILE_ERROR"
 		profile_fail
 		if [ -n "$PROFILE_REQUEST" ] || [ -n "$RULE_MODE_REQUEST" ]; then

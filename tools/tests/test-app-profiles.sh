@@ -255,7 +255,7 @@ grep -Fxq "path $SHARED" "$BOOT/config/app_profiles.conf"
 grep -Fxq 'target_paths=' "$BOOT/insmod-args"
 grep -Fxq 'profile_mode=1' "$BOOT/insmod-args"
 grep -Fxq "10123 1 $SHARED" "$BOOT/committed"
-grep -Fxq 'PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category' "$BOOT/config/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION path dir:/dev/???/scene_mode_category' "$BOOT/config/v2_migration_report"
 [ -s "$BOOT/config/deny_packages.conf" ]
 printf '  ok upgrade from legacy blacklist auto-migrates on first boot and records report\n'
 
@@ -499,6 +499,8 @@ for key in '0 com.example.notes' '0 com.example.reader' '10 com.example.work'; d
 	[ "$(profile_path_count $key "$LEG_A")" = 1 ]
 	# shellcheck disable=SC2086
 	[ "$(profile_path_count $key "$LEG_B")" = 1 ]
+	# shellcheck disable=SC2086
+	[ "$(profile_path_count $key 'dir:/dev/???/scene_mode_category')" = 1 ]
 done
 [ "$(profile_path_count 0 com.example.notes "$APP_PATH")" = 1 ]
 [ "$(profile_path_count 0 com.example.reader "$APP_PATH")" = 0 ]
@@ -506,15 +508,15 @@ grep -Fxq "10146 0 $LEG_B" "$BOOT/committed"
 grep -Fxq "1010123 0 $LEG_A" "$BOOT/committed"
 grep -Fxq "10123 1 $APP_PATH" "$BOOT/committed"
 grep -Fxq 'target_paths=' "$BOOT/insmod-args"
-grep -Fxq 'PATHMASK_MIGRATION active 7' "$CONF/v2_migration_report"
-grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 2' "$CONF/v2_migration_report"
-grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 2' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION active 10' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 3' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 3' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION uid-app 10146 com.example.reader' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.absent' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.shared' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-uid 10147' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-uid 99999' "$CONF/v2_migration_report"
-grep -Fxq 'PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION path dir:/dev/???/scene_mode_category' "$CONF/v2_migration_report"
 grep -Fxq "PATHMASK_MIGRATION skip-missing $BOOT/legacy-missing" "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-invalid /bad,comma' "$CONF/v2_migration_report"
 [ ! -s "$CONF/global_target_path.conf" ]
@@ -583,3 +585,89 @@ grep -Fxq 'app 0 com.example.app090 0 1' "$CAP_WORK/candidate"
 [ "$(grep -c '^PATHMASK_MIGRATION app-capped ' "$CAP_WORK/report")" -eq 5 ]
 grep -Fxq 'PATHMASK_MIGRATION active 255' "$CAP_WORK/report"
 printf '  ok legacy migration caps active paths at 256 and keeps overflow apps disabled\n'
+
+# Manual blacklist UID rules: ordinary app UIDs (user 0 & multi-user/dual-app),
+# rejection of non-ordinary UIDs, and (uid, path) deduplication across app + uid rules.
+UID_WORK=$(mktemp -d "$WORK/uid.XXXXXX")
+UID_P1="$UID_WORK/p1"; UID_P2="$UID_WORK/p2"
+: > "$UID_P1"; : > "$UID_P2"
+pm_inventory_for_user() {
+	[ "$1" = 0 ] || return 1
+	printf 'package:com.example.notes uid:10123\n'
+}
+cat > "$UID_WORK/valid.conf" <<EOF
+app 0 com.example.notes 1 0
+path $UID_P1
+uid 10123 1 1
+path $UID_P1
+path $UID_P2
+uid 99910234 1 0
+path $UID_P2
+uid 1010123 0 1
+path $UID_P1
+EOF
+pm_compile_app_profiles "$UID_WORK/valid.conf" "$UID_WORK" 1
+[ "$APP_PROFILE_COUNT" -eq 3 ]
+grep -Fxq "10123 1 $UID_P1" "$UID_WORK/rules"
+grep -Fxq "10123 1 $UID_P2" "$UID_WORK/rules"
+grep -Fxq "99910234 0 $UID_P2" "$UID_WORK/rules"
+if grep -q '^1010123 ' "$UID_WORK/rules"; then exit 1; fi
+printf '  ok manual ordinary-app UID rules compile, support multi-user UIDs, and deduplicate overlaps\n'
+
+for BAD_UID in 0 1000 2000 9999 20000 99000 010123 2147483648; do
+	BAD_CASE=$(mktemp -d "$WORK/baduid.XXXXXX")
+	printf 'uid %s 1 1\npath %s\n' "$BAD_UID" "$UID_P1" > "$BAD_CASE/conf"
+	if pm_compile_app_profiles "$BAD_CASE/conf" "$BAD_CASE" 0; then
+		printf 'expected rejection for bad uid %s\n' "$BAD_UID" >&2
+		exit 1
+	fi
+done
+DUP_CASE=$(mktemp -d "$WORK/dupuid.XXXXXX")
+printf 'uid 10199 1 0\npath %s\nuid 10199 1 1\npath %s\n' "$UID_P1" "$UID_P2" > "$DUP_CASE/conf"
+if pm_compile_app_profiles "$DUP_CASE/conf" "$DUP_CASE" 0; then exit 1; fi
+printf '  ok invalid and duplicate manual UID rules are rejected\n'
+
+# Blacklist wildcard (???), parent dir (dir:), and OR-group (any:<group>:) expansion.
+GLOB_WORK=$(mktemp -d "$WORK/glob.XXXXXX")
+mkdir -p "$GLOB_WORK/glob/abc" "$GLOB_WORK/glob/xyz"
+: > "$GLOB_WORK/glob/abc/marker"
+: > "$GLOB_WORK/glob/xyz/marker"
+: > "$GLOB_WORK/lit_hit"
+cat > "$GLOB_WORK/ok.conf" <<EOF
+uid 10123 1 1
+path dir:$GLOB_WORK/glob/???/marker
+path any:grp1:$GLOB_WORK/lit_hit
+path any:grp1:$GLOB_WORK/lit_miss
+EOF
+pm_compile_app_profiles "$GLOB_WORK/ok.conf" "$GLOB_WORK" 1
+[ "$APP_PROFILE_COUNT" -eq 3 ]
+grep -Fxq "10123 1 $GLOB_WORK/glob/abc" "$GLOB_WORK/rules"
+grep -Fxq "10123 1 $GLOB_WORK/glob/xyz" "$GLOB_WORK/rules"
+grep -Fxq "10123 1 $GLOB_WORK/lit_hit" "$GLOB_WORK/rules"
+if grep -q 'lit_miss' "$GLOB_WORK/rules"; then exit 1; fi
+
+pm_compile_app_profiles "$GLOB_WORK/ok.conf" "$GLOB_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 3 ]
+
+# Unsatisfied any:grp2 fails in check_mode=1 but skips cleanly in check_mode=2.
+cat > "$GLOB_WORK/grp2.conf" <<EOF
+uid 10123 1 0
+path any:grp2:$GLOB_WORK/nope1
+path any:grp2:$GLOB_WORK/nope2
+EOF
+if pm_compile_app_profiles "$GLOB_WORK/grp2.conf" "$GLOB_WORK" 1; then exit 1; fi
+pm_compile_app_profiles "$GLOB_WORK/grp2.conf" "$GLOB_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 0 ]
+
+# 0-match wildcard yields empty compiled rules in check_mode=2 without error.
+cat > "$GLOB_WORK/zero.conf" <<EOF
+uid 10123 1 0
+path $GLOB_WORK/glob/???/absent
+EOF
+pm_compile_app_profiles "$GLOB_WORK/zero.conf" "$GLOB_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 0 ]
+
+# dir:/top resolves to / and must be rejected.
+printf 'uid 10123 1 0\npath dir:/top\n' > "$GLOB_WORK/rootdir.conf"
+if pm_compile_app_profiles "$GLOB_WORK/rootdir.conf" "$GLOB_WORK" 1; then exit 1; fi
+printf '  ok blacklist ???/dir:/any:<group>: expansion, runtime missing fallback, and dir:/top guard work\n'
