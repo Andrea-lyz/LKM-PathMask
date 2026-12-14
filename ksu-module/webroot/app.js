@@ -114,6 +114,7 @@ const files = {
 	appProfiles: `${CONFIGDIR}/app_profiles.conf`,
 	ruleMode: `${CONFIGDIR}/rule_mode.conf`,
 	migrationReport: `${CONFIGDIR}/v2_migration_report`,
+	resetBackupDir: `${CONFIGDIR}/.last-reset-backup`,
 };
 
 let apps = [];
@@ -135,6 +136,8 @@ let activeLogPage = 0;
 let lastReport = "";
 let lastValidation = { errors: [], warnings: [], ok: [] };
 let bootPollHandle = null;
+let confirmDialogResolver = null;
+let appDirectory = null;
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -248,19 +251,16 @@ const EN_TEXT = {
 	"合并后的规则无效或超过上限。": "The merged profiles are invalid or exceed the limit.",
 	"无法创建规则暂存文件。": "Unable to create a staging file for the profiles.",
 	"没有收到内核生效确认。": "No confirmation was received from the kernel.",
-	"请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。": "Enter a non-root absolute path of at most 255 bytes without commas or semicolons.",
-	"应用草稿前会合并模块已有规则，保留没有修改的应用。": "Applying drafts merges them with the module configuration, preserving other apps.",
 	"搜索名称、包名或 UID": "Search by name, package, or UID",
 	"包含系统应用": "Include system apps",
 	"显示更多": "Show more",
 	"返回应用列表": "Back to app list",
 	"草稿 · 未应用": "Draft · not applied",
+	"应用功能": "App features",
 	"应用功能（草稿）": "App features (draft)",
 	"启用此应用配置": "Enable this app profile",
 	"目录列表过滤": "Directory listing filter",
 	"此应用还没有草稿路径。": "This app has no draft paths.",
-	"添加绝对路径": "Add an absolute path",
-	"草稿只保留在本次 WebUI 会话，不会写入或应用到模块。": "Drafts stay in this WebUI session and are never written to or applied by the module.",
 	"撤销更改": "Discard changes",
 	"保存草稿": "Save draft",
 	"有草稿": "Has draft",
@@ -268,7 +268,6 @@ const EN_TEXT = {
 	"没有匹配的应用": "No matching apps",
 	"已显示 {0} 个，共匹配 {1} 个应用": "Showing {0} of {1} matching apps",
 	"这条路径已经添加。": "That path has already been added.",
-	"草稿有未保存的更改": "The draft has unsaved changes",
 	"已保存草稿（未应用）": "Draft saved (not applied)",
 	"此草稿的路径数量已达上限。": "This draft has reached the path limit.",
 	"防护": "Guard",
@@ -798,7 +797,6 @@ const EN_TEXT = {
 	"热重载完成": "Hot reload done",
 	"隐藏已暂停，热重载可恢复": "Hiding paused; a hot reload resumes it",
 	"隐藏已暂停": "Hiding paused",
-	"已恢复默认配置，重启后生效": "Defaults restored; takes effect after a reboot",
 	"logcat 不可读（{0}）": "logcat unreadable ({0})",
 	"诊断已生成": "Diagnostics generated",
 	"诊断报告已生成": "Diagnostic report generated",
@@ -953,9 +951,68 @@ const EN_TEXT = {
 	"保存": "Save",
 	"暂停": "Pause",
 	"热重载": "Reload",
-	"黑名单草稿请点击「应用到模块」写入并生效。": "Use Apply to module to write and activate blacklist drafts.",
-	"请点击「应用所选模式」或「热重载」切换模式。": "Click Apply selected mode or Reload to switch modes.",
-	"当前页配置无需手动保存。": "Changes on this page do not need manual saving.",
+	"恢复": "Resume",
+	"暂停隐藏": "Pause hiding",
+	"恢复隐藏": "Resume hiding",
+	"隐藏已恢复": "Hiding resumed",
+	"已暂停": "Paused",
+	"启用规则": "Enabled rules",
+	"正在恢复隐藏...": "Resuming hiding...",
+	"立即切换": "Switch now",
+	"应用草稿前会合并模块已有规则，保留没有修改的应用；支持 ??? 通配符、dir: 父目录与 any:<组>: 前缀。":
+		"Pending drafts merge with existing module rules, keeping untouched apps; supports ??? wildcards, dir: parent prefix, and any:<group>: OR groups.",
+	"添加路径或通配规则（支持 ??? / dir: / any:<组>:）":
+		"Add a path or wildcard rule (supports ??? / dir: / any:<group>:)",
+	"更改会自动暂存到本次 WebUI 草稿，点击列表页「应用到模块」或顶部「热重载」后生效。":
+		"Changes are staged automatically in this WebUI session; click Apply to module or Reload in the header to activate.",
+	"请输入有效路径或通配规则（支持 ??? / dir: / any:<组>:，不超过 255 字节且不含逗号分号）。":
+		"Enter a valid path or wildcard rule (supports ??? / dir: / any:<group>:, <= 255 bytes, no commas or semicolons).",
+	"已启用 {0} 个 · {1}/256 路径": "{0} enabled · {1}/256 paths",
+	"有 {0} 个应用或 UID 存在未应用草稿，点击「应用到模块」或顶部「热重载」生效。":
+		"{0} app/UID draft(s) pending; click Apply to module or Reload in the header to activate.",
+	"切换即生效": "Applies immediately",
+	"正在编辑：{0}（尚未切换，当前运行：{1}）": "Editing: {0} (preview only, running: {1})",
+	"移除过时配置": "Prune stale config",
+	"撤销上次恢复": "Undo last reset",
+	"正在扫描过时配置...": "Scanning for stale configuration...",
+	"未发现过时配置，所有应用与路径均有效。": "No stale configuration found; all apps and paths are valid.",
+	"正在移除过时配置...": "Removing stale configuration...",
+	"确定移除过时配置": "Prune stale configuration?",
+	"以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）：":
+		"The following entries point to uninstalled apps or missing literal paths (wildcard rules and root-hidden active targets were skipped):",
+	"确认移除": "Remove selected",
+	"取消": "Cancel",
+	"已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。":
+		"Removed {0} uninstalled app(s) and {1} missing path(s) (backup saved; click Undo last reset to restore).",
+	"确定恢复默认配置？": "Reset all settings to defaults?",
+	"将清空黑名单（{0} 个应用/UID）、全局（{1} 条路径）和白名单（{2} 条路径、{3} 个应用）配置；重置前会自动备份，可随时撤销。":
+		"This clears Blacklist ({0} profile(s)), Global ({1} path(s)), and Whitelist ({2} path(s), {3} app(s)). A backup will be saved automatically so you can undo.",
+	"确认恢复": "Reset to defaults",
+	"已恢复默认配置（已自动备份，可点「撤销上次恢复」还原）":
+		"Defaults restored (backup saved; click Undo last reset to revert)",
+	"正在撤销恢复...": "Restoring previous backup...",
+	"已还原上次恢复前的配置。": "Previous configuration restored from backup.",
+	"没有找到可还原的备份。": "No backup available to restore.",
+	"热重载失败，已自动回滚到上一份配置。": "Hot reload failed; automatically rolled back to previous config.",
+	"热重载失败且回滚未确认，请查看诊断。": "Hot reload failed and rollback could not be verified; check diagnostics.",
+	"存在": "Exists",
+	"不存在": "Missing",
+	"匹配 {0} 项": "{0} match(es)",
+	"暂未匹配": "No matches yet",
+	"发现不存在的隐藏路径": "Missing hidden paths detected",
+	"以下已启用应用包含当前不存在的静态路径，直接应用会导致整批黑名单校验失败。请选择处理方式：":
+		"These enabled entries contain literal paths that do not exist right now, which would fail validation for the whole batch. Choose how to proceed:",
+	"跳过失效路径并应用": "Drop missing paths & apply",
+	"停用相关应用并应用": "Disable affected apps & apply",
+	"正在校验并应用逐应用规则...": "Validating and applying per-app rules...",
+	"已取消应用，草稿仍保留。": "Apply cancelled; drafts were preserved.",
+	"当前路径处于激活的全局模式遮罩下（已跳过直接检查）":
+		"Paths under active Global mode are hidden from root (probe skipped)",
+	"[黑名单] 已卸载应用（用户 {0}）": "[Blacklist] Uninstalled app (user {0})",
+	"[黑名单] 不存在路径": "[Blacklist] Missing path",
+	"[白名单] 已卸载应用": "[Whitelist] Uninstalled app",
+	"[白名单] 不存在路径": "[Whitelist] Missing path",
+	"[全局] 不存在路径": "[Global] Missing path",
 };
 
 /*
@@ -1170,6 +1227,7 @@ const readButtonsByKey = {
 	apps: ["#loadAppsBtn"].map($).filter(Boolean),
 	diagnostics: ["#runDiagnosticBtn", "#refreshLogsBtn"].map($).filter(Boolean),
 	validate: ["#validateConfigBtn"].map($).filter(Boolean),
+	prune: ["#pruneStaleBtn"].map($).filter(Boolean),
 	history: ["#historyBtn"].map($).filter(Boolean),
 };
 
@@ -1333,11 +1391,22 @@ function showToast(message) {
 
 function syncActionControls(message) {
 	busy = mutationBusy || pendingReads.size > 0;
-	for (const button of mutationButtons) button.disabled = mutationBusy;
+	const saveBtn = $("#saveBtn");
+	const reloadBtn = $("#reloadBtn");
+	const canSaveHere = activePage === "config" || activePage === "general";
+	for (const button of mutationButtons) {
+		if (button === saveBtn) button.disabled = mutationBusy || !canSaveHere;
+		else button.disabled = mutationBusy;
+	}
 	for (const radio of $$('input[name="scope"]')) radio.disabled = mutationBusy;
 	for (const [key, buttons] of Object.entries(readButtonsByKey)) {
 		const locked = pendingReads.has(key) || (mutationBusy && key !== "history");
 		for (const button of buttons) button.disabled = locked;
+	}
+	if (reloadBtn) {
+		const hasPending = (activePage === "apps" && !!appDirectory?.hasPendingDrafts())
+			|| (!!ruleScopeDraft && ruleScopeDraft !== savedRuleMode());
+		reloadBtn.classList.toggle("hasPendingDot", hasPending);
 	}
 	updateRuleModeView();
 	if (message) statusText.textContent = message;
@@ -1492,6 +1561,20 @@ async function dismissMigrationNotice() {
 	renderMigrationNotice(lastSnapshot);
 }
 
+function updateModePreviewBanner() {
+	const banner = $("#modePreviewBanner");
+	if (!banner) return;
+	const saved = savedRuleMode();
+	const choice = currentScope();
+	const previewing = ["apps", "config"].includes(activePage) && !!saved && choice !== saved;
+	banner.hidden = !previewing;
+	if (previewing) {
+		setText("#modePreviewText", t("正在编辑：{0}（尚未切换，当前运行：{1}）", [scopeLabel(choice), scopeLabel(saved)]));
+	}
+	const applyBtn = $("#modePreviewApplyBtn");
+	if (applyBtn) applyBtn.disabled = mutationBusy || !lastSnapshot.koInfo;
+}
+
 function updateRuleModeView() {
 	const choice = currentScope();
 	const editor = ruleEditorScope();
@@ -1514,6 +1597,7 @@ function updateRuleModeView() {
 	$("#applyRuleModeBtn").disabled = mutationBusy || !lastSnapshot.koInfo;
 	$("#dock-apps").setAttribute("aria-controls", choice === "deny" ? "appsPanel" : "configPanel");
 	if (!appDirectory) setText("#directoryStatus", t("新版配置资源未能加载，请重新安装模块包。"));
+	updateModePreviewBanner();
 }
 
 function sharedModeKey(scope) {
@@ -2061,9 +2145,27 @@ function renderHealth(items) {
 	}
 }
 
+function updatePauseButtonState(paused) {
+	const pauseBtn = $("#pauseBtn");
+	if (!pauseBtn) return;
+	pauseBtn.dataset.paused = paused ? "1" : "0";
+	const label = pauseBtn.querySelector("span");
+	const icon = pauseBtn.querySelector("svg");
+	const fullTitle = paused ? t("恢复隐藏") : t("暂停隐藏");
+	pauseBtn.setAttribute("title", fullTitle);
+	pauseBtn.setAttribute("aria-label", fullTitle);
+	if (label) label.textContent = paused ? t("恢复") : t("暂停");
+	if (icon) {
+		icon.innerHTML = paused
+			? '<path d="M8 5.5v13l10.5-6.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>'
+			: '<path d="M8.5 5.5v13M15.5 5.5v13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>';
+	}
+}
+
 function updateSummary(snapshot) {
-	const loaded = snapshot.moduleText?.trim();
-	const legacyLoaded = snapshot.legacyModuleText?.trim();
+	const loaded = !!(snapshot.moduleText || "").trim();
+	const legacyLoaded = !!(snapshot.legacyModuleText || "").trim();
+	const paused = !loaded && !legacyLoaded && snapshot.bootState?.state === "paused";
 	const managed = savedRuleMode(snapshot);
 	const scope = runningRuleScope(snapshot) || configuredRuleScope(snapshot);
 	const configuredTargetCount = linesFromText(snapshot.targetText || "").length;
@@ -2076,15 +2178,34 @@ function updateSummary(snapshot) {
 	const configUidCount = linesFromText(snapshot.uidText || "").length +
 		(scope === "allow" ? parseAllowSystemUidsText(snapshot.allowSystemUidText || "").size : 0);
 
-	setText("#moduleState", loaded ? t("已加载") : legacyLoaded ? t("旧模块已加载") : t("未加载"));
+	const moduleStateNode = $("#moduleState");
+	const metricCard = moduleStateNode?.closest(".metric");
+	setText("#moduleState", loaded ? t("已加载") : paused ? t("已暂停") : legacyLoaded ? t("旧模块已加载") : t("未加载"));
+	if (metricCard) {
+		metricCard.classList.toggle("metricWarning", paused);
+		metricCard.classList.toggle("metricEmphasis", !paused);
+	}
+	updatePauseButtonState(paused);
 	setText("#scopeState", scopeLabel(scope));
-	setText("#uidMetricLabel", scope === "allow" ? t("白名单 UID") : scope === "deny" ? t("黑名单 UID") : t("作用 UID"));
+	setText("#uidMetricLabel", managed === "deny" ? t("启用规则")
+		: scope === "allow" ? t("白名单 UID") : scope === "deny" ? t("黑名单 UID") : t("作用 UID"));
 	const pathCount = /^\d+ (\d+)$/.exec((snapshot.sysAppProfiles || "").trim());
 	setText("#targetCount", managed === "deny" ? (pathCount?.[1] || (loaded ? "—" : "0")) : String(targetCount));
-	setText("#uidCount", managed === "deny" || managed === "global" ? "—" : String(sysUidCount || configUidCount));
+	let denyRuleCount = 0;
+	if (managed === "deny") {
+		const summary = appDirectory?.getProfileSummary?.();
+		if (snapshot.appProfilesParsed) {
+			for (const rule of snapshot.appProfilesParsed.values()) {
+				if (rule.enabled && rule.paths.length) denyRuleCount += 1;
+			}
+		} else if (summary) {
+			denyRuleCount = summary.enabledProfiles;
+		}
+	}
+	setText("#uidCount", managed === "global" ? "—" : managed === "deny" ? String(denyRuleCount) : String(sysUidCount || configUidCount));
 	updateScopeCopy(ruleEditorScope());
 	updateRuleModeView();
-	statusText.textContent = loaded ? t("模块已加载") : t("模块未加载");
+	statusText.textContent = loaded ? t("模块已加载") : paused ? t("隐藏已暂停，热重载可恢复") : t("模块未加载");
 }
 
 function updateAutoSceneDebugfsStatus(snapshot = lastSnapshot) {
@@ -3659,6 +3780,8 @@ async function refreshConfig() {
 		loadFailCountText,
 		loadFailReasonText,
 		nowText,
+		appProfilesText,
+		resetBackupExists,
 	] = await Promise.all([
 		readFile(files.targets),
 		readFile(files.hideDirents),
@@ -3698,9 +3821,14 @@ async function refreshConfig() {
 		readFile(files.failCount),
 		readFile(files.failReason),
 		safeExec(`date +%s 2>/dev/null || echo 0`),
+		readFile(files.appProfiles),
+		safeExec(`[ -d ${shellQuote(files.resetBackupDir)} ] && echo yes || true`),
 	]);
 	if (seq !== configRefreshSeq) return;
 	const sysAppProfiles = savedRuleMode({ ruleModeText }) === "deny" ? sysAppProfilesRaw : "";
+	const appProfilesParsed = window.PathMaskProfileDrafts?.decodeRules(appProfilesText || "") || null;
+	const undoBtn = $("#undoResetBtn");
+	if (undoBtn) undoBtn.hidden = resetBackupExists.trim() !== "yes";
 
 	const configured = configuredRuleScope({ ruleModeText, scopeText });
 	const managed = savedRuleMode({ ruleModeText });
@@ -3791,6 +3919,8 @@ async function refreshConfig() {
 		legacyConfigInfo,
 		loadFailCountText,
 		loadFailReasonText,
+		appProfilesText,
+		appProfilesParsed,
 	};
 
 	renderApps();
@@ -4204,15 +4334,7 @@ function showValidation(errors, warnings, throwOnError) {
 
 async function saveConfig() {
 	const editor = activePage;
-	if (editor !== "config" && editor !== "general") {
-		const message = editor === "apps"
-			? t("黑名单草稿请点击「应用到模块」写入并生效。")
-			: editor === "home" && ruleScopeDraft && ruleScopeDraft !== savedRuleMode()
-				? t("请点击「应用所选模式」或「热重载」切换模式。")
-				: t("当前页配置无需手动保存。");
-		showToast(message);
-		return;
-	}
+	if (editor !== "config" && editor !== "general") return;
 	const entries = readConfigurationEdits();
 	const pending = editor === "config" && ruleScopeDraft && ruleScopeDraft !== savedRuleMode();
 	if (editor !== "general") await validateConfig({ throwOnError: true });
@@ -4347,26 +4469,51 @@ dmesg | grep -Ei 'pathmask|procguard|nohello|unknown symbol|invalid module|exec 
 exit "$rc"`;
 }
 
-async function reloadSavedSettings() {
-	let output;
+async function snapshotConfigEntries(entries) {
+	const contents = await Promise.all(entries.map(([path]) => readFile(path)));
+	return entries.map(([path], index) => [path, linesFromText(contents[index] || "")]);
+}
+
+async function reloadSavedSettings(options = {}) {
+	const { rollbackEntries = null } = options;
+	let output = "";
+	let failed = false;
 	try {
 		output = await execShell(withReloadLock(reloadCommand()));
 	} catch (error) {
+		failed = true;
 		const detail = [error?.stdout, error?.stderr, error?.message].filter(Boolean).join("\n");
 		if (detail) setLogContent("kernel", detail);
-		await refreshConfig().catch(() => {});
-		throw new Error(t("热重载未确认生效，请查看诊断。"));
 	}
-	setLogContent("kernel", output);
-	await refreshConfig();
-	const receipts = linesFromText(output);
-	const unloaded = !lastSnapshot.moduleText?.trim();
-	if (receipts.includes("PATHMASK_RELOAD_OK empty-blacklist") && unloaded) return "empty";
-	// Only Scene's late mount is configured and the watcher will load it.
-	if (receipts.includes("PATHMASK_RELOAD_OK scene-pending") && unloaded) return "scene-pending";
-	if (!receipts.includes("PATHMASK_RELOAD_OK active") || unloaded)
-		throw new Error(t("热重载未确认生效，请查看诊断。"));
-	return "active";
+	if (!failed) {
+		setLogContent("kernel", output);
+		await refreshConfig();
+		const receipts = linesFromText(output);
+		const unloaded = !lastSnapshot.moduleText?.trim();
+		if (receipts.includes("PATHMASK_RELOAD_OK empty-blacklist") && unloaded) return "empty";
+		// Only Scene's late mount is configured and the watcher will load it.
+		if (receipts.includes("PATHMASK_RELOAD_OK scene-pending") && unloaded) return "scene-pending";
+		if (receipts.includes("PATHMASK_RELOAD_OK active") && !unloaded) return "active";
+	}
+	if (rollbackEntries) {
+		try {
+			await persistConfiguration(rollbackEntries);
+			const rbOut = await execShell(withReloadLock(reloadCommand()));
+			const rbReceipts = linesFromText(rbOut);
+			const rbOk = rbReceipts.includes("PATHMASK_RELOAD_OK active")
+				|| rbReceipts.includes("PATHMASK_RELOAD_OK empty-blacklist")
+				|| rbReceipts.includes("PATHMASK_RELOAD_OK scene-pending");
+			await refreshConfig().catch(() => {});
+			if (rbOk) throw new Error(t("热重载失败，已自动回滚到上一份配置。"));
+		} catch (rbError) {
+			if (rbError.message === t("热重载失败，已自动回滚到上一份配置。")) throw rbError;
+			await refreshConfig().catch(() => {});
+			throw new Error(t("热重载失败且回滚未确认，请查看诊断。"));
+		}
+		throw new Error(t("热重载失败且回滚未确认，请查看诊断。"));
+	}
+	await refreshConfig().catch(() => {});
+	throw new Error(t("热重载未确认生效，请查看诊断。"));
 }
 
 async function applyRuleMode() {
@@ -4539,9 +4686,24 @@ async function applyAutoSceneDebugfs() {
 
 async function reloadModule() {
 	const editor = activePage;
+	let rollbackEntries = null;
 	if (editor === "config" || editor === "general") {
 		const entries = readConfigurationEdits();
 		if (editor !== "general") await validateConfig({ throwOnError: true, requireModuleFile: true });
+		const prevEntries = await snapshotConfigEntries(entries);
+		const defaultLinesFor = (path) => {
+			if (path === files.globalHideDirents || path === files.allowHideDirents || path === files.enableSyscallHooks) return ["1"];
+			if (path === files.syscallHooks) return [DEFAULT_SYSCALL_HOOKS.join(",")];
+			if (path === files.waitSeconds) return [String(DEFAULT_WAIT_SECONDS)];
+			if (path === files.allowSystemUids) return DEFAULT_ALLOW_SYSTEM_UIDS;
+			return [];
+		};
+		const changed = prevEntries.some(([path, prevLines], i) => {
+			const effectivePrev = prevLines.length ? prevLines : defaultLinesFor(path);
+			const nextLines = entries[i][1];
+			return effectivePrev.length !== nextLines.length || effectivePrev.some((line, j) => line !== nextLines[j]);
+		});
+		if (changed) rollbackEntries = prevEntries;
 		await persistConfiguration(entries);
 	}
 	// Only an explicit choice switches modes. Without a saved mode the
@@ -4552,7 +4714,8 @@ async function reloadModule() {
 		return;
 	}
 	statusText.textContent = t("正在热重载...");
-	if (await reloadSavedSettings() === "empty") {
+	const result = await reloadSavedSettings({ rollbackEntries });
+	if (result === "empty") {
 		showToast(t("没有启用的应用路径，黑名单不会对任何应用生效。"));
 		return;
 	}
@@ -4581,7 +4744,45 @@ printf 'state=paused\nupdated=%s\ndetail=paused via WebUI\n' "$(date +%s 2>/dev/
 	showToast(t("隐藏已暂停"));
 }
 
+async function resumeHiding() {
+	statusText.textContent = t("正在恢复隐藏...");
+	const result = await reloadSavedSettings();
+	showToast(result === "empty" ? t("没有启用的应用路径，黑名单不会对任何应用生效。")
+		: result === "scene-pending" ? t("热重载完成，后台继续等待 Scene 启动")
+			: t("隐藏已恢复"));
+}
+
+function snapshotConfBackupShell() {
+	return `bdir=${shellQuote(files.resetBackupDir)}
+umask 077
+rm -rf "$bdir" 2>/dev/null || true
+mkdir -p "$bdir" || exit 1
+chmod 0700 "$bdir" 2>/dev/null || true
+for f in ${shellQuote(CONFIGDIR)}/*.conf; do
+	[ -f "$f" ] && [ ! -L "$f" ] && cp "$f" "$bdir/" || true
+done`;
+}
+
+async function confirmAndRestoreDefaults() {
+	const profileInfo = await readAppProfileConfig().catch(() => null);
+	const profileCount = profileInfo ? profileInfo.profiles.size : 0;
+	const globalCount = modePaths.global.length;
+	const allowPathCount = modePaths.allow.length;
+	const allowAppCount = selectedPackages.size + linesFromText(allowUidText || "").length;
+	const choice = await openConfirmDialog({
+		title: t("确定恢复默认配置？"),
+		message: t("将清空黑名单（{0} 个应用/UID）、全局（{1} 条路径）和白名单（{2} 条路径、{3} 个应用）配置；重置前会自动备份，可随时撤销。", [profileCount, globalCount, allowPathCount, allowAppCount]),
+		actions: [
+			{ id: "confirm", label: t("确认恢复"), cls: "primary" },
+			{ id: "cancel", label: t("取消"), cls: "textButton" },
+		],
+	});
+	if (choice !== "confirm") return;
+	await runAction(t("正在恢复默认配置..."), restoreDefaults).catch(() => {});
+}
+
 async function restoreDefaults() {
+	await execShell(snapshotConfBackupShell());
 	await Promise.all([
 		writeLines(files.globalTargets, []),
 		writeLines(files.globalHideDirents, ["1"]),
@@ -4600,7 +4801,219 @@ async function restoreDefaults() {
 	]);
 	ruleScopeDraft = "";
 	await refreshConfig();
-	showToast(t("已恢复默认配置，重启后生效"));
+	showToast(t("已恢复默认配置（已自动备份，可点「撤销上次恢复」还原）"));
+}
+
+async function undoLastReset() {
+	const restored = await execShell(`bdir=${shellQuote(files.resetBackupDir)}
+if [ ! -d "$bdir" ]; then echo MISSING; exit 0; fi
+mkdir -p ${shellQuote(CONFIGDIR)} || exit 1
+for f in "$bdir"/*.conf; do
+	[ -f "$f" ] && cp "$f" ${shellQuote(CONFIGDIR)}/ || true
+done
+rm -rf "$bdir" 2>/dev/null || true
+echo OK`);
+	if (restored.trim() === "MISSING") {
+		showToast(t("没有找到可还原的备份。"));
+		await refreshConfig();
+		return;
+	}
+	ruleScopeDraft = "";
+	await refreshConfig();
+	showToast(t("已还原上次恢复前的配置。"));
+}
+
+async function probePathStatusMap(rawPaths) {
+	const map = new Map();
+	const codec = window.PathMaskProfileDrafts;
+	const unique = [...new Set((rawPaths || []).map(p => String(p || "").trim()).filter(Boolean))];
+	if (!unique.length) return map;
+	const lines = unique.map(raw => {
+		const inner = codec ? codec.stripPathPrefixes(raw) : raw;
+		const pattern = inner.replace(/\?\?\?/g, "*");
+		const isGlob = /[*?[]/.test(pattern);
+		const qRaw = shellQuote(raw);
+		if (isGlob) {
+			return `c=0; set +f; for m in ${pattern}; do [ -e "$m" ] && c=$((c + 1)); done; set -f; if [ "$c" -gt 0 ]; then printf 'GLOB_HIT\\t%s\\t%s\\n' ${qRaw} "$c"; else printf 'GLOB_EMPTY\\t%s\\n' ${qRaw}; fi`;
+		}
+		return `if [ -e ${shellQuote(inner)} ]; then printf 'OK\\t%s\\n' ${qRaw}; else printf 'MISS\\t%s\\n' ${qRaw}; fi`;
+	});
+	const out = await safeExec(`#PM_PROFILE_PROBE\n${lines.join("\n")}`);
+	for (const line of (out || "").split(/\r?\n/)) {
+		const parts = line.split("\t");
+		if (parts[0] === "OK" && parts[1]) map.set(parts[1], { status: "ok" });
+		else if (parts[0] === "MISS" && parts[1]) map.set(parts[1], { status: "miss" });
+		else if (parts[0] === "GLOB_HIT" && parts[1]) map.set(parts[1], { status: "glob-hit", count: Number(parts[2]) || 1 });
+		else if (parts[0] === "GLOB_EMPTY" && parts[1]) map.set(parts[1], { status: "glob-empty" });
+	}
+	return map;
+}
+
+async function writeEncodedAppProfiles(text) {
+	const prefix = CONFIGDIR + "/.profile-write.";
+	const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
+	if (!work.startsWith(prefix) || !/^[a-zA-Z0-9]{6}$/.test(work.slice(prefix.length)))
+		throw new Error(t("无法创建规则暂存文件。"));
+	const candidate = work + "/candidate";
+	const cleanup = `rm -f ${shellQuote(candidate)}; rmdir ${shellQuote(work)} 2>/dev/null`;
+	try {
+		await execShell(`umask 077; : > ${shellQuote(candidate)}`);
+		const lines = text.match(/[^\n]*\n/g) || [];
+		for (let i = 0; i < lines.length; i += 24) {
+			const chunk = lines.slice(i, i + 24).join("");
+			await execShell(`printf '%s' ${shellQuote(chunk)} >> ${shellQuote(candidate)}`);
+		}
+		await execShell(`chmod 0600 ${shellQuote(candidate)} && mv ${shellQuote(candidate)} ${shellQuote(files.appProfiles)} && rmdir ${shellQuote(work)} 2>/dev/null || true`);
+	} catch (error) {
+		await execShell(cleanup).catch(() => {});
+		throw error;
+	}
+}
+
+async function pruneStaleConfigs() {
+	const codec = window.PathMaskProfileDrafts;
+	const profileInfo = await readAppProfileConfig().catch(() => null);
+	const loaded = !!(lastSnapshot.moduleText || "").trim();
+	const runningScope = loaded ? runningRuleScope() : "";
+	const skipGlobalPaths = runningScope === "global";
+	const exemptUids = (lastSnapshot.sysDenyUids || "").split(",").map(s => s.trim()).filter(Boolean);
+	const skipAllowPaths = runningScope === "allow" && !exemptUids.includes("0");
+
+	const usersToQuery = new Set();
+	if (profileInfo) {
+		for (const key of profileInfo.profiles.keys()) {
+			const m = /^(0|[1-9][0-9]*):.+$/.exec(key);
+			if (m) usersToQuery.add(Number(m[1]));
+		}
+	}
+	const allowPkgs = sortedAllowPackages();
+	if (allowPkgs.length) usersToQuery.add(0);
+
+	const literalPaths = new Set();
+	if (profileInfo && codec) {
+		for (const rule of profileInfo.profiles.values()) {
+			for (const p of rule.paths) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+		}
+	}
+	if (!skipGlobalPaths && codec) {
+		for (const p of modePaths.global) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+	}
+	if (!skipAllowPaths && codec) {
+		for (const p of modePaths.allow) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+	}
+
+	const userList = [...usersToQuery];
+	const [pathStatus, ...pkgOutputs] = await Promise.all([
+		probePathStatusMap([...literalPaths]),
+		...userList.map(u => safeExec(
+			`(cmd package list packages --user ${u} -U 2>/dev/null < /dev/null || pm list packages --user ${u} -U 2>/dev/null < /dev/null)` +
+			(u === 0 ? ` | { grep '^package:' || awk '{ print "package:" $1 }' /data/system/packages.list 2>/dev/null || true; }` : "")
+		)),
+	]);
+
+	const installedByUser = new Map();
+	userList.forEach((u, idx) => {
+		const pkgs = new Set();
+		for (const line of (pkgOutputs[idx] || "").split(/\r?\n/)) {
+			const m = /^package:([A-Za-z0-9_.]+)/.exec(line.trim());
+			if (m) pkgs.add(m[1]);
+		}
+		if (pkgs.size > 0) installedByUser.set(u, pkgs);
+	});
+
+	const items = [];
+	let removedApps = 0;
+	let removedPaths = 0;
+	const prunedProfiles = new Map();
+	let profilesChanged = false;
+	if (profileInfo && codec) {
+		for (const [key, rule] of profileInfo.profiles) {
+			const appMatch = /^(0|[1-9][0-9]*):(.+)$/.exec(key);
+			if (appMatch) {
+				const uidUser = Number(appMatch[1]);
+				const pkg = appMatch[2];
+				const installed = installedByUser.get(uidUser);
+				if (installed && !installed.has(pkg)) {
+					removedApps += 1;
+					profilesChanged = true;
+					items.push({ level: "bad", title: t("[黑名单] 已卸载应用（用户 {0}）", [uidUser]), body: pkg });
+					continue;
+				}
+			}
+			const miss = rule.paths.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss");
+			if (miss.length) {
+				removedPaths += miss.length;
+				profilesChanged = true;
+				items.push({ level: "warn", title: t("[黑名单] 不存在路径"), body: `${key}: ${miss.join(", ")}` });
+				const kept = rule.paths.filter(p => !miss.includes(p));
+				if (kept.length) prunedProfiles.set(key, { ...rule, paths: kept });
+			} else {
+				prunedProfiles.set(key, { ...rule, paths: rule.paths.slice() });
+			}
+		}
+	}
+
+	const installed0 = installedByUser.get(0);
+	const staleAllowPkgs = installed0 ? allowPkgs.filter(p => !installed0.has(p)) : [];
+	for (const pkg of staleAllowPkgs) {
+		removedApps += 1;
+		items.push({ level: "bad", title: t("[白名单] 已卸载应用"), body: pkg });
+	}
+	const staleGlobalPaths = !skipGlobalPaths && codec
+		? modePaths.global.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+	for (const p of staleGlobalPaths) {
+		removedPaths += 1;
+		items.push({ level: "warn", title: t("[全局] 不存在路径"), body: p });
+	}
+	const staleAllowPaths = !skipAllowPaths && codec
+		? modePaths.allow.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+	for (const p of staleAllowPaths) {
+		removedPaths += 1;
+		items.push({ level: "warn", title: t("[白名单] 不存在路径"), body: p });
+	}
+
+	if (!items.length) {
+		showToast(skipGlobalPaths
+			? t("当前路径处于激活的全局模式遮罩下（已跳过直接检查）")
+			: t("未发现过时配置，所有应用与路径均有效。"));
+		return;
+	}
+
+	const choice = await openConfirmDialog({
+		title: t("确定移除过时配置"),
+		message: t("以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）："),
+		items,
+		actions: [
+			{ id: "confirm", label: t("确认移除"), cls: "primary" },
+			{ id: "cancel", label: t("取消"), cls: "textButton" },
+		],
+	});
+	if (choice !== "confirm") return;
+
+	await runAction(t("正在移除过时配置..."), async () => {
+		await execShell(snapshotConfBackupShell());
+		const tasks = [];
+		if (profilesChanged && codec) {
+			const encoded = codec.encodeRules(prunedProfiles);
+			if (!encoded) throw new Error(t("合并后的规则无效或超过上限。"));
+			tasks.push(writeEncodedAppProfiles(encoded.text));
+		}
+		if (staleGlobalPaths.length) {
+			const nextGlobal = modePaths.global.filter(p => !staleGlobalPaths.includes(p));
+			tasks.push(writeLines(files.globalTargets, nextGlobal));
+		}
+		if (staleAllowPaths.length) {
+			const nextAllow = modePaths.allow.filter(p => !staleAllowPaths.includes(p));
+			tasks.push(writeLines(files.allowTargets, nextAllow));
+		}
+		if (staleAllowPkgs.length) {
+			const nextAllowPkgs = allowPkgs.filter(p => !staleAllowPkgs.includes(p));
+			tasks.push(writeLines(files.allowPackages, nextAllowPkgs));
+		}
+		await Promise.all(tasks);
+		await refreshConfig();
+		showToast(t("已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。", [removedApps, removedPaths]));
+	});
 }
 
 function currentWaitSeconds() {
@@ -4874,7 +5287,7 @@ function switchTab(tab, options = {}) {
 	activePage = tab;
 	if (tab === "config") loadSharedEditor(ruleEditorScope());
 	updateScopeCopy(ruleEditorScope());
-	updateRuleModeView();
+	syncActionControls();
 	remeasureChrome();
 	glassDock?.sync();
 	if (tab === "apps") appDirectory?.showList();
@@ -4955,10 +5368,58 @@ function closeModal(id) {
 	const modal = document.getElementById(id);
 	if (!modal) return;
 	modal.hidden = true;
+	if (id === "confirmModal" && confirmDialogResolver) {
+		const resolve = confirmDialogResolver;
+		confirmDialogResolver = null;
+		resolve(null);
+	}
 	if (modalRestoreFocus && document.contains(modalRestoreFocus)) {
 		modalRestoreFocus.focus();
 	}
 	modalRestoreFocus = null;
+}
+
+function openConfirmDialog({ title = "", message = "", items = [], actions = [] } = {}) {
+	if (confirmDialogResolver) {
+		const prev = confirmDialogResolver;
+		confirmDialogResolver = null;
+		prev(null);
+	}
+	$("#confirmModalTitle").textContent = title;
+	$("#confirmModalMessage").textContent = message;
+	const list = $("#confirmModalList");
+	list.textContent = "";
+	for (const item of items) {
+		const li = document.createElement("li");
+		li.className = `healthItem ${item.level || "warn"}`;
+		const strong = document.createElement("strong");
+		strong.textContent = item.title || "";
+		const span = document.createElement("span");
+		span.textContent = item.body || "";
+		li.append(strong, span);
+		list.append(li);
+	}
+	list.hidden = items.length === 0;
+	const bar = $("#confirmModalActions");
+	bar.textContent = "";
+	return new Promise((resolve) => {
+		confirmDialogResolver = resolve;
+		const listActions = actions.length ? actions : [{ id: "cancel", label: t("取消"), cls: "textButton" }];
+		for (const action of listActions) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = action.cls || "";
+			btn.textContent = action.label;
+			btn.addEventListener("click", () => {
+				const done = confirmDialogResolver;
+				confirmDialogResolver = null;
+				closeModal("confirmModal");
+				if (done) done(action.id);
+			});
+			bar.append(btn);
+		}
+		openModal("confirmModal");
+	});
 }
 
 function trapModalFocus(event) {
@@ -5017,6 +5478,10 @@ function handleTablistKeys(event, selector) {
 
 $("#addPathBtn").addEventListener("click", () => addPathRow("", { focus: true }));
 $("#pathHelpBtn").addEventListener("click", () => openModal("pathHelpModal"));
+$("#draftPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal"));
+$("#batchPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal"));
+$("#modePreviewApplyBtn")?.addEventListener("click", () =>
+	runAction(t("正在应用所选模式..."), applyRuleMode).catch(() => {}));
 $("#donateBtn").addEventListener("click", () => openModal("donateModal"));
 $("#historyBtn").addEventListener("click", () => runReadAction("history", t("正在加载历史诊断..."), openHistoryModal).catch(() => {}));
 $("#historyCopyBtn").addEventListener("click", () => copyText($("#historyView").value).catch((error) => showToast(error.message)));
@@ -5060,14 +5525,32 @@ $("#showSystemInput").addEventListener("change", (event) => {
 $("#applyRuleModeBtn").addEventListener("click", () =>
 	runAction(t("正在应用所选模式..."), applyRuleMode).catch(() => {}));
 $("#saveBtn").addEventListener("click", () => runAction(t("正在保存..."), saveConfig).catch(() => {}));
-$("#pauseBtn").addEventListener("click", () => runAction(t("正在暂停隐藏..."), pauseHiding).catch(() => {}));
-$("#reloadBtn").addEventListener("click", () => runAction(t("正在热重载..."), reloadModule).catch(() => {}));
+$("#pauseBtn").addEventListener("click", () => {
+	if ($("#pauseBtn").dataset.paused === "1") {
+		runAction(t("正在恢复隐藏..."), resumeHiding).catch(() => {});
+		return;
+	}
+	runAction(t("正在暂停隐藏..."), pauseHiding).catch(() => {});
+});
+$("#reloadBtn").addEventListener("click", () => {
+	if (activePage === "apps" && appDirectory?.hasPendingDrafts?.()) {
+		if (mutationBusy) {
+			showToast(t("正在处理，请稍等"));
+			return;
+		}
+		void appDirectory.applyPendingDrafts().catch(() => {});
+		return;
+	}
+	runAction(t("正在热重载..."), reloadModule).catch(() => {});
+});
 $("#runDiagnosticBtn").addEventListener("click", () => runReadAction("diagnostics", t("正在生成诊断..."), refreshDiagnostics).catch(() => {}));
 $("#validateConfigBtn").addEventListener("click", () => runReadAction("validate", t("正在校验配置..."), () => validateConfig({ stored: true })).catch(() => {}));
+$("#pruneStaleBtn")?.addEventListener("click", () => runReadAction("prune", t("正在扫描过时配置..."), pruneStaleConfigs).catch(() => {}));
 $("#refreshLogsBtn").addEventListener("click", () => runReadAction("diagnostics", t("正在刷新日志..."), refreshDiagnostics).catch(() => {}));
 $("#copyReportBtn").addEventListener("click", () => copyText(lastReport || buildReport()).catch((error) => showToast(error.message)));
 $("#copyReportBtn2").addEventListener("click", () => copyText($("#reportOutput").value).catch((error) => showToast(error.message)));
-$("#resetDefaultsBtn").addEventListener("click", () => runAction(t("正在恢复默认配置..."), restoreDefaults).catch(() => {}));
+$("#resetDefaultsBtn").addEventListener("click", () => void confirmAndRestoreDefaults().catch(() => {}));
+$("#undoResetBtn")?.addEventListener("click", () => runAction(t("正在撤销恢复..."), undoLastReset).catch(() => {}));
 $("#prevLogBtn").addEventListener("click", () => {
 	activeLogPage -= 1;
 	renderLogPage();
@@ -5194,10 +5677,16 @@ async function applyAppProfileChanges(changes, baseline) {
 		const result = codec.encodeRules(profiles);
 		if (!result) throw new Error(t("合并后的规则无效或超过上限。"));
 		const hasUidProfiles = [...profiles.keys()].some(key => codec.isUidKey(key));
-		const ackShell = hasUidProfiles && result.pathCount > 0
+		const hasDynamicPaths = [...profiles.values()].some(
+			rule => rule.enabled && rule.paths.some(p => codec.isDynamicPath(p)),
+		);
+		const ackShell = hasDynamicPaths
 			? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+[ -n "$ack_count" ] && [ "$ack_count" -ge 0 ] && [ "$ack_count" -le ${codec.maxPaths} ] || exit 27`
+			: hasUidProfiles && result.pathCount > 0
+				? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
 [ -n "$ack_count" ] && [ "$ack_count" -ge 1 ] && [ "$ack_count" -le ${result.pathCount} ] || exit 27`
-			: `printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27`;
+				: `printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27`;
 
 		const prefix = CONFIGDIR + "/.profile-write.";
 		const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
@@ -5240,9 +5729,11 @@ printf '%s\n' "$output"
 )`);
 			const ackMatch = /^PATHMASK_APP_PROFILES_OK [0-9]+ ([0-9]+)$/m.exec(output);
 			const committed = ackMatch ? Number(ackMatch[1]) : -1;
-			const ackOk = hasUidProfiles && result.pathCount > 0
-				? (committed >= 1 && committed <= result.pathCount)
-				: committed === result.pathCount;
+			const ackOk = hasDynamicPaths
+				? (committed >= 0 && committed <= codec.maxPaths)
+				: hasUidProfiles && result.pathCount > 0
+					? (committed >= 1 && committed <= result.pathCount)
+					: committed === result.pathCount;
 			if (!ackOk)
 				throw new Error(t("没有收到内核生效确认。"));
 			setLogContent("kernel", output);
@@ -5254,7 +5745,7 @@ printf '%s\n' "$output"
 	});
 }
 
-const appDirectory = window.PathMaskAppDirectory?.mount({
+appDirectory = window.PathMaskAppDirectory?.mount({
 	t,
 	readApps: readInstalledApps,
 	matches: appMatchesQuery,
@@ -5262,6 +5753,9 @@ const appDirectory = window.PathMaskAppDirectory?.mount({
 	readProfiles: async () => (await readAppProfileConfig()).profiles,
 	applyProfiles: applyAppProfileChanges,
 	canApplyProfiles: () => savedRuleMode() === "deny" && currentScope() === "deny",
+	probePaths: probePathStatusMap,
+	confirmDialog: openConfirmDialog,
+	onDraftChange: () => syncActionControls(),
 });
 $("#dismissMigrationBtn")?.addEventListener("click", () => {
 	void dismissMigrationNotice().catch(() => {});

@@ -5,7 +5,7 @@
 }
 
 .directoryBar { justify-content: space-between; flex-wrap: wrap; }
-.directoryBar[hidden], .directoryPanel[hidden] { display: none; }
+.directoryBar[hidden], .directoryPanel[hidden], .directoryBadge[hidden] { display: none; }
 
 .appRow.allowAppRow {
 	margin: 0;
@@ -177,4 +177,57 @@ label.batchTargetRow input[type="checkbox"] {
 .batchTargetToolbar .textButton {
 	padding: var(--space-1) var(--space-2);
 	min-height: 2.25rem;
+}
+
+.directoryTitleWrap {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--space-2);
+}
+
+.directoryPendingBanner {
+	margin: 0;
+	padding: var(--space-2) var(--space-3);
+	border-radius: var(--md-sys-shape-corner-medium);
+	background: var(--status-warning-container);
+	color: var(--status-on-warning-container);
+}
+
+.directoryPathList li {
+	gap: var(--space-2);
+	padding-block: var(--space-2);
+}
+
+.directoryPathRowMain {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-1) var(--space-2);
+	min-width: 0;
+}
+
+.pathProbeBadge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px var(--space-2);
+	border-radius: var(--md-sys-shape-corner-full);
+	font: var(--md-sys-typescale-label-medium);
+	background: var(--md-sys-color-surface-container-highest);
+	color: var(--md-sys-color-on-surface-variant);
+}
+
+.pathProbeBadge.ok {
+	background: var(--status-success-container);
+	color: var(--status-on-success-container);
+}
+
+.pathProbeBadge.miss {
+	background: var(--md-sys-color-error-container);
+	color: var(--md-sys-color-on-error-container);
+}
+
+.pathProbeBadge.glob {
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
 }

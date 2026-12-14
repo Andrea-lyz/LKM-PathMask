@@ -68,6 +68,10 @@
 	</header>
 
 	<main>
+		<div id="modePreviewBanner" class="previewBanner" hidden role="status">
+			<span id="modePreviewText"></span>
+			<button id="modePreviewApplyBtn" type="button" class="tonal" data-i18n>立即切换</button>
+		</div>
 		<section id="homePanel" class="tabPanel active" aria-labelledby="dock-home" tabindex="-1">
 			<section class="summaryGrid" aria-labelledby="summaryTitle">
 				<h2 id="summaryTitle" class="summaryTitle" data-i18n>状态总览</h2>
@@ -122,13 +126,17 @@
 
 		<section id="appsPanel" class="tabPanel" aria-labelledby="dock-apps" tabindex="-1">
 			<div class="directoryBar">
-				<h1 data-i18n>应用黑名单</h1>
+				<div class="directoryTitleWrap">
+					<h1 data-i18n>应用黑名单</h1>
+					<span id="directoryCapacity" class="directoryBadge" hidden></span>
+				</div>
 				<div class="inlineControls">
 					<button id="openBatchPathsBtn" type="button" class="tonal" data-i18n>按路径批量设置</button>
 					<button id="applyProfilesBtn" type="button" class="tonal" data-i18n>应用到模块</button>
 				</div>
 			</div>
-			<p class="hint directoryNotice" data-i18n>应用草稿前会合并模块已有规则，保留没有修改的应用。</p>
+			<p class="hint directoryNotice" data-i18n>应用草稿前会合并模块已有规则，保留没有修改的应用；支持 ??? 通配符、dir: 父目录与 any:&lt;组&gt;: 前缀。</p>
+			<p id="directoryPendingBanner" class="hint directoryPendingBanner" role="status" hidden></p>
 			<section class="panel directoryPanel" aria-labelledby="dock-apps">
 				<input id="directorySearch" type="search" aria-label="搜索名称、包名或 UID" data-i18n-aria-label placeholder="搜索名称、包名或 UID" data-i18n-placeholder autocomplete="off">
 				<div class="directoryBar">
@@ -161,7 +169,7 @@
 		<section id="appDetailPanel" class="tabPanel" aria-labelledby="detailAppName" tabindex="-1">
 			<div class="directoryBar">
 				<button id="directoryBackBtn" type="button" class="textButton" data-i18n>返回应用列表</button>
-				<span class="directoryBadge" data-i18n>草稿 · 未应用</span>
+				<span id="detailDraftBadge" class="directoryBadge" data-i18n hidden>草稿 · 未应用</span>
 			</div>
 			<div class="directoryIdentity">
 				<span id="detailAppIcon" class="directoryIcon directoryIconLarge" aria-hidden="true"></span>
@@ -172,21 +180,31 @@
 				</div>
 			</div>
 			<section class="panel directoryPanel" aria-labelledby="profileOptionsTitle">
-				<h2 id="profileOptionsTitle" data-i18n>应用功能（草稿）</h2>
+				<h2 id="profileOptionsTitle" data-i18n>应用功能</h2>
 				<label class="switchRow directorySwitch"><span data-i18n>启用此应用配置</span><input id="draftEnabled" type="checkbox" role="switch"></label>
 				<label class="switchRow directorySwitch"><span data-i18n>目录列表过滤</span><input id="draftDirectoryFilter" type="checkbox" role="switch"></label>
 			</section>
 			<section class="panel directoryPanel" aria-labelledby="draftPathsTitle">
-				<div class="directoryBar"><h2 id="draftPathsTitle" data-i18n>隐藏路径</h2><span id="draftPathCount" class="directoryBadge"></span></div>
+				<div class="directoryBar">
+					<h2 id="draftPathsTitle" data-i18n>隐藏路径</h2>
+					<div class="inlineControls">
+						<button id="draftPathHelpBtn" class="iconButton" type="button" aria-label="路径配置说明" data-i18n-aria-label title="路径配置说明" data-i18n-title>
+							<svg viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-1-3h2v-6h-2v6zm0-8h2V7h-2v2z"/>
+							</svg>
+						</button>
+						<span id="draftPathCount" class="directoryBadge"></span>
+					</div>
+				</div>
 				<p id="draftPathEmpty" class="hint" hidden data-i18n>此应用还没有草稿路径。</p>
 				<ul id="draftPathList" class="directoryPathList"></ul>
 				<form id="draftPathForm" class="directoryPanel" novalidate>
-					<label for="draftPathInput" class="hint" data-i18n>添加绝对路径</label>
+					<label for="draftPathInput" class="hint" data-i18n>添加路径或通配规则（支持 ??? / dir: / any:&lt;组&gt;:）</label>
 					<div class="directoryPathEntry"><input id="draftPathInput" type="text" aria-describedby="draftPathError" maxlength="255" autocomplete="off" spellcheck="false" placeholder="/data/local/tmp/example.txt"><button type="submit" class="tonal" data-i18n>添加</button></div>
 					<p id="draftPathError" class="hint directoryError" role="status" hidden></p>
 				</form>
 			</section>
-			<p class="hint directoryNotice" data-i18n>草稿只保留在本次 WebUI 会话，不会写入或应用到模块。</p>
+			<p class="hint directoryNotice" data-i18n>更改会自动暂存到本次 WebUI 草稿，点击列表页「应用到模块」或顶部「热重载」后生效。</p>
 			<p id="draftSaveState" class="hint" role="status" aria-live="polite"></p>
 			<div class="directoryActions">
 				<button id="removeManualUidBtn" class="textButton dangerText" type="button" hidden data-i18n>删除此 UID</button>
@@ -205,7 +223,14 @@
 			<section class="panel directoryPanel" aria-labelledby="batchPathsSectionTitle">
 				<div class="directoryBar">
 					<h2 id="batchPathsSectionTitle" data-i18n>隐藏路径</h2>
-					<span id="batchPathCount" class="directoryBadge">0</span>
+					<div class="inlineControls">
+						<button id="batchPathHelpBtn" class="iconButton" type="button" aria-label="路径配置说明" data-i18n-aria-label title="路径配置说明" data-i18n-title>
+							<svg viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-1-3h2v-6h-2v6zm0-8h2V7h-2v2z"/>
+							</svg>
+						</button>
+						<span id="batchPathCount" class="directoryBadge">0</span>
+					</div>
 				</div>
 				<div id="batchExistingPathsWrap" class="directoryPanel" hidden>
 					<span class="hint" data-i18n>点选已有路径快捷填入</span>
@@ -214,7 +239,7 @@
 				<p id="batchPathEmpty" class="hint" data-i18n>还没有添加要批量处理的路径。</p>
 				<ul id="batchPathList" class="directoryPathList"></ul>
 				<form id="batchPathForm" class="directoryPanel" novalidate>
-					<label for="batchPathInput" class="hint" data-i18n>添加绝对路径</label>
+					<label for="batchPathInput" class="hint" data-i18n>添加路径或通配规则（支持 ??? / dir: / any:&lt;组&gt;:）</label>
 					<div class="directoryPathEntry">
 						<input id="batchPathInput" type="text" aria-describedby="batchPathError" maxlength="255" autocomplete="off" spellcheck="false" placeholder="/data/local/tmp/example.txt">
 						<button type="submit" class="tonal" data-i18n>添加</button>
@@ -395,7 +420,7 @@
 					</div>
 					<label class="switchRow">
 						<span data-i18n-lead>
-							启用隔离防护(procguard)
+							启用隔离防护(procguard) <em class="immediateTag" data-i18n>切换即生效</em>
 							<small class="hint" data-i18n-html>
 								隔离进程会从 zygote 继承 gid 3009(AID_READPROC)，可以遍历全部 <code>/proc/&lt;pid&gt;</code> 并读取任意进程的 mountinfo / cmdline / maps，借此发现 Magisk/KSU 模块挂载(LSPosed Privisolated 披露)。启用后由 procguard.ko 在内核 <code>in_group_p()</code> 处让该 gid 对隔离 UID(90000-99999)失效，<code>/proc/self</code> 不受影响。开关默认关闭，由你决定是否启用。
 							</small>
@@ -405,7 +430,7 @@
 					<p id="procguardStats" class="hint" data-i18n>正在读取状态…</p>
 					<label class="switchRow autoSceneRow">
 						<span data-i18n-lead>
-							自动识别 Scene debugfs
+							自动识别 Scene debugfs <em class="immediateTag" data-i18n>切换即生效</em>
 							<small id="autoSceneDebugfsStatus" class="hint" hidden></small>
 						</span>
 						<input id="autoSceneDebugfsInput" type="checkbox" role="switch">
@@ -415,6 +440,7 @@
 				<section class="panel">
 					<div class="sectionTitle">
 						<h2 id="writePolicyTitle" data-i18n>写入行为伪装</h2>
+						<span class="immediateTag" data-i18n>切换即生效</span>
 					</div>
 					<div class="segmented" role="group" aria-labelledby="writePolicyTitle">
 						<label>
@@ -472,9 +498,11 @@
 					</div>
 					<div class="buttonGrid">
 						<button id="validateConfigBtn" type="button" data-i18n>校验配置</button>
+						<button id="pruneStaleBtn" type="button" data-i18n>移除过时配置</button>
 						<button id="copyReportBtn" type="button" data-i18n>复制诊断报告</button>
 						<button id="historyBtn" type="button" data-i18n>历史诊断</button>
 						<button id="resetDefaultsBtn" type="button" data-i18n>恢复默认配置</button>
+						<button id="undoResetBtn" type="button" hidden data-i18n>撤销上次恢复</button>
 					</div>
 				</section>
 			</section>
@@ -526,6 +554,25 @@
 			<span data-i18n>设置</span>
 		</button>
 	</nav>
+
+	<div id="confirmModal" class="modal" hidden>
+		<div class="modalBackdrop" data-modal-close="confirmModal"></div>
+		<div class="modalCard donateCard" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+			<div class="modalHeader">
+				<h2 id="confirmModalTitle"></h2>
+				<button class="iconButton" type="button" data-modal-close="confirmModal" aria-label="关闭" data-i18n-aria-label>
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="M5.7 4.29 4.29 5.71 10.59 12l-6.3 6.29 1.42 1.42L12 13.41l6.29 6.3 1.42-1.42L13.41 12l6.3-6.29-1.42-1.42L12 10.59z"/>
+					</svg>
+				</button>
+			</div>
+			<div class="modalBody directoryPanel">
+				<p id="confirmModalMessage"></p>
+				<ul id="confirmModalList" class="healthList" hidden></ul>
+				<div id="confirmModalActions" class="directoryActions"></div>
+			</div>
+		</div>
+	</div>
 
 	<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

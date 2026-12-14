@@ -37,7 +37,7 @@
 		&& a.paths.length === b.paths.length && a.paths.every((path, i) => path === b.paths[i]);
 	const isEmptyDraft = draft => !draft.enabled && !draft.filterDirectory && !draft.paths.length;
 
-	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles }) {
+	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles, probePaths, confirmDialog, onDraftChange }) {
 		const by = id => document.getElementById(id);
 		const codec = window.PathMaskProfileDrafts;
 		if (!codec?.decodeRules || !by("directoryList") || !by("applyProfilesBtn")) return null;
@@ -62,13 +62,17 @@
 		const batchSelectedCount = by("batchSelectedCount"), batchWriteBtn = by("batchWriteDraftBtn");
 		const batchEnableTarget = by("batchEnableTarget"), batchFilterDir = by("batchFilterDir");
 		const batchAddOptions = by("batchAddOptions");
+		const capacityBadge = by("directoryCapacity");
+		const pendingBanner = by("directoryPendingBanner");
 
-		// Session-only drafts. Neither saving nor editing them calls the bridge.
+		// Session-only drafts. Every edit in detail view auto-syncs into `saved`.
 		const editing = new Map(), saved = new Map();
 		const manualSessionUids = new Set();
 		let state = "idle", entries = [], request = 0, limit = pageSize;
 		let current = null, selectedKey = null, previousScroll = 0, pathError = "";
 		let manualErrorText = "";
+		let detailProbeToken = 0;
+		let detailProbes = new Map();
 		let batchPaths = [], batchSelected = new Set(), batchLimit = pageSize, batchErrorCode = "";
 		const applyState = by("profileApplyState");
 		const applyButton = by("applyProfilesBtn");
@@ -80,10 +84,43 @@
 		const fromDisk = key => stored?.get(key) ?? emptyDraft();
 		const lastSaved = key => saved.get(key) ?? fromDisk(key);
 
+		function profileSummary(usePending = true) {
+			if (!stored) return { enabledProfiles: 0, activePaths: 0 };
+			const keys = new Set(stored.keys());
+			if (usePending) for (const key of saved.keys()) keys.add(key);
+			let enabledProfiles = 0;
+			let activePaths = 0;
+			for (const key of keys) {
+				const rule = (usePending ? saved.get(key) : null) ?? stored.get(key);
+				if (rule?.enabled) {
+					if (rule.paths.length) enabledProfiles += 1;
+					activePaths += rule.paths.length;
+				}
+			}
+			return { enabledProfiles, activePaths };
+		}
+
 		function updateApplyButton() {
 			const modeReady = canApplyProfiles();
 			by("profileModeNotice").hidden = modeReady;
 			applyButton.disabled = applying || !modeReady || !stored || !saved.size;
+			applyButton.classList.toggle("hasPendingDot", !applyButton.disabled);
+			if (capacityBadge) {
+				if (stored) {
+					const summary = profileSummary(true);
+					capacityBadge.hidden = false;
+					capacityBadge.textContent = t("已启用 {0} 个 · {1}/256 路径", [summary.enabledProfiles, summary.activePaths]);
+				} else {
+					capacityBadge.hidden = true;
+				}
+			}
+			if (pendingBanner) {
+				pendingBanner.hidden = !saved.size;
+				if (saved.size) {
+					pendingBanner.textContent = t("有 {0} 个应用或 UID 存在未应用草稿，点击「应用到模块」或顶部「热重载」生效。", [saved.size]);
+				}
+			}
+			if (typeof onDraftChange === "function") onDraftChange();
 		}
 
 		function disarm() {
@@ -91,6 +128,35 @@
 			armed = false;
 			clearTimeout(armTimer);
 			armTimer = 0;
+		}
+
+		function syncDraftToSaved() {
+			if (!current || !selectedKey) return;
+			const value = draft();
+			if (!value) return;
+			if (equal(value, fromDisk(selectedKey))) saved.delete(selectedKey);
+			else saved.set(selectedKey, copyDraft(value));
+			updateApplyButton();
+		}
+
+		async function refreshDetailPathProbes() {
+			if (!current || typeof probePaths !== "function") return;
+			const key = selectedKey;
+			const paths = draft()?.paths?.slice() || [];
+			const token = ++detailProbeToken;
+			if (!paths.length) {
+				detailProbes = new Map();
+				paintPaths();
+				return;
+			}
+			try {
+				const res = await probePaths(paths);
+				if (token !== detailProbeToken || !current || selectedKey !== key) return;
+				detailProbes = res instanceof Map ? res : new Map();
+				paintPaths();
+			} catch (_) {
+				// Best-effort badge; never block editing on a probe error.
+			}
 		}
 
 		async function loadStoredRules({ force = false } = {}) {
@@ -118,6 +184,71 @@
 			updateApplyButton();
 		}
 
+		async function resolveMissingPathsBeforeApply(changes) {
+			if (typeof probePaths !== "function" || typeof confirmDialog !== "function") return true;
+			const merged = new Map();
+			for (const [key, rule] of stored) merged.set(key, copyDraft(rule));
+			for (const [key, rule] of changes) {
+				if (codec.isUidKey(key) && isEmptyDraft(rule)) merged.delete(key);
+				else merged.set(key, copyDraft(rule));
+			}
+			const literalSet = new Set();
+			for (const [, rule] of merged) {
+				if (!rule.enabled) continue;
+				for (const p of rule.paths) {
+					if (!codec.isDynamicPath(p)) literalSet.add(p);
+				}
+			}
+			if (!literalSet.size) return true;
+			let probes;
+			try {
+				probes = await probePaths([...literalSet]);
+			} catch (_) {
+				return true;
+			}
+			if (!(probes instanceof Map)) return true;
+
+			const missingByKey = new Map();
+			for (const [key, rule] of merged) {
+				if (!rule.enabled) continue;
+				const miss = rule.paths.filter(p => !codec.isDynamicPath(p) && probes.get(p)?.status === "miss");
+				if (miss.length) missingByKey.set(key, miss);
+			}
+			if (!missingByKey.size) return true;
+
+			const items = [...missingByKey.entries()].map(([key, miss]) => {
+				const uidMatch = /^uid:(\d+)$/.exec(key);
+				const label = uidMatch ? `UID ${uidMatch[1]}` : key.replace(/^\d+:/, "");
+				return { level: "warn", title: label, body: miss.join("\n") };
+			});
+			const choice = await confirmDialog({
+				title: t("发现不存在的隐藏路径"),
+				message: t("以下已启用应用包含当前不存在的静态路径，直接应用会导致整批黑名单校验失败。请选择处理方式："),
+				items,
+				actions: [
+					{ id: "prune", label: t("跳过失效路径并应用"), cls: "primary" },
+					{ id: "disable", label: t("停用相关应用并应用"), cls: "tonal" },
+					{ id: "cancel", label: t("取消"), cls: "textButton" },
+				],
+			});
+			if (choice !== "prune" && choice !== "disable") return false;
+
+			for (const [key, miss] of missingByKey) {
+				const updated = copyDraft(merged.get(key));
+				if (choice === "prune") {
+					updated.paths = updated.paths.filter(p => !miss.includes(p));
+					if (!updated.paths.length) updated.enabled = false;
+				} else {
+					updated.enabled = false;
+				}
+				changes.set(key, updated);
+				editing.set(key, copyDraft(updated));
+				if (equal(updated, fromDisk(key))) saved.delete(key);
+				else saved.set(key, copyDraft(updated));
+			}
+			return true;
+		}
+
 		async function applySavedDrafts() {
 			if (applyButton.disabled || typeof applyProfiles !== "function") return;
 			const changes = new Map([...saved].filter(([key]) => !key.startsWith("?:")));
@@ -129,8 +260,15 @@
 			++storedRequest;
 			applying = true;
 			updateApplyButton();
-			applyState.textContent = t("正在应用逐应用规则...");
+			applyState.textContent = t("正在校验并应用逐应用规则...");
 			try {
+				const proceed = await resolveMissingPathsBeforeApply(changes);
+				if (!proceed) {
+					applyState.textContent = t("已取消应用，草稿仍保留。");
+					renderList();
+					if (current) paintDetail();
+					return;
+				}
 				const result = await applyProfiles(changes, stored);
 				const previous = stored;
 				stored = result.profiles;
@@ -335,7 +473,7 @@
 
 		function pathErrorMessage(code) {
 			return code === "duplicate" ? t("这条路径已经添加。")
-				: code === "invalid" ? t("请输入不超过 255 字节、且不含逗号或分号的非根绝对路径。")
+				: code === "invalid" ? t("请输入有效路径或通配规则（支持 ??? / dir: / any:<组>:，不超过 255 字节且不含逗号分号）。")
 				: code === "full" ? t("此草稿的路径数量已达上限。") : "";
 		}
 
@@ -347,13 +485,27 @@
 
 		function paintDraft() {
 			const value = draft();
-			const dirty = !equal(value, lastSaved(selectedKey));
+			const dirty = !equal(value, fromDisk(selectedKey));
 			save.disabled = discard.disabled = !dirty;
+			const badge = by("detailDraftBadge");
+			if (badge) badge.hidden = !dirty;
+			const optionsTitle = by("profileOptionsTitle");
+			if (optionsTitle) optionsTitle.textContent = dirty ? t("应用功能（草稿）") : t("应用功能");
 			if (removeManualUidBtn) {
 				removeManualUidBtn.hidden = !(current?.isUid && (stored?.has(selectedKey) || saved.has(selectedKey) || manualSessionUids.has(selectedKey)));
 			}
-			by("draftSaveState").textContent = dirty ? t("草稿有未保存的更改") : saved.has(selectedKey) ? t("已保存草稿（未应用）")
+			by("draftSaveState").textContent = dirty ? t("已保存草稿（未应用）")
 				: stored?.has(selectedKey) ? t("模块已有规则") : "";
+		}
+
+		function paintPathBadge(path) {
+			const info = detailProbes.get(path);
+			if (!info) return null;
+			if (info.status === "ok") return node("span", "pathProbeBadge ok", t("存在"));
+			if (info.status === "miss") return node("span", "pathProbeBadge miss", t("不存在"));
+			if (info.status === "glob-hit") return node("span", "pathProbeBadge glob", t("匹配 {0} 项", [info.count || 1]));
+			if (info.status === "glob-empty") return node("span", "pathProbeBadge glob", t("暂未匹配"));
+			return null;
 		}
 
 		function paintPaths() {
@@ -361,16 +513,21 @@
 			const fragment = document.createDocumentFragment();
 			paths.forEach((path, index) => {
 				const li = node("li");
+				const main = node("span", "directoryPathRowMain");
+				main.append(node("code", "", path));
+				const badge = paintPathBadge(path);
+				if (badge) main.append(badge);
 				const remove = node("button", "textButton", t("删"));
 				remove.type = "button";
 				remove.setAttribute("aria-label", t("删除路径") + ": " + path);
 				remove.addEventListener("click", () => {
 					draft().paths.splice(index, 1);
+					syncDraftToSaved();
 					paintPaths();
 					paintDraft();
 					(pathList.querySelectorAll("button")[index] || input).focus();
 				});
-				li.append(node("code", "", path), remove);
+				li.append(main, remove);
 				fragment.append(li);
 			});
 			pathList.replaceChildren(fragment);
@@ -404,10 +561,12 @@
 			if (!editing.has(selectedKey)) editing.set(selectedKey, copyDraft(lastSaved(selectedKey)));
 			input.value = "";
 			pathError = "";
+			detailProbes = new Map();
 			setIcon(by("detailAppIcon"), app.isUid ? "" : app.pkg);
 			paintDetail();
 			navigate("appDetail");
 			appName.focus({ preventScroll: true });
+			void refreshDetailPathProbes();
 		}
 
 		/* ---- Batch assign by path ---- */
@@ -684,7 +843,9 @@
 		}
 
 		by("directoryBackBtn").addEventListener("click", () => {
+			syncDraftToSaved();
 			navigate("apps");
+			renderList();
 			const prev = [...document.querySelectorAll("#directoryList button, #manualUidList button")].find(button => button.dataset.directoryKey === selectedKey);
 			(prev || search).focus({ preventScroll: true });
 			document.scrollingElement?.scrollTo?.(0, previousScroll);
@@ -740,8 +901,18 @@
 		});
 
 		input.addEventListener("input", () => { pathError = ""; updatePathError(); });
-		enable.addEventListener("change", () => { if (current) { draft().enabled = enable.checked; paintDraft(); } });
-		filter.addEventListener("change", () => { if (current) { draft().filterDirectory = filter.checked; paintDraft(); } });
+		enable.addEventListener("change", () => {
+			if (!current) return;
+			draft().enabled = enable.checked;
+			syncDraftToSaved();
+			paintDraft();
+		});
+		filter.addEventListener("change", () => {
+			if (!current) return;
+			draft().filterDirectory = filter.checked;
+			syncDraftToSaved();
+			paintDraft();
+		});
 		by("draftPathForm").addEventListener("submit", event => {
 			event.preventDefault();
 			if (!current) return;
@@ -753,8 +924,10 @@
 				pathError = "";
 				draft().paths.push(path);
 				input.value = "";
+				syncDraftToSaved();
 				paintPaths();
 				paintDraft();
+				void refreshDetailPathProbes();
 			}
 			updatePathError();
 			input.focus();
@@ -762,17 +935,18 @@
 		save.addEventListener("click", () => {
 			if (!current || save.disabled) return;
 			disarm();
-			if (equal(draft(), fromDisk(selectedKey))) saved.delete(selectedKey);
-			else saved.set(selectedKey, copyDraft(draft()));
-			updateApplyButton();
+			syncDraftToSaved();
 			paintDraft();
 		});
 		discard.addEventListener("click", () => {
 			if (!current || discard.disabled) return;
-			editing.set(selectedKey, copyDraft(lastSaved(selectedKey)));
+			editing.set(selectedKey, copyDraft(fromDisk(selectedKey)));
+			saved.delete(selectedKey);
 			input.value = "";
 			pathError = "";
+			updateApplyButton();
 			paintDetail();
+			void refreshDetailPathProbes();
 			enable.focus();
 		});
 		removeManualUidBtn?.addEventListener("click", () => {
@@ -786,6 +960,7 @@
 				saved.delete(selectedKey);
 				manualSessionUids.delete(selectedKey);
 			}
+			updateApplyButton();
 			navigate("apps");
 			renderList();
 		});
@@ -837,11 +1012,21 @@
 		batchMore?.addEventListener("click", () => { batchLimit += pageSize; renderBatchTargets(); });
 		batchWriteBtn?.addEventListener("click", commitBatchDrafts);
 
+		window.addEventListener("beforeunload", event => {
+			if (saved.size > 0) {
+				event.preventDefault();
+				event.returnValue = "";
+			}
+		});
+
 		updateApplyButton();
 		return {
 			showList() { if (state === "idle") void refresh(); else renderList(); },
 			reloadStored,
 			refreshText() { renderList(); if (current) paintDetail(); renderBatchPanel(); },
+			hasPendingDrafts() { return saved.size > 0; },
+			applyPendingDrafts() { disarm(); return applySavedDrafts(); },
+			getProfileSummary() { return profileSummary(false); },
 		};
 	}
 

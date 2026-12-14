@@ -41,7 +41,8 @@ pm_resolve_profile_uid() {
 
 # Validate the syntax and limits of a private copy of the configuration and
 # print one "user package filter path" (or "uid <uid> filter path") request
-# per path of an enabled profile. UID ownership is not checked here.
+# per path of an enabled profile. Supports literal paths as well as the same
+# `any:<group>:`, `dir:`, and `???`/glob syntax used by shared-path modes.
 pm_parse_app_profiles() {
 	PM_PARSE_SIZE=$(wc -c < "$1") || return 1
 	[ "$PM_PARSE_SIZE" -le "$APP_PROFILE_MAX_BYTES" ] || return 1
@@ -73,8 +74,11 @@ pm_parse_app_profiles() {
 		}
 		/^path / {
 			path = substr($0, 6)
-			if (!key || path !~ /^\// || path ~ /^\/+$/ || path ~ /[,;[:cntrl:]]/ ||
-			    path ~ / $/ || length(path) > 255 || ++paths[key] > max_paths ||
+			if (!key || path ~ /[,;[:cntrl:]]/ || path ~ / $/ || length(path) > 255) exit 1
+			inner = path
+			if (inner ~ /^any:[A-Za-z0-9_-]+:/) sub(/^any:[A-Za-z0-9_-]+:/, "", inner)
+			if (inner ~ /^dir:/) inner = substr(inner, 5)
+			if (inner !~ /^\// || inner ~ /^\/+$/ || ++paths[key] > max_paths ||
 			    unique[key SUBSEP path]++) exit 1
 			if (enabled == "1") {
 				if (++active_count > max_paths) exit 1
@@ -86,6 +90,112 @@ pm_parse_app_profiles() {
 	' "$1"
 }
 
+pm_emit_profile_rule() {
+	PM_EMIT_UID="$1"
+	PM_EMIT_FILTER="$2"
+	PM_EMIT_PATH="$3"
+	case "$PM_EMIT_PATH" in
+		''|'/'|*[',;']*) return 0 ;;
+		/*) ;;
+		*) return 0 ;;
+	esac
+	[ "${#PM_EMIT_PATH}" -le 255 ] || return 0
+	printf '%s %s %s\n' "$PM_EMIT_UID" "$PM_EMIT_FILTER" "$PM_EMIT_PATH" >> "$APP_PROFILE_RAW_RULES"
+}
+
+pm_stage_profile_path() {
+	PM_STAGE_UID="$1"
+	PM_STAGE_FILTER="$2"
+	PM_STAGE_RAW="$3"
+	PM_STAGE_CHECK="${4:-0}"
+	PM_STAGE_KEY="$5"
+	PM_STAGE_WORK="$6"
+	PM_STAGE_INNER="$PM_STAGE_RAW"
+	PM_STAGE_GROUP=""
+	PM_STAGE_USE_PARENT=0
+
+	case "$PM_STAGE_INNER" in
+		any:*:*)
+			PM_STAGE_GROUP="${PM_STAGE_INNER#any:}"
+			PM_STAGE_GROUP="${PM_STAGE_GROUP%%:*}"
+			PM_STAGE_INNER="${PM_STAGE_INNER#any:}"
+			PM_STAGE_INNER="${PM_STAGE_INNER#*:}"
+			printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-seen" || return 1
+			;;
+	esac
+	case "$PM_STAGE_INNER" in
+		dir:*)
+			PM_STAGE_USE_PARENT=1
+			PM_STAGE_INNER="${PM_STAGE_INNER#dir:}"
+			;;
+	esac
+
+	PM_STAGE_PAT="$PM_STAGE_INNER"
+	while :; do
+		case "$PM_STAGE_PAT" in
+			*'???'*) PM_STAGE_PAT="${PM_STAGE_PAT%%'???'*}*${PM_STAGE_PAT#*'???'}" ;;
+			*) break ;;
+		esac
+	done
+
+	case "$PM_STAGE_PAT" in
+		*'*'*|*'?'*|*'['*)
+			# Wildcard rule: expand only when path checks/runtime compile are active
+			# (check_mode 1 or 2). Check mode 0 (--no-path-check) skips filesystem I/O.
+			[ "$PM_STAGE_CHECK" != 0 ] || return 0
+			PM_STAGE_HIT=0
+			PM_STAGE_NOGLOB=0
+			case "$-" in *f*) PM_STAGE_NOGLOB=1 ;; esac
+			PM_STAGE_OLD_IFS="$IFS"
+			IFS='
+'
+			set +f
+			for PM_STAGE_MATCH in $PM_STAGE_PAT; do
+				IFS="$PM_STAGE_OLD_IFS"
+				[ -e "$PM_STAGE_MATCH" ] || continue
+				PM_STAGE_TARGET="$PM_STAGE_MATCH"
+				if [ "$PM_STAGE_USE_PARENT" = 1 ]; then
+					PM_STAGE_TARGET="${PM_STAGE_MATCH%/*}"
+				fi
+				if pm_emit_profile_rule "$PM_STAGE_UID" "$PM_STAGE_FILTER" "$PM_STAGE_TARGET"; then
+					PM_STAGE_HIT=1
+				else
+					[ "$PM_STAGE_NOGLOB" = 1 ] && set -f || set +f
+					return 1
+				fi
+			done
+			[ "$PM_STAGE_NOGLOB" = 1 ] && set -f || set +f
+			IFS="$PM_STAGE_OLD_IFS"
+			if [ "$PM_STAGE_HIT" = 1 ] && [ -n "$PM_STAGE_GROUP" ]; then
+				printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-ok" || return 1
+			fi
+			return 0
+			;;
+	esac
+
+	PM_STAGE_TARGET="$PM_STAGE_INNER"
+	if [ "$PM_STAGE_USE_PARENT" = 1 ]; then
+		PM_STAGE_TARGET="${PM_STAGE_INNER%/*}"
+		if [ -z "$PM_STAGE_TARGET" ] || [ "$PM_STAGE_TARGET" = "/" ]; then
+			APP_PROFILE_ERROR="invalid parent directory for $PM_STAGE_KEY"
+			return 1
+		fi
+	fi
+	if [ "$PM_STAGE_CHECK" != 0 ] && [ ! -e "$PM_STAGE_INNER" ]; then
+		if [ -n "$PM_STAGE_GROUP" ]; then
+			return 0
+		fi
+		if [ "$PM_STAGE_CHECK" = 1 ]; then
+			APP_PROFILE_ERROR="configured path is not available for $PM_STAGE_KEY"
+			return 1
+		fi
+	fi
+	if [ -n "$PM_STAGE_GROUP" ]; then
+		printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-ok" || return 1
+	fi
+	pm_emit_profile_rule "$PM_STAGE_UID" "$PM_STAGE_FILTER" "$PM_STAGE_TARGET"
+}
+
 # Compile a complete configuration into a private transaction file. A malformed
 # record or unresolved active profile rejects the whole file, not just its row.
 pm_compile_app_profiles() {
@@ -95,8 +205,10 @@ pm_compile_app_profiles() {
 	APP_PROFILE_RAW_RULES="$2/raw-rules"
 	APP_PROFILE_CONFIG_SOURCE="$1"
 	APP_PROFILE_WORK="$2"
+	APP_PROFILE_CHECK_MODE="${3:-0}"
 	APP_PROFILE_ERROR="cannot prepare rule transaction"
-	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES"; } || return 1
+	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES" &&
+		: > "$APP_PROFILE_WORK/groups-seen" && : > "$APP_PROFILE_WORK/groups-ok"; } || return 1
 	if [ ! -e "$APP_PROFILE_CONFIG_SOURCE" ] && [ ! -L "$APP_PROFILE_CONFIG_SOURCE" ]; then
 		APP_PROFILE_ERROR=""
 		return 0
@@ -131,14 +243,22 @@ pm_compile_app_profiles() {
 			APP_PROFILE_LAST="$APP_PROFILE_KEY"
 		fi
 		APP_PROFILE_ERROR="cannot stage path for $APP_PROFILE_KEY"
-		if [ "${3:-0}" = 1 ] && [ ! -e "$APP_PROFILE_PATH" ]; then
-			APP_PROFILE_ERROR="configured path is not available for $APP_PROFILE_KEY"
+		pm_stage_profile_path "$APP_PROFILE_UID" "$APP_PROFILE_FILTER" "$APP_PROFILE_PATH" "$APP_PROFILE_CHECK_MODE" "$APP_PROFILE_KEY" "$APP_PROFILE_WORK" || return 1
+	done < "$APP_PROFILE_WORK/requests"
+
+	if [ "$APP_PROFILE_CHECK_MODE" = 1 ] && [ -s "$APP_PROFILE_WORK/groups-seen" ]; then
+		APP_PROFILE_MISSING_GROUP=$(LC_ALL=C awk -v ok_file="$APP_PROFILE_WORK/groups-ok" '
+			BEGIN { while ((getline line < ok_file) > 0) ok[line] = 1 }
+			!($0 in ok) { print $1; exit }
+		' "$APP_PROFILE_WORK/groups-seen")
+		if [ -n "$APP_PROFILE_MISSING_GROUP" ]; then
+			APP_PROFILE_ERROR="configured path is not available for $APP_PROFILE_MISSING_GROUP"
 			return 1
 		fi
-		printf '%s %s %s\n' "$APP_PROFILE_UID" "$APP_PROFILE_FILTER" "$APP_PROFILE_PATH" >> "$APP_PROFILE_RAW_RULES" || return 1
-	done < "$APP_PROFILE_WORK/requests"
-	# Deduplicate (uid, path) pairs across overlapping app and manual uid rules
-	# so the kernel never rejects a commit with -EEXIST; filter_dirents=1 wins.
+	fi
+
+	# Deduplicate (uid, path) pairs across overlapping app, manual uid, and
+	# expanded wildcard rules so the kernel never rejects a commit with -EEXIST.
 	APP_PROFILE_ERROR="cannot finalize rule transaction"
 	LC_ALL=C awk '
 		{
@@ -163,6 +283,10 @@ pm_compile_app_profiles() {
 		}
 	' "$APP_PROFILE_RAW_RULES" > "$APP_PROFILE_RULES" || return 1
 	APP_PROFILE_COUNT=$(wc -l < "$APP_PROFILE_RULES" | tr -d ' ') || return 1
+	if [ "$APP_PROFILE_COUNT" -gt "$APP_PROFILE_MAX_PATHS" ]; then
+		APP_PROFILE_ERROR="expanded app rules exceed $APP_PROFILE_MAX_PATHS kernel path limit"
+		return 1
+	fi
 	APP_PROFILE_ERROR=""
 }
 
@@ -310,9 +434,8 @@ pm_migrate_legacy_deny() {
 	# keeps earlier entries enabled and preserves overflow apps as disabled.
 	LC_ALL=C awk '!seen[$0]++' "$PM_MIG_WORK/apps" > "$PM_MIG_WORK/apps.sorted" || return 1
 
-	# Only literal shared paths carry over. Glob lines (Scene's randomized
-	# /dev/<hash> mount) resolve differently on every boot and per-app rules
-	# have no runtime expansion, so they are reported rather than frozen.
+	# Carry over both literal shared paths and wildcard/prefix rules (??? / dir: / any:)
+	# since per-app rules now expand wildcards and prefixes at compile time.
 	if [ -s "$PM_MIG_WORK/apps.sorted" ] && [ -f "$2" ]; then
 		APP_PROFILE_ERROR="unreadable shared path configuration"
 		LC_ALL=C awk -v exclude_file="${7:-}" '
@@ -324,28 +447,37 @@ pm_migrate_legacy_deny() {
 			/^[ \t]*$/ || /^#/ { next }
 			{
 				raw = $0
+				if (raw ~ /[,;[:cntrl:]]/ || raw ~ / $/ || length(raw) > 255) { print "invalid " raw; next }
 				line = raw
-				sub(/^any:[^:]*:/, "", line)
+				if (line ~ /^any:[A-Za-z0-9_-]+:/) sub(/^any:[A-Za-z0-9_-]+:/, "", line)
 				parent = 0
 				if (line ~ /^dir:/) { parent = 1; line = substr(line, 5) }
-				if (line ~ /[*?[]/) { print "dynamic " raw; next }
+				if (line !~ /^\// || line ~ /^\/+$/) { print "invalid " raw; next }
+				if (line ~ /[*?[]/) {
+					if (!(raw in excluded) && !seen[raw]++) print "glob " raw
+					next
+				}
 				if (parent) { sub(/\/[^\/]*$/, "", line); if (line == "") line = "/" }
-				if (line !~ /^\// || line ~ /^\/+$/ || line ~ /[,;[:cntrl:]]/ ||
-				    line ~ / $/ || length(line) > 255) { print "invalid " raw; next }
-				if (!(line in excluded) && !seen[line]++) print "ok " line
+				if (line !~ /^\// || line ~ /^\/+$/) { print "invalid " raw; next }
+				if (!(raw in excluded) && !(line in excluded) && !seen[line]++) print "ok " line
 			}
 		' "$2" > "$PM_MIG_WORK/path-scan" || return 1
 		while IFS= read -r PM_MIG_LINE; do
 			case "$PM_MIG_LINE" in
 				'ok '*)
 					PM_MIG_PATH=${PM_MIG_LINE#ok }
-					# The WebUI only stores per-app paths that exist.
+					# The WebUI only stores per-app literal paths that exist.
 					if [ -e "$PM_MIG_PATH" ]; then
 						printf '%s\n' "$PM_MIG_PATH" >> "$PM_MIG_WORK/paths"
 						pm_migration_report path "$PM_MIG_PATH"
 					else
 						pm_migration_report skip-missing "$PM_MIG_PATH"
 					fi
+					;;
+				'glob '*)
+					PM_MIG_PATH=${PM_MIG_LINE#glob }
+					printf '%s\n' "$PM_MIG_PATH" >> "$PM_MIG_WORK/paths"
+					pm_migration_report path "$PM_MIG_PATH"
 					;;
 				*) pm_migration_report "skip-$PM_MIG_LINE" ;;
 			esac

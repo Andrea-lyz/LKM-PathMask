@@ -18,10 +18,31 @@
 		return count;
 	}
 
+	function stripPathPrefixes(path) {
+		let inner = String(path || "");
+		if (/^any:[A-Za-z0-9_-]+:/.test(inner)) inner = inner.replace(/^any:[A-Za-z0-9_-]+:/, "");
+		if (inner.startsWith("dir:")) inner = inner.slice(4);
+		return inner;
+	}
+
+	function isDynamicPath(path) {
+		if (typeof path !== "string") return false;
+		if (/^(?:any:[A-Za-z0-9_-]+:|dir:)/.test(path)) return true;
+		return /\?\?\?|[*?[]/.test(path);
+	}
+
 	function validPath(path) {
-		return typeof path === "string" && path === path.trim() && path.startsWith("/")
-			&& !/^\/+$/u.test(path) && path.length <= 255 && !/[,;\x00-\x1f\x7f]/.test(path)
-			&& byteLength(path) <= 255;
+		if (typeof path !== "string" || path !== path.trim() || path.length > 255
+			|| /[,;\x00-\x1f\x7f]/.test(path) || byteLength(path) > 255) return false;
+		const noGroup = path.replace(/^any:[A-Za-z0-9_-]+:/, "");
+		const hasDir = noGroup.startsWith("dir:");
+		const inner = hasDir ? noGroup.slice(4) : noGroup;
+		if (!inner.startsWith("/") || /^\/+$/u.test(inner)) return false;
+		if (hasDir) {
+			const trimmed = inner.replace(/\/+$/u, "");
+			if (trimmed.lastIndexOf("/") <= 0) return false;
+		}
+		return true;
 	}
 
 	function validAppUid(value) {
@@ -118,7 +139,7 @@
 	}
 
 	window.PathMaskProfileDrafts = Object.freeze({
-		validPath, validAppUid, appKey, uidKey, isUidKey, uidFromKey,
+		validPath, stripPathPrefixes, isDynamicPath, validAppUid, appKey, uidKey, isUidKey, uidFromKey,
 		decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes,
 	});
 })();

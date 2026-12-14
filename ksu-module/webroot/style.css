@@ -403,6 +403,65 @@ main {
 	font-variant-numeric: tabular-nums;
 }
 
+.metric[hidden] {
+	display: none;
+}
+
+.metricWarning {
+	--metric-bg: var(--status-warning-container);
+	--metric-fg: var(--status-on-warning-container);
+	--metric-label: var(--status-on-warning-container);
+}
+
+.previewBanner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3);
+	padding: var(--space-2) var(--space-4);
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-large);
+	background: var(--status-warning-container);
+	color: var(--status-on-warning-container);
+	font: var(--md-sys-typescale-body-medium);
+}
+
+.previewBanner[hidden] {
+	display: none;
+}
+
+.previewBanner button {
+	flex: none;
+}
+
+.immediateTag {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px var(--space-2);
+	margin-inline-start: var(--space-1);
+	border-radius: var(--md-sys-shape-corner-full);
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+	font: var(--md-sys-typescale-label-medium);
+	vertical-align: middle;
+}
+
+.topActionBtn, .hasPendingBadge {
+	position: relative;
+}
+
+.hasPendingDot::after {
+	content: "";
+	position: absolute;
+	top: 4px;
+	right: 6px;
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--md-sys-color-error);
+	box-shadow: 0 0 0 1.5px var(--md-sys-color-surface);
+}
+
 .panel {
 	min-width: 0;
 	padding: var(--space-4);
@@ -814,8 +873,13 @@ textarea {
 	padding: var(--space-4);
 }
 
-.modal[hidden], .toast[hidden], .hint[hidden], .verdictBox[hidden] {
+.modal[hidden], .toast[hidden], .hint[hidden], .verdictBox[hidden], .healthList[hidden] {
 	display: none;
+}
+
+#confirmModalList {
+	max-height: 40vh;
+	overflow-y: auto;
 }
 
 .modalBackdrop {
