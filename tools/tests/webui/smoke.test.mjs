@@ -679,6 +679,98 @@ test("confirmed profile changes preserve existing profiles across sessions", asy
 	} finally { await settle(page); page.close(); }
 });
 
+test("migrated and refreshed profiles replace a previously cached empty directory", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {};
+	let onDisk = null;
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		if (command.includes("profile_snapshot || exit 22")) {
+			return { stdout: onDisk === null ? "missing\n" : "b".repeat(64) + "\n" + Buffer.from(onDisk).toString("base64") };
+		}
+		if (command.includes("/parameters/scope_mode")) return { stdout: conf[root + "rule_mode.conf"] || "deny" };
+		if (command.includes("/parameters/app_profiles")) return { stdout: onDisk ? "1792000000 1" : "" };
+		if (command.includes('export PATHMASK_RULE_MODE_REQUEST="$mode"')) {
+			conf[root + "rule_mode.conf"] = "deny";
+			conf[root + "boot_state"] = "state=loaded\nrule_mode=deny\n";
+			onDisk = "app 0 com.chunqiunativecheck 1 1\npath /dev/cpuset/scene-daemon\n";
+			return { stdout: [
+				"PATHMASK_RULE_MODE_OK deny",
+				"PATHMASK_APP_PROFILES_OK 1792000000 1",
+				"PATHMASK_RELOAD_OK active",
+				"PATHMASK_MIGRATION path /dev/cpuset/scene-daemon",
+				"PATHMASK_MIGRATION app-new 0 com.chunqiunativecheck 1",
+				"PATHMASK_MIGRATION active 1",
+			].join("\n") };
+		}
+	} } }));
+	try {
+		// Visit the directory and an app detail first so both `stored` and
+		// `editing` are populated while app_profiles.conf is still missing.
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length === 3, "initial directory load");
+		page.$(".directoryRow[data-directory-key='0:com.chunqiunativecheck']").click();
+		assertEqual(page.$$("#draftPathList code").length, 0, "no paths before migration");
+		page.$("#directoryBackBtn").click();
+
+		page.$("#dock-home").click();
+		page.$("#applyRuleModeBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("迁移到 1 个应用"), "mode migration finished");
+
+		page.$("#dock-apps").click();
+		const migratedRow = page.$(".directoryRow[data-directory-key='0:com.chunqiunativecheck']");
+		assert(migratedRow.textContent.includes("模块已有规则"), "migrated app shows stored badge without reopening WebUI");
+		migratedRow.click();
+		assert(page.$("#draftEnabled").checked, "migrated enable flag updates clean detail cache");
+		assertEqual(page.$("#draftPathList code").textContent, "/dev/cpuset/scene-daemon", "migrated path appears in detail view");
+		page.$("#directoryBackBtn").click();
+
+		// Clicking directory Refresh must also re-read app_profiles.conf.
+		onDisk += "app 0 luna.safe.luna 1 0\npath /data/local/tmp/external\n";
+		page.$("#refreshDirectoryBtn").click();
+		await waitFor(page, () => page.$(".directoryRow[data-directory-key='0:luna.safe.luna']")?.textContent.includes("模块已有规则"),
+			"directory refresh reloads stored rules");
+	} finally { await settle(page); page.close(); }
+});
+
+test("applying per-app profiles refreshes the home summary metrics", async () => {
+	const root = "/data/adb/pathmask/";
+	let loaded = false;
+	const conf = {
+		[root + "rule_mode.conf"]: "deny",
+		[root + "boot_state"]: "state=skipped-empty-targets\nrule_mode=deny",
+	};
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		if (command.includes("profile_snapshot || exit 22")) return { stdout: "missing\n" };
+		if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+			return { stdout: "/data/adb/pathmask/.profile-write.mock01\n" };
+		}
+		const acknowledgment = /PATHMASK_APP_PROFILES_OK \$request (\d+)/.exec(command);
+		if (acknowledgment) {
+			loaded = true;
+			conf[root + "boot_state"] = "state=loaded\nrule_mode=deny";
+			return { stdout: "PATHMASK_APP_PROFILES_OK 12345 " + acknowledgment[1] + "\n" };
+		}
+		if (command.includes("/parameters/app_profiles")) return { stdout: loaded ? "12345 1" : "" };
+		if (command.includes("/parameters/scope_mode")) return { stdout: loaded ? "deny" : "" };
+		if (!loaded && (command.includes("grep '^pathmask '") || command.includes("cat /proc/modules"))) return { stdout: "" };
+	} } }));
+	try {
+		assertEqual(page.$("#moduleState").textContent, "未加载", "empty blacklist starts unloaded");
+		assertEqual(page.$("#targetCount").textContent, "0", "zero active paths initially");
+		assert(page.$("#ruleModeStatus").textContent.includes("没有启用的应用路径"), "empty blacklist status shown");
+
+		await saveNewProfile(page);
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#profileApplyState").textContent.includes("内核已确认 1"),
+			"profile apply confirmation");
+
+		assertEqual(page.$("#moduleState").textContent, "已加载", "home module state updates after profile apply");
+		assertEqual(page.$("#targetCount").textContent, "1", "home path count reflects kernel receipt");
+		assert(page.$("#ruleModeStatus").textContent.includes("已保存模式：黑名单"), "home mode status updates without manual refresh");
+	} finally { await settle(page); page.close(); }
+});
+
 test("profile apply fails visibly without a kernel acknowledgment", async () => {
 	const page = await bootReady(await bootPage({ stub: profileBridge({ noReceipt: true }) }));
 	try {

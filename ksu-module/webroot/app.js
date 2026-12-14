@@ -3623,6 +3623,7 @@ async function refreshConfig() {
 	updateAutoSceneDebugfsStatus(lastSnapshot);
 	updateHealthList();
 	scheduleBootPolling(lastSnapshot.bootState);
+	await appDirectory?.reloadStored();
 }
 
 function parseWaitSeconds(text) {
@@ -5095,6 +5096,7 @@ printf '%s\n' "$output"`);
 			if (!new RegExp("^PATHMASK_APP_PROFILES_OK [0-9]+ " + result.pathCount + "$", "m").test(output))
 				throw new Error(t("没有收到内核生效确认。"));
 			setLogContent("kernel", output);
+			await refreshConfig().catch(() => {});
 			return { profiles, pathCount: result.pathCount };
 		} finally {
 			if (!handedOff) await execShell(cleanup).catch(() => {});

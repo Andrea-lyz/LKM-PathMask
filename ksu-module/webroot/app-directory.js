@@ -54,6 +54,7 @@
 		const applyState = by("profileApplyState");
 		const applyButton = by("applyProfilesBtn");
 		let stored = null;
+		let storedRequest = 0;
 		let applying = false;
 		let armed = false;
 		let armTimer = 0;
@@ -73,17 +74,26 @@
 			armTimer = 0;
 		}
 
-		async function loadStoredRules() {
-			if (stored) return;
+		async function loadStoredRules({ force = false } = {}) {
+			if (applying || (stored && !force)) return;
+			const token = ++storedRequest;
 			try {
 				const incoming = await readProfiles();
+				if (token !== storedRequest || applying) return;
+				const previous = stored;
 				for (const [key, value] of editing) {
-					if (!saved.has(key) && equal(value, fromDisk(key)))
+					if (!saved.has(key) && equal(value, previous?.get(key) ?? emptyDraft()))
 						editing.set(key, copyDraft(incoming.get(key) ?? emptyDraft()));
 				}
+				for (const [key, value] of saved) {
+					if (equal(value, incoming.get(key) ?? emptyDraft())) saved.delete(key);
+				}
 				stored = incoming;
-				applyState.textContent = "";
+				if (!armed) applyState.textContent = "";
 			} catch (_) {
+				if (token !== storedRequest || applying) return;
+				stored = null;
+				disarm();
 				applyState.textContent = t("无法读取模块已有规则，不能应用草稿。可刷新后重试。");
 			}
 			updateApplyButton();
@@ -97,6 +107,7 @@
 				applyState.textContent = t("没有可应用的草稿；无法确定 Android 用户的草稿未写入。");
 				return;
 			}
+			++storedRequest;
 			applying = true;
 			updateApplyButton();
 			applyState.textContent = t("正在应用逐应用规则...");
@@ -127,7 +138,7 @@
 		const draft = () => editing.get(selectedKey);
 
 		function hasDraft(key) {
-			return saved.has(key) || editing.has(key) && !equal(editing.get(key), fromDisk(key));
+			return saved.has(key) || (stored !== null && editing.has(key) && !equal(editing.get(key), fromDisk(key)));
 		}
 
 		function row(app) {
@@ -172,13 +183,13 @@
 			}
 		}
 
-		async function refresh() {
+		async function refresh({ reloadStored = false } = {}) {
 			const token = ++request;
 			state = "loading";
 			limit = pageSize;
 			renderList();
 			try {
-				const [apps] = await Promise.all([readApps(includeSystem.checked), loadStoredRules()]);
+				const [apps] = await Promise.all([readApps(includeSystem.checked), loadStoredRules({ force: reloadStored })]);
 				if (token !== request) return;
 				const unique = new Map(apps.map(app => [draftKey(app), app]));
 				entries = [...unique.values()].sort((a, b) => (a.label || a.pkg).localeCompare(b.label || b.pkg) || a.pkg.localeCompare(b.pkg));
@@ -188,6 +199,14 @@
 				state = "error";
 			}
 			renderList();
+		}
+
+		async function reloadStored() {
+			if (applying || (state === "idle" && stored === null)) return;
+			disarm();
+			await loadStoredRules({ force: true });
+			renderList();
+			if (current) paintDetail();
 		}
 
 		function updatePathError() {
@@ -274,8 +293,11 @@
 			void applySavedDrafts();
 		});
 		search.addEventListener("input", () => { limit = pageSize; renderList(); });
-		includeSystem.addEventListener("change", refresh);
-		by("refreshDirectoryBtn").addEventListener("click", refresh);
+		includeSystem.addEventListener("change", () => void refresh());
+		by("refreshDirectoryBtn").addEventListener("click", () => {
+			disarm();
+			void refresh({ reloadStored: true });
+		});
 		more.addEventListener("click", () => { limit += pageSize; renderList(); });
 		input.addEventListener("input", () => { pathError = ""; updatePathError(); });
 		enable.addEventListener("change", () => { if (current) { draft().enabled = enable.checked; paintDraft(); } });
@@ -317,6 +339,7 @@
 		updateApplyButton();
 		return {
 			showList() { if (state === "idle") void refresh(); else renderList(); },
+			reloadStored,
 			refreshText() { renderList(); if (current) paintDetail(); },
 		};
 	}
