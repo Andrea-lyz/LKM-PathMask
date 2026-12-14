@@ -34,6 +34,10 @@ MOD_APP_PROFILES_CONFIG="$MODDIR/app_profiles.conf"
 
 CONFIG_PATH="$PERSIST_DIR/target_path.conf"
 HIDE_DIRENTS_CONFIG="$PERSIST_DIR/hide_dirents.conf"
+GLOBAL_CONFIG_PATH="$PERSIST_DIR/global_target_path.conf"
+GLOBAL_HIDE_DIRENTS_CONFIG="$PERSIST_DIR/global_hide_dirents.conf"
+ALLOW_CONFIG_PATH="$PERSIST_DIR/allow_target_path.conf"
+ALLOW_HIDE_DIRENTS_CONFIG="$PERSIST_DIR/allow_hide_dirents.conf"
 SCOPE_MODE_CONFIG="$PERSIST_DIR/scope_mode.conf"
 DENY_UIDS_CONFIG="$PERSIST_DIR/deny_uids.conf"
 DENY_PACKAGES_CONFIG="$PERSIST_DIR/deny_packages.conf"
@@ -48,13 +52,7 @@ AUTO_SCENE_DEBUGFS_CONFIG="$PERSIST_DIR/auto_scene_debugfs.conf"
 PROC_GUARD_CONFIG="$PERSIST_DIR/procguard.conf"
 APP_PROFILES_CONFIG="$PERSIST_DIR/app_profiles.conf"
 RULE_MODE_CONFIG="$PERSIST_DIR/rule_mode.conf"
-# Fingerprints of the inputs each mode migration last carried over, so a
-# repeated switch neither duplicates entries nor revives ones removed since.
-LEGACY_DENY_MIGRATION_MARK="$PERSIST_DIR/.migrated-legacy-deny"
-PROFILE_PATHS_MIGRATION_MARK="$PERSIST_DIR/.migrated-profile-paths"
-# Paths each direction moved, so the other direction never moves them back.
-LEGACY_DENY_MIGRATED_PATHS="$LEGACY_DENY_MIGRATION_MARK.paths"
-PROFILE_PATHS_CARRIED_PATHS="$PROFILE_PATHS_MIGRATION_MARK.paths"
+MIGRATION_REPORT_PATH="$PERSIST_DIR/v2_migration_report"
 RELOAD_LOCK_DIR="$PERSIST_DIR/.profile-apply-lock"
 SCENE_DEBUGFS_PATHS_PATH="$PERSIST_DIR/scene_debugfs_paths"
 SCENE_DEBUGFS_STATE_PATH="$PERSIST_DIR/scene_debugfs_state"
@@ -329,6 +327,10 @@ init_persistent_config() {
 		log_i "could not create $PERSIST_DIR, using module config"
 		CONFIG_PATH="$MOD_CONFIG_PATH"
 		HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
+		GLOBAL_CONFIG_PATH="$MOD_CONFIG_PATH"
+		GLOBAL_HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
+		ALLOW_CONFIG_PATH="$MOD_CONFIG_PATH"
+		ALLOW_HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
 		SCOPE_MODE_CONFIG="$MOD_SCOPE_MODE_CONFIG"
 		DENY_UIDS_CONFIG="$MOD_DENY_UIDS_CONFIG"
 		DENY_PACKAGES_CONFIG="$MOD_DENY_PACKAGES_CONFIG"
@@ -346,43 +348,51 @@ init_persistent_config() {
 	fi
 
 	chmod 0700 "$PERSIST_DIR" 2>/dev/null || true
+	IS_FRESH_INSTALL=0
+	if [ ! -e "$RULE_MODE_CONFIG" ] && [ ! -e "$SCOPE_MODE_CONFIG" ] && [ ! -e "$CONFIG_PATH" ] &&
+	   [ ! -e "$GLOBAL_CONFIG_PATH" ] && [ ! -e "$ALLOW_CONFIG_PATH" ] &&
+	   [ ! -e "$DENY_PACKAGES_CONFIG" ] && [ ! -e "$DENY_UIDS_CONFIG" ] &&
+	   [ ! -e "$ALLOW_PACKAGES_CONFIG" ] && [ ! -e "$ALLOW_UIDS_CONFIG" ] &&
+	   [ ! -e "$APP_PROFILES_CONFIG" ]; then
+		IS_FRESH_INSTALL=1
+	fi
 	migrate_legacy_wait_seconds
 	migrate_allow_scope_split
 
 	HAD_SYSCALL_HOOKS_CONFIG=0
 	[ -f "$SYSCALL_HOOKS_CONFIG" ] && HAD_SYSCALL_HOOKS_CONFIG=1
 
-	# Upgrade-path migrations: if the user is still running the
-	# verbatim default from a previous release (we recognise it by
-	# its exact byte content via sha1sum), refresh that file from
-	# the current template. Customised configs are never touched.
-	#
-	# target_path.conf hash list, from oldest to newest:
-	#   - 6d0cc6.../c4a3da... : v2.2.0 - v2.2.7 default
-	#       (3 lines: scene-daemon / scene / SoterService)
-	#   - 14532d.../038f2e... : v2.2.8 - v2.2.9 default
-	#       (4 lines with `any:scene:` group)
-	# deny_packages.conf:
-	#   - 7ad1d9.../8b2b84... : v2.2.0 - v2.2.7 default
-	#       (3 packages, no holmes)
-	#   - b062c1.../27f6e8... : v2.2.8 - v2.2.9 default
-	#       (4 packages, with holmes)
-	# Each hash has both with-trailing-newline and without variants
-	# to cover the slight format drift between releases.
-	migrate_known_default \
-		"$CONFIG_PATH" \
-		"$MOD_CONFIG_PATH" \
-		"6d0cc64350e72f06456c80db047088531f5dc757,c4a3dabda772d3f3a4587f3a823beb1273eb6bce,14532d2af9980c1bae7a7462e27d9bdeededc82b,038f2eddd3228e34cc9173db41300647fdbce245"
-	migrate_known_default \
-		"$DENY_PACKAGES_CONFIG" \
-		"$MOD_DENY_PACKAGES_CONFIG" \
-		"7ad1d966a10590d44d8a1eb76176009f8e4a184d,8b2b84a4ffcb85e3cfca84079dd5468defd3e173,b062c10729966081b41d0e68f1dca051a0f0a522,27f6e8114e83d0d25134aa83d760da1944b3b884"
+	# Upgrade-path migration for earlier V2 dev builds that already had
+	# rule_mode.conf (global/allow) before global_* and allow_* path files were
+	# split apart. Copy legacy target_path/hide_dirents into that active mode's
+	# own files once and remove obsolete cross-mode migration marks.
+	if [ -f "$RULE_MODE_CONFIG" ] && [ ! -L "$RULE_MODE_CONFIG" ]; then
+		EXISTING_MODE="$(head -n 1 "$RULE_MODE_CONFIG" 2>/dev/null | tr -d '\r ' || true)"
+		case "$EXISTING_MODE" in
+			global)
+				[ -e "$GLOBAL_CONFIG_PATH" ] || [ ! -f "$CONFIG_PATH" ] || {
+					cp "$CONFIG_PATH" "$GLOBAL_CONFIG_PATH.tmp" && chmod 0600 "$GLOBAL_CONFIG_PATH.tmp" &&
+						mv -f "$GLOBAL_CONFIG_PATH.tmp" "$GLOBAL_CONFIG_PATH"
+				}
+				[ -e "$GLOBAL_HIDE_DIRENTS_CONFIG" ] || [ ! -f "$HIDE_DIRENTS_CONFIG" ] || {
+					cp "$HIDE_DIRENTS_CONFIG" "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" && chmod 0600 "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" &&
+						mv -f "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" "$GLOBAL_HIDE_DIRENTS_CONFIG"
+				}
+				;;
+			allow)
+				[ -e "$ALLOW_CONFIG_PATH" ] || [ ! -f "$CONFIG_PATH" ] || {
+					cp "$CONFIG_PATH" "$ALLOW_CONFIG_PATH.tmp" && chmod 0600 "$ALLOW_CONFIG_PATH.tmp" &&
+						mv -f "$ALLOW_CONFIG_PATH.tmp" "$ALLOW_CONFIG_PATH"
+				}
+				[ -e "$ALLOW_HIDE_DIRENTS_CONFIG" ] || [ ! -f "$HIDE_DIRENTS_CONFIG" ] || {
+					cp "$HIDE_DIRENTS_CONFIG" "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" && chmod 0600 "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" &&
+						mv -f "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" "$ALLOW_HIDE_DIRENTS_CONFIG"
+				}
+				;;
+		esac
+		rm -f "$PERSIST_DIR"/.migrated-* 2>/dev/null || true
+	fi
 
-	seed_config_file "$CONFIG_PATH" "$MOD_CONFIG_PATH" ""
-	seed_config_file "$HIDE_DIRENTS_CONFIG" "$MOD_HIDE_DIRENTS_CONFIG" "1"
-	seed_config_file "$SCOPE_MODE_CONFIG" "$MOD_SCOPE_MODE_CONFIG" "deny"
-	seed_config_file "$DENY_UIDS_CONFIG" "$MOD_DENY_UIDS_CONFIG" ""
-	seed_config_file "$DENY_PACKAGES_CONFIG" "$MOD_DENY_PACKAGES_CONFIG" ""
 	seed_config_file "$ALLOW_UIDS_CONFIG" "$MOD_ALLOW_UIDS_CONFIG" ""
 	seed_config_file "$ALLOW_PACKAGES_CONFIG" "$MOD_ALLOW_PACKAGES_CONFIG" ""
 	seed_config_file "$ALLOW_SYSTEM_UIDS_CONFIG" "$MOD_ALLOW_SYSTEM_UIDS_CONFIG" "0
@@ -398,6 +408,19 @@ init_persistent_config() {
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
 	if [ -z "${PATHMASK_PROFILE_REQUEST:-}" ]; then
 		seed_config_file "$APP_PROFILES_CONFIG" "$MOD_APP_PROFILES_CONFIG" ""
+	fi
+	# Fresh installs start directly in V2 per-app blacklist mode with an empty
+	# app list and empty independent global/allow configs.
+	if [ "$IS_FRESH_INSTALL" = "1" ] && [ -z "$RULE_MODE_REQUEST" ]; then
+		for EMPTY_CONF in "$GLOBAL_CONFIG_PATH" "$ALLOW_CONFIG_PATH"; do
+			: > "$EMPTY_CONF.tmp" && chmod 0600 "$EMPTY_CONF.tmp" && mv -f "$EMPTY_CONF.tmp" "$EMPTY_CONF"
+		done
+		for HIDE_CONF in "$GLOBAL_HIDE_DIRENTS_CONFIG" "$ALLOW_HIDE_DIRENTS_CONFIG"; do
+			printf '1\n' > "$HIDE_CONF.tmp" && chmod 0600 "$HIDE_CONF.tmp" && mv -f "$HIDE_CONF.tmp" "$HIDE_CONF"
+		done
+		printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+			mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG"
+		log_i "fresh install initialized to rule_mode=deny (empty per-app list)"
 	fi
 
 	# Existing installs from v2.2.8 - v2.3.1 shipped enable_syscall_hooks=0
@@ -1335,124 +1358,182 @@ if [ "${1:-}" = "--check-app-profiles" ]; then
 	if [ "$#" -eq 2 ] && profile_compile "$2" 1; then
 		exit 0
 	fi
+	if [ "$#" -eq 3 ] && [ "$2" = "--no-path-check" ] && profile_compile "$3" 0; then
+		exit 0
+	fi
 	printf 'app profiles: %s\n' "${APP_PROFILE_ERROR:-invalid arguments}" >&2
 	exit 1
 fi
 
-# Mode migration workspaces share the staged-profile prefix so a deny trial
-# can load the migrated table through PATHMASK_APP_PROFILES_STAGE.
-migration_workspace_ok() {
-	case "$1" in
-		"$PERSIST_DIR"/.profile-write.*) ;;
-		*) return 1 ;;
-	esac
-	case "${1#"$PERSIST_DIR"/.profile-write.}" in
-		''|*/*|.|..) return 1 ;;
-	esac
-	[ -d "$1" ] && [ ! -L "$1" ]
-}
+# Wait until at least one literal path in the legacy target_path.conf exists
+# (or the shared deadline expires) before running the one-time v2.8.x upgrade
+# migration. Returns immediately if no literal path is configured or at least
+# one already exists, avoiding burning the full wait budget on missing defaults.
+wait_for_any_legacy_literal_target() {
+	END="$1"
+	[ -f "$CONFIG_PATH" ] || return 0
+	LEGACY_LITERALS=$(LC_ALL=C awk '
+		{ sub(/\r$/, "") }
+		/^[ \t]*$/ || /^#/ { next }
+		{
+			line = $0
+			sub(/^any:[^:]*:/, "", line)
+			parent = 0
+			if (line ~ /^dir:/) { parent = 1; line = substr(line, 5) }
+			if (line ~ /[*?[]/) next
+			if (parent) { sub(/\/[^\/]*$/, "", line); if (line == "") line = "/" }
+			if (line !~ /^\// || line ~ /^\/+$/ || line ~ /[,;[:cntrl:]]/ || line ~ / $/ || length(line) > 255) next
+			if (!seen[line]++) print line
+		}
+	' "$CONFIG_PATH")
+	[ -n "$LEGACY_LITERALS" ] || return 0
 
-legacy_deny_fingerprint() {
-	pm_config_fingerprint "$DENY_PACKAGES_CONFIG" "$DENY_UIDS_CONFIG" "$CONFIG_PATH" "$HIDE_DIRENTS_CONFIG"
-}
-
-profile_paths_fingerprint() {
-	pm_config_fingerprint "$APP_PROFILES_CONFIG"
-}
-
-read_migration_mark() {
-	if [ -f "$1" ] && [ ! -L "$1" ]; then
-		head -n 1 "$1" | tr -d '\r'
-	fi
-}
-
-write_migration_mark() {
-	printf '%s\n' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"
-}
-
-# Add the paths listed in $2 to the path list $1 (kept sorted and unique).
-append_migrated_paths() {
-	[ -s "$2" ] || return 0
-	{
-		if [ -f "$1" ] && [ ! -L "$1" ]; then cat "$1"; fi
-		cat "$2"
-	} | LC_ALL=C sort -u > "$1.tmp" && mv -f "$1.tmp" "$1"
-}
-
-# Prepare the candidates a mode trial loads: $2/candidate (deny) or
-# $2/targets (global/allow, only when a path is added). Live files are not
-# touched; the WebUI replaces them only after the trial is acknowledged.
-prepare_rule_mode_migration() {
-	MIGRATION_MODE="$1"
-	MIGRATION_WORK="$2"
-	APP_PROFILE_ERROR="cannot fingerprint the configuration"
-	MIGRATION_LEGACY_FP=$(legacy_deny_fingerprint) && [ "${#MIGRATION_LEGACY_FP}" -eq 64 ] || return 1
-	MIGRATION_PROFILES_FP=$(profile_paths_fingerprint) && [ "${#MIGRATION_PROFILES_FP}" -eq 64 ] || return 1
-	printf '%s\n%s\n' "$MIGRATION_LEGACY_FP" "$MIGRATION_PROFILES_FP" > "$MIGRATION_WORK/fingerprints" || return 1
-	case "$MIGRATION_MODE" in
-		deny)
-			if [ "$(read_migration_mark "$LEGACY_DENY_MIGRATION_MARK")" = "$MIGRATION_LEGACY_FP" ]; then
-				# Already carried over: only restage the current table.
-				pm_migration_report unchanged
-				pm_migrate_legacy_deny "$APP_PROFILES_CONFIG" "$MIGRATION_WORK/none" \
-					"$MIGRATION_WORK/none" "$MIGRATION_WORK/none" "$HIDE_DIRENTS_CONFIG" "$MIGRATION_WORK"
-			else
-				pm_migrate_legacy_deny "$APP_PROFILES_CONFIG" "$CONFIG_PATH" "$DENY_PACKAGES_CONFIG" \
-					"$DENY_UIDS_CONFIG" "$HIDE_DIRENTS_CONFIG" "$MIGRATION_WORK" "$PROFILE_PATHS_CARRIED_PATHS"
-			fi
-			;;
-		global|allow)
-			if [ "$(read_migration_mark "$PROFILE_PATHS_MIGRATION_MARK")" = "$MIGRATION_PROFILES_FP" ]; then
-				pm_migration_report unchanged
+	while :; do
+		OLD_IFS="$IFS"
+		IFS="
+"
+		for LEG_PATH in $LEGACY_LITERALS; do
+			IFS="$OLD_IFS"
+			if [ -e "$LEG_PATH" ]; then
 				return 0
 			fi
-			pm_carry_profile_paths "$APP_PROFILES_CONFIG" "$CONFIG_PATH" "$MIGRATION_WORK" "$LEGACY_DENY_MIGRATED_PATHS"
-			;;
-		*) return 1 ;;
-	esac
+			IFS="
+"
+		done
+		IFS="$OLD_IFS"
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		[ "$NOW" -ge "$END" ] && break
+		sleep 1
+	done
+	return 0
 }
 
-# Called after the acknowledged trial replaced the live files. A migration in
-# one direction must not make the other direction re-broadcast its result,
-# so an up-to-date opposite mark is advanced to the new file contents.
-record_rule_mode_migration() {
-	{ read -r MIGRATION_LEGACY_BEFORE && read -r MIGRATION_PROFILES_BEFORE; } < "$2/fingerprints" || return 1
-	MIGRATION_LEGACY_FP=$(legacy_deny_fingerprint) || return 1
-	MIGRATION_PROFILES_FP=$(profile_paths_fingerprint) || return 1
-	case "$1" in
-		deny)
-			write_migration_mark "$LEGACY_DENY_MIGRATION_MARK" "$MIGRATION_LEGACY_FP" || return 1
-			append_migrated_paths "$LEGACY_DENY_MIGRATED_PATHS" "$2/paths" || return 1
-			if [ "$(read_migration_mark "$PROFILE_PATHS_MIGRATION_MARK")" = "$MIGRATION_PROFILES_BEFORE" ]; then
-				write_migration_mark "$PROFILE_PATHS_MIGRATION_MARK" "$MIGRATION_PROFILES_FP" || return 1
-			fi
-			;;
-		global|allow)
-			write_migration_mark "$PROFILE_PATHS_MIGRATION_MARK" "$MIGRATION_PROFILES_FP" || return 1
-			append_migrated_paths "$PROFILE_PATHS_CARRIED_PATHS" "$2/added" || return 1
-			if [ "$(read_migration_mark "$LEGACY_DENY_MIGRATION_MARK")" = "$MIGRATION_LEGACY_BEFORE" ]; then
-				write_migration_mark "$LEGACY_DENY_MIGRATION_MARK" "$MIGRATION_LEGACY_FP" || return 1
-			fi
-			;;
-		*) return 1 ;;
-	esac
-}
-
-if [ "${1:-}" = "--migrate-rule-mode" ] || [ "${1:-}" = "--record-rule-mode-migration" ]; then
-	if [ "$#" -ne 3 ] || ! migration_workspace_ok "$3"; then
-		printf 'migration: invalid arguments\n' >&2
-		exit 2
+# Copy a legacy config file into its mode-specific destination if missing,
+# otherwise initialize an empty / default file with mode 0600.
+copy_legacy_or_init() {
+	DEST="$1"
+	SRC="$2"
+	DEFAULT_BODY="$3"
+	[ -e "$DEST" ] && return 0
+	if [ -n "$SRC" ] && [ -f "$SRC" ] && [ ! -L "$SRC" ]; then
+		cp "$SRC" "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+		return
 	fi
-	if [ "$1" = "--migrate-rule-mode" ]; then
-		if prepare_rule_mode_migration "$2" "$3"; then
-			exit 0
+	if [ -n "$DEFAULT_BODY" ]; then
+		printf '%s\n' "$DEFAULT_BODY" > "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+	else
+		: > "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+	fi
+}
+
+# One-time upgrade migration from v2.8.x (no rule_mode.conf) to decoupled V2 modes:
+# - global: copy legacy target_path/hide_dirents into global_*, leave allow_* and app_profiles untouched.
+# - allow: copy legacy target_path/hide_dirents into allow_*, keep allow_*.conf, leave global_* and app_profiles untouched.
+# - deny: expand literal target_path.conf entries into per-app app_profiles.conf for every
+#   resolvable app in deny_packages.conf / deny_uids.conf, write a report for WebUI, and
+#   record rule_mode.conf=deny. Legacy files are kept on disk as read-only backup.
+auto_migrate_v2_on_boot() {
+	END="$1"
+	LEGACY_SCOPE="deny"
+	if [ -f "$SCOPE_MODE_CONFIG" ]; then
+		LEGACY_SCOPE="$(head -n 1 "$SCOPE_MODE_CONFIG" | tr -d '\r ')"
+	fi
+	case "$LEGACY_SCOPE" in
+		global)
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+			RULE_MODE="global"
+			log_i "upgraded legacy scope_mode=global to decoupled global_* configs"
+			return 0
+			;;
+		allow)
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			printf 'allow\n' > "$RULE_MODE_CONFIG.tmp" &&
+				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+			RULE_MODE="allow"
+			log_i "upgraded legacy scope_mode=allow to decoupled allow_* configs"
+			return 0
+			;;
+		deny|'')
+			LEGACY_SCOPE="deny"
+			;;
+		*)
+			# Mirror v2.8.x fallback for unsupported scope_mode values.
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+				chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+				mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+			RULE_MODE="global"
+			log_i "upgraded unsupported legacy scope_mode=$LEGACY_SCOPE to rule_mode=global"
+			return 0
+			;;
+	esac
+
+	write_boot_state "waiting-packages" "v2 upgrade migration" "$END"
+	PM_READY=0
+	while :; do
+		if pm_inventory_for_user 0 | grep -q 'package:'; then
+			PM_READY=1
+			break
 		fi
-		printf 'migration: %s\n' "${APP_PROFILE_ERROR:-invalid arguments}" >&2
-		exit 1
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		[ "$NOW" -ge "$END" ] && break
+		sleep 1
+	done
+	if [ "$PM_READY" != "1" ]; then
+		log_e "v2 upgrade migration deferred: package manager unavailable before deadline"
+		write_boot_state "failed-upgrade-migration" "package manager unavailable" ""
+		return 1
 	fi
-	record_rule_mode_migration "$2" "$3"
-	exit "$?"
-fi
+
+	wait_for_any_legacy_literal_target "$END"
+
+	MIG_WORK=$(mktemp -d "$PERSIST_DIR/.v2-migrate.XXXXXX") || {
+		log_e "v2 upgrade migration failed: cannot create workspace"
+		write_boot_state "failed-upgrade-migration" "cannot create migration workspace" ""
+		return 1
+	}
+	MIG_OK=0
+	if pm_migrate_legacy_deny "$APP_PROFILES_CONFIG" "$CONFIG_PATH" "$DENY_PACKAGES_CONFIG" \
+		"$DENY_UIDS_CONFIG" "$HIDE_DIRENTS_CONFIG" "$MIG_WORK" > "$MIG_WORK/report" &&
+		pm_parse_app_profiles "$MIG_WORK/candidate" > /dev/null &&
+		chmod 0600 "$MIG_WORK/candidate" &&
+		mv -f "$MIG_WORK/candidate" "$APP_PROFILES_CONFIG"; then
+		if grep -Eq '^PATHMASK_MIGRATION (app-|skip-|uid-app|path )' "$MIG_WORK/report"; then
+			chmod 0600 "$MIG_WORK/report" 2>/dev/null || true
+			mv -f "$MIG_WORK/report" "$MIGRATION_REPORT_PATH" || true
+		fi
+		copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "" "" || true
+		copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || true
+		copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || true
+		copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || true
+		if printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+			mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG"; then
+			MIG_OK=1
+		fi
+	fi
+	rm -rf "$MIG_WORK" 2>/dev/null || true
+	if [ "$MIG_OK" != "1" ]; then
+		log_e "v2 upgrade migration failed: ${APP_PROFILE_ERROR:-unexpected error}"
+		write_boot_state "failed-upgrade-migration" "${APP_PROFILE_ERROR:-migration failed}" ""
+		return 1
+	fi
+	RULE_MODE="deny"
+	log_i "auto-migrated legacy v2.8.x blacklist to app_profiles.conf (rule_mode=deny)"
+	return 0
+}
 
 init_persistent_config
 
@@ -1508,7 +1589,40 @@ if should_skip_after_load_failures; then
 	exit 0
 fi
 
-# With no explicit selection, upgrades retain their existing behavior.
+# Read wait_seconds and perform the boot settle delay before any one-time
+# upgrade migration so package services and boot-created paths have time to come up.
+if [ -f "$WAIT_SECONDS_CONFIG" ]; then
+	WAIT_SECONDS="$(head -n 1 "$WAIT_SECONDS_CONFIG" | tr -d '\r ')"
+fi
+if [ -n "${PATHMASK_WAIT_SECONDS:-}" ]; then
+	WAIT_SECONDS="$PATHMASK_WAIT_SECONDS"
+fi
+case "$WAIT_SECONDS" in
+	''|*[!0-9]*)
+		WAIT_SECONDS=60
+		;;
+esac
+
+if [ ! -f "$KO_PATH" ]; then
+	log_e "missing module: $KO_PATH"
+	record_load_failure "missing module: $KO_PATH"
+	write_boot_state "failed-missing-ko" "$KO_PATH" ""
+	exit 1
+fi
+
+# A normal boot keeps the conservative 10-second settle delay. WebUI and the
+# detached Scene late watcher run after Android is already up, so they override
+# this to zero instead of paying the same boot-only delay on every reload.
+INITIAL_DELAY_SECONDS="${PATHMASK_INITIAL_DELAY_SECONDS:-10}"
+case "$INITIAL_DELAY_SECONDS" in
+	''|*[!0-9]*) INITIAL_DELAY_SECONDS=10 ;;
+esac
+if [ "$INITIAL_DELAY_SECONDS" -gt 0 ]; then
+	sleep "$INITIAL_DELAY_SECONDS"
+fi
+
+WAIT_DEADLINE=$(( $(date +%s 2>/dev/null || echo 0) + WAIT_SECONDS ))
+
 if [ -n "$RULE_MODE_REQUEST" ]; then
 	RULE_MODE="$RULE_MODE_REQUEST"
 elif [ -e "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ]; then
@@ -1517,9 +1631,12 @@ elif [ -e "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ]; then
 		write_boot_state "failed-rule-mode" "cannot read selected rule mode" ""
 		exit 1
 	fi
+else
+	# Upgrade from v2.8.x without rule_mode.conf: automatically migrate once.
+	auto_migrate_v2_on_boot "$WAIT_DEADLINE" || exit 1
 fi
 case "$RULE_MODE" in
-	''|global|deny|allow) ;;
+	global|deny|allow) ;;
 	*) RULE_MODE=""; write_boot_state "failed-rule-mode" "invalid rule mode" ""; exit 1 ;;
 esac
 if [ -n "$PROFILE_REQUEST" ] && { [ "$RULE_MODE" = global ] || [ "$RULE_MODE" = allow ]; }; then
@@ -1546,22 +1663,20 @@ else
 	write_scene_debugfs_state "disabled" "0" ""
 fi
 
-# A shared-path mode trial may load a migrated candidate instead of the saved
-# list; the WebUI replaces target_path.conf only after acknowledgment.
-TARGET_SOURCE="$CONFIG_PATH"
-if [ -n "${PATHMASK_TARGET_PATHS_STAGE:-}" ]; then
-	if [ "$RULE_MODE_REQUEST" != global ] && [ "$RULE_MODE_REQUEST" != allow ]; then
-		exit 2
-	fi
-	case "$PATHMASK_TARGET_PATHS_STAGE" in
-		"$PERSIST_DIR"/.profile-write.*/targets) ;;
-		*) exit 2 ;;
-	esac
-	migration_workspace_ok "${PATHMASK_TARGET_PATHS_STAGE%/targets}" || exit 2
-	[ -f "$PATHMASK_TARGET_PATHS_STAGE" ] && [ ! -L "$PATHMASK_TARGET_PATHS_STAGE" ] || exit 2
-	TARGET_SOURCE="$PATHMASK_TARGET_PATHS_STAGE"
-fi
-if [ "$RULE_MODE" != deny ] && [ -f "$TARGET_SOURCE" ]; then
+# Each rule mode owns its own independent path and hide_dirents files.
+TARGET_SOURCE=""
+HIDE_SOURCE=""
+case "$RULE_MODE" in
+	global)
+		TARGET_SOURCE="$GLOBAL_CONFIG_PATH"
+		HIDE_SOURCE="$GLOBAL_HIDE_DIRENTS_CONFIG"
+		;;
+	allow)
+		TARGET_SOURCE="$ALLOW_CONFIG_PATH"
+		HIDE_SOURCE="$ALLOW_HIDE_DIRENTS_CONFIG"
+		;;
+esac
+if [ -n "$TARGET_SOURCE" ] && [ -f "$TARGET_SOURCE" ]; then
 	while IFS= read -r CONFIG_LINE || [ -n "$CONFIG_LINE" ]; do
 		CONFIG_LINE="$(printf '%s' "$CONFIG_LINE" | tr -d '\r')"
 		case "$CONFIG_LINE" in
@@ -1576,20 +1691,11 @@ if [ "$RULE_MODE" != deny ] && [ -f "$TARGET_SOURCE" ]; then
 	rebuild_target_paths
 fi
 
-if [ -f "$HIDE_DIRENTS_CONFIG" ]; then
-	HIDE_DIRENTS="$(head -n 1 "$HIDE_DIRENTS_CONFIG" | tr -d '\r')"
+if [ -n "$HIDE_SOURCE" ] && [ -f "$HIDE_SOURCE" ]; then
+	HIDE_DIRENTS="$(head -n 1 "$HIDE_SOURCE" | tr -d '\r')"
 fi
 
-if [ -f "$SCOPE_MODE_CONFIG" ]; then
-	SCOPE_MODE="$(head -n 1 "$SCOPE_MODE_CONFIG" | tr -d '\r ')"
-fi
-if [ -n "$RULE_MODE" ]; then
-	SCOPE_MODE="$RULE_MODE"
-fi
-
-if [ -f "$WAIT_SECONDS_CONFIG" ]; then
-	WAIT_SECONDS="$(head -n 1 "$WAIT_SECONDS_CONFIG" | tr -d '\r ')"
-fi
+SCOPE_MODE="$RULE_MODE"
 
 if [ -f "$ENABLE_SYSCALL_HOOKS_CONFIG" ]; then
 	ENABLE_SYSCALL_HOOKS="$(head -n 1 "$ENABLE_SYSCALL_HOOKS_CONFIG" | tr -d '\r ')"
@@ -1630,25 +1736,6 @@ if [ -f "$SYSCALL_HOOKS_CONFIG" ]; then
 	done < "$SYSCALL_HOOKS_CONFIG"
 fi
 
-if [ -n "${PATHMASK_WAIT_SECONDS:-}" ]; then
-	WAIT_SECONDS="$PATHMASK_WAIT_SECONDS"
-fi
-
-case "$WAIT_SECONDS" in
-	''|*[!0-9]*)
-		WAIT_SECONDS=60
-		;;
-esac
-
-case "$SCOPE_MODE" in
-	deny|allow|global)
-		;;
-	*)
-		log_i "unsupported scope_mode=$SCOPE_MODE, fallback to global"
-		SCOPE_MODE=global
-		;;
-esac
-
 case "$HIDE_DIRENTS" in
 	0|false|False|no|No)
 		HIDE_DIRENTS=0
@@ -1683,24 +1770,6 @@ elif [ -z "$SYSCALL_HOOKS" ]; then
 	SYSCALL_HOOKS="all"
 fi
 
-if [ ! -f "$KO_PATH" ]; then
-	log_e "missing module: $KO_PATH"
-	record_load_failure "missing module: $KO_PATH"
-	write_boot_state "failed-missing-ko" "$KO_PATH" ""
-	exit 1
-fi
-
-# A normal boot keeps the conservative 10-second settle delay. WebUI and the
-# detached Scene late watcher run after Android is already up, so they override
-# this to zero instead of paying the same boot-only delay on every reload.
-INITIAL_DELAY_SECONDS="${PATHMASK_INITIAL_DELAY_SECONDS:-10}"
-case "$INITIAL_DELAY_SECONDS" in
-	''|*[!0-9]*) INITIAL_DELAY_SECONDS=10 ;;
-esac
-if [ "$INITIAL_DELAY_SECONDS" -gt 0 ]; then
-	sleep "$INITIAL_DELAY_SECONDS"
-fi
-
 PROFILE_SOURCE="$APP_PROFILES_CONFIG"
 if [ -n "$PROFILE_REQUEST" ]; then
 	case "$PROFILE_REQUEST" in
@@ -1713,7 +1782,7 @@ if [ -n "$PROFILE_REQUEST" ]; then
 	esac
 fi
 # Shared-path modes never read the dormant app profile file.
-if [ -z "$RULE_MODE" ] || [ "$RULE_MODE" = deny ]; then
+if [ "$RULE_MODE" = deny ]; then
 	if ! profile_compile "$PROFILE_SOURCE" 0; then
 		PROFILE_FAILURE="$APP_PROFILE_ERROR"
 		profile_fail
@@ -1729,31 +1798,21 @@ if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_
 	skip_without_targets "skipped-empty-targets" "no path configured"
 fi
 
-WAIT_DEADLINE=$(( $(date +%s 2>/dev/null || echo 0) + WAIT_SECONDS ))
-
 if [ "$RULE_MODE" != deny ] && ! wait_for_targets "$WAIT_DEADLINE"; then
-	if [ "$PROFILE_MODE" = "0" ]; then
-		log_i "no configured targets exist, skip loading"
-		start_scene_debugfs_watcher "0"
-		skip_without_targets "skipped-targets-missing" "$TARGET_PATHS"
-	fi
-	log_i "no legacy targets; continuing for per-app rules only"
+	log_i "no configured targets exist, skip loading"
+	start_scene_debugfs_watcher "0"
+	skip_without_targets "skipped-targets-missing" "$TARGET_PATHS"
 fi
 
 if [ "$RULE_MODE" = deny ]; then
-	# Only per-app profiles participate in the selected blacklist.
+	# Only per-app profiles participate in blacklist mode.
 	DENY_UIDS=""
-elif [ "$SCOPE_MODE" = "deny" ] || [ "$SCOPE_MODE" = "allow" ]; then
+elif [ "$SCOPE_MODE" = "allow" ]; then
 	wait_for_scope_packages "$WAIT_DEADLINE"
 	if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS"; then
-		log_i "legacy $SCOPE_MODE has no resolved UIDs; legacy paths disabled"
-		if [ "$PROFILE_MODE" = "0" ]; then
-			skip_without_targets "skipped-no-uids" "$SCOPE_MODE mode without resolved UIDs"
-		fi
+		log_i "$SCOPE_MODE has no resolved UIDs; skip loading"
+		skip_without_targets "skipped-no-uids" "$SCOPE_MODE mode without resolved UIDs"
 	fi
-elif [ -z "$RULE_MODE" ]; then
-	read_deny_uid_config
-	read_deny_package_config 0
 fi
 
 if grep -q '^pathmask ' /proc/modules 2>/dev/null; then

@@ -156,23 +156,10 @@ pm_apply_app_profiles() {
 	APP_PROFILE_ERROR=""
 }
 
-# Rule mode migration. These helpers only read the live configuration and
-# write candidates into a private workspace; replacing live files is left to
-# the caller's acknowledged transaction. Report lines are machine readable.
+# One-time v2.8.x legacy blacklist upgrade migration. Writes candidates into a
+# private workspace; report lines are machine readable.
 pm_migration_report() {
 	printf 'PATHMASK_MIGRATION %s\n' "$*"
-}
-
-# A missing file fingerprints differently from an empty one.
-pm_config_fingerprint() {
-	for PM_FP_FILE in "$@"; do
-		if [ -f "$PM_FP_FILE" ]; then
-			printf '+%s\n' "$(($(wc -c < "$PM_FP_FILE")))"
-			cat "$PM_FP_FILE"
-		else
-			printf '%s\n' '-'
-		fi
-	done | sha256sum | cut -d ' ' -f 1
 }
 
 pm_valid_package_name() {
@@ -279,7 +266,9 @@ pm_migrate_legacy_deny() {
 		done < "$PM_MIG_WORK/uids"
 	fi
 	APP_PROFILE_ERROR="cannot prepare the migration workspace"
-	LC_ALL=C sort -u "$PM_MIG_WORK/apps" > "$PM_MIG_WORK/apps.sorted" || return 1
+	# Preserve configured package/UID order so capping at APP_PROFILE_MAX_PATHS
+	# keeps earlier entries enabled and preserves overflow apps as disabled.
+	LC_ALL=C awk '!seen[$0]++' "$PM_MIG_WORK/apps" > "$PM_MIG_WORK/apps.sorted" || return 1
 
 	# Only literal shared paths carry over. Glob lines (Scene's randomized
 	# /dev/<hash> mount) resolve differently on every boot and per-app rules
@@ -328,14 +317,18 @@ pm_migrate_legacy_deny() {
 	LC_ALL=C awk -v filter="$PM_MIG_FILTER" -v max_paths="$APP_PROFILE_MAX_PATHS" \
 		-v apps_file="$PM_MIG_WORK/apps.sorted" -v paths_file="$PM_MIG_WORK/paths" \
 		-v report="$PM_MIG_WORK/merge-report" '
-		function flush(k,    i) {
+		function flush(k,    i, p) {
 			if (k == "" || !(k in target)) return
 			for (i = 1; i <= np; i++) {
-				if ((k, path[i]) in have) continue
-				have[k, path[i]] = 1
-				print "path " path[i]
+				p = path[i]
+				if ((k, p) in have) continue
+				if (count[k] >= max_paths) break
+				if (enabled[k] == "1" && active >= max_paths) break
+				have[k, p] = 1
+				print "path " p
 				added[k]++
 				count[k]++
+				if (enabled[k] == "1") active++
 			}
 		}
 		BEGIN {
@@ -346,6 +339,19 @@ pm_migrate_legacy_deny() {
 				target[k] = 1; order[++na] = k; user[k] = f[1]; pkg[k] = f[2]
 			}
 			while ((getline line < paths_file) > 0) path[++np] = line
+			if (np > max_paths) np = max_paths
+		}
+		# Pass 1: count existing enabled paths so Pass 2 never exceeds max_paths.
+		NR == FNR {
+			sub(/\r$/, "")
+			if (/^app /) {
+				p1_key = $2 ":" $3
+				p1_en = $4
+				p1_profiles++
+			} else if (/^path / && p1_en == "1") {
+				active++
+			}
+			next
 		}
 		{ sub(/\r$/, "") }
 		/^app / {
@@ -360,29 +366,38 @@ pm_migrate_legacy_deny() {
 		{ print }
 		END {
 			flush(key)
+			profile_count = p1_profiles + 0
 			for (i = 1; i <= na; i++) {
 				k = order[i]
 				if (k in exists) {
 					print (enabled[k] == "1" ? "app-merged " : "app-disabled ") user[k] " " pkg[k] " " added[k] + 0 > report
 				} else if (np) {
-					print "app " user[k] " " pkg[k] " 1 " filter
-					for (j = 1; j <= np; j++) print "path " path[j]
-					exists[k] = 1; enabled[k] = "1"; count[k] = np
-					print "app-new " user[k] " " pkg[k] " " np > report
+					if (profile_count >= 1024) {
+						print "app-capped " user[k] " " pkg[k] " " np > report
+						continue
+					}
+					profile_count++
+					if (active + np <= max_paths) {
+						print "app " user[k] " " pkg[k] " 1 " filter
+						for (j = 1; j <= np; j++) print "path " path[j]
+						exists[k] = 1; enabled[k] = "1"; count[k] = np; active += np
+						print "app-new " user[k] " " pkg[k] " " np > report
+					} else {
+						# Preserve overflow apps as disabled so boot stays within the
+						# kernel active-path limit without losing any migrated rules.
+						print "app " user[k] " " pkg[k] " 0 " filter
+						for (j = 1; j <= np; j++) print "path " path[j]
+						exists[k] = 1; enabled[k] = "0"; count[k] = np
+						print "app-capped " user[k] " " pkg[k] " " np > report
+					}
 				} else {
 					print "app-nopath " user[k] " " pkg[k] > report
 				}
 			}
-			for (k in exists) if (enabled[k] == "1") active += count[k]
 			print "active " active + 0 > report
 			close(report)
-			if (active > max_paths) exit 3
 		}
-	' "$PM_MIG_WORK/existing" > "$PM_MIG_WORK/candidate" || PM_MIG_STATUS=$?
-	if [ "$PM_MIG_STATUS" = 3 ]; then
-		APP_PROFILE_ERROR="migrated blacklist exceeds $APP_PROFILE_MAX_PATHS enabled paths"
-		return 1
-	fi
+	' "$PM_MIG_WORK/existing" "$PM_MIG_WORK/existing" > "$PM_MIG_WORK/candidate" || PM_MIG_STATUS=$?
 	[ "$PM_MIG_STATUS" = 0 ] || return 1
 	if [ "$(wc -c < "$PM_MIG_WORK/candidate")" -gt "$APP_PROFILE_MAX_BYTES" ]; then
 		APP_PROFILE_ERROR="migrated blacklist exceeds the configuration size limit"
@@ -391,95 +406,5 @@ pm_migrate_legacy_deny() {
 	while IFS= read -r PM_MIG_LINE; do
 		pm_migration_report "$PM_MIG_LINE"
 	done < "$PM_MIG_WORK/merge-report"
-	APP_PROFILE_ERROR=""
-}
-
-# Per-app profile paths -> shared path list for global/allow modes. Each path
-# of an enabled profile that the shared list lacks is appended once. Profiles
-# are dormant in these modes, so an invalid file is reported, not fatal.
-#   $1 app_profiles.conf  $2 target_path.conf  $3 private workspace
-#   $4 optional list of profile paths that came from the legacy shared list;
-#      they are not put back after being removed from it.
-# Writes $3/targets and $3/added only when a path is added and prints the
-# report.
-pm_carry_profile_paths() {
-	PM_MIG_WORK="$3"
-	APP_PROFILE_ERROR="cannot prepare the migration workspace"
-	{ : > "$PM_MIG_WORK/shared" && : > "$PM_MIG_WORK/requests"; } || return 1
-	if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-		APP_PROFILE_ERROR=""
-		return 0
-	fi
-	if ! { [ -f "$1" ] && [ ! -L "$1" ] && cat "$1" > "$PM_MIG_WORK/existing" &&
-	       pm_parse_app_profiles "$PM_MIG_WORK/existing" > "$PM_MIG_WORK/requests"; }; then
-		pm_migration_report profiles-invalid
-		APP_PROFILE_ERROR=""
-		return 0
-	fi
-	if [ -e "$2" ] || [ -L "$2" ]; then
-		APP_PROFILE_ERROR="unreadable shared path configuration"
-		{ [ -f "$2" ] && [ ! -L "$2" ] && cat "$2" > "$PM_MIG_WORK/shared"; } || return 1
-	fi
-	APP_PROFILE_ERROR="cannot merge per-app paths"
-	PM_MIG_STATUS=0
-	# Limits mirror the kernel's MAX_HIDE_TARGETS and TARGET_PATHS_LEN.
-	LC_ALL=C awk -v report="$PM_MIG_WORK/carry-report" -v added="$PM_MIG_WORK/added" \
-		-v exclude_file="${4:-}" '
-		BEGIN {
-			printf "" > report
-			printf "" > added
-			if (exclude_file != "")
-				while ((getline line < exclude_file) > 0) have[line] = 1
-		}
-		FILENAME == ARGV[1] {
-			line = $0
-			sub(/\r$/, "", line)
-			if (line ~ /^[ \t]*$/ || line ~ /^#/) next
-			lines++
-			bytes += length(line) + 1
-			have[line] = 1
-			sub(/^any:[^:]*:/, "", line)
-			have[line] = 1
-			next
-		}
-		{
-			p = $0
-			sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", p)
-			if (p in have) next
-			have[p] = 1
-			# A glob character would turn a literal per-app path into a pattern.
-			if (p ~ /[*?[]/) { print "skip-pattern " p > report; next }
-			print p > added
-			print "shared-path " p > report
-			lines++
-			bytes += length(p) + 1
-			n++
-		}
-		END {
-			close(report)
-			close(added)
-			if (n && (lines > 64 || bytes > 4095)) exit 3
-			exit n ? 4 : 0
-		}
-	' "$PM_MIG_WORK/shared" "$PM_MIG_WORK/requests" || PM_MIG_STATUS=$?
-	if [ "$PM_MIG_STATUS" = 3 ]; then
-		APP_PROFILE_ERROR="shared path list would exceed the kernel's 64-path limit"
-		return 1
-	fi
-	if [ "$PM_MIG_STATUS" = 4 ]; then
-		APP_PROFILE_ERROR="cannot write the shared path candidate"
-		{
-			cat "$PM_MIG_WORK/shared"
-			if [ -s "$PM_MIG_WORK/shared" ] && [ -n "$(tail -c 1 "$PM_MIG_WORK/shared")" ]; then
-				printf '\n'
-			fi
-			cat "$PM_MIG_WORK/added"
-		} > "$PM_MIG_WORK/targets" || return 1
-	elif [ "$PM_MIG_STATUS" != 0 ]; then
-		return 1
-	fi
-	while IFS= read -r PM_MIG_LINE; do
-		pm_migration_report "$PM_MIG_LINE"
-	done < "$PM_MIG_WORK/carry-report"
 	APP_PROFILE_ERROR=""
 }

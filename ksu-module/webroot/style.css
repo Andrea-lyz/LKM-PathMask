@@ -766,6 +766,8 @@ textarea {
 	inset: auto var(--gutter) calc(var(--actions-h, 0px) + var(--glass-dock-clearance));
 	width: auto;
 	max-width: 32rem;
+	max-height: 40vh;
+	overflow-y: auto;
 	margin-inline: auto;
 	padding: var(--space-3) var(--space-4);
 	border-radius: var(--md-sys-shape-corner-small);

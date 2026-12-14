@@ -66,6 +66,14 @@
 					<strong id="uidCount">0</strong>
 				</div>
 			</section>
+			<section id="migrationNoticePanel" class="panel directoryPanel" hidden>
+				<div class="sectionTitle">
+					<h2 data-i18n>已自动迁移旧版规则</h2>
+					<button id="dismissMigrationBtn" class="textButton" type="button" data-i18n>知道了</button>
+				</div>
+				<p id="migrationNoticeSummary" class="hint"></p>
+				<p id="migrationNoticeDetail" class="hint" hidden></p>
+			</section>
 			<section class="panel directoryPanel">
 				<div class="sectionTitle">
 					<h2 id="scopeTitle" data-i18n>作用范围</h2>
@@ -149,11 +157,6 @@
 		</section>
 
 		<section id="configPanel" class="tabPanel" aria-labelledby="dock-apps" tabindex="-1">
-			<div id="legacyRulesBar" class="directoryBar" hidden>
-				<h1 data-i18n>旧版规则</h1>
-				<button id="legacyBackBtn" type="button" class="textButton" data-i18n>返回配置</button>
-			</div>
-			<p id="legacyRulesStatus" class="hint" hidden data-i18n>这里保留原有规则供查看和编辑，不会转换成逐应用配置。</p>
 			<section id="sharedPathPanel" class="panel">
 				<div class="sectionTitle">
 					<h2 data-i18n>隐藏路径</h2>
@@ -173,6 +176,7 @@
 					<span></span>
 				</div>
 				<div id="pathList" class="stack"></div>
+				<p id="pathListEmpty" class="hint" hidden data-i18n>当前模式还没有配置隐藏路径，点击右上角「添加」新增。</p>
 				<label class="switchRow">
 					<span data-i18n-lead>从 ls 列表中抹掉
 						<small class="hint" data-i18n-html>
@@ -185,7 +189,7 @@
 
 			<section id="scopeAppPanel" class="panel directoryPanel">
 				<div class="sectionTitle">
-					<h2 id="packagePanelTitle" data-i18n>应用黑名单</h2>
+					<h2 id="packagePanelTitle" data-i18n>应用白名单</h2>
 					<div class="inlineControls">
 						<label class="miniToggle">
 							<input id="showSystemInput" type="checkbox">
@@ -273,10 +277,6 @@
 						<input id="waitSecondsInput" type="number" min="1" max="600" step="1" inputmode="numeric" value="60">
 					</label>
 					<p class="hint" data-i18n>默认 60 秒。开机时 service.sh 会用这一段时间等待隐藏路径出现，并在 deny / allow 模式下等待包名解析为 UID。两个阶段共用同一段预算，到期就跳过加载。包名解析慢的设备可以调大。</p>
-				</section>
-				<section class="panel directoryPanel">
-					<h2 data-i18n>旧版规则</h2>
-					<button id="openLegacyRulesBtn" type="button" class="textButton" data-i18n>旧版规则</button>
 				</section>
 			</section>
 

@@ -180,12 +180,123 @@ boot_rules() {
 		sh "$BOOT/module/service.sh"
 }
 
+# Fresh install: initializes directly to rule_mode=deny with an empty app list.
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
 boot_rules ''
+[ "$(cat "$BOOT/config/rule_mode.conf")" = deny ]
+[ ! -e "$BOOT/insmod-args" ]
+[ ! -e "$BOOT/config/deny_packages.conf" ]
+[ ! -e "$BOOT/config/v2_migration_report" ]
+grep -Fxq 'state=skipped-empty-targets' "$BOOT/config/boot_state"
+printf '  ok fresh install initializes rule_mode=deny with an empty app list\n'
+
+# Upgrade from v2.8.3 global / allow: copy into independent global_* or allow_* files without touching other modes.
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+printf '%s\n' "$SHARED" > "$BOOT/config/target_path.conf"
+printf '%s\n' 0 > "$BOOT/config/hide_dirents.conf"
+printf '%s\n' global > "$BOOT/config/scope_mode.conf"
+printf '%s\n' com.example.notes > "$BOOT/config/deny_packages.conf"
+boot_rules ''
+[ "$(cat "$BOOT/config/rule_mode.conf")" = global ]
+grep -Fxq "$SHARED" "$BOOT/config/global_target_path.conf"
+[ "$(cat "$BOOT/config/global_hide_dirents.conf")" = 0 ]
+[ ! -s "$BOOT/config/allow_target_path.conf" ]
 grep -Fxq "target_paths=$SHARED" "$BOOT/insmod-args"
-grep -Fxq 'deny_uids=10199' "$BOOT/insmod-args"
-grep -Fxq "10123 0 $APP_PATH" "$BOOT/committed"
+grep -Fxq 'hide_dirents=0' "$BOOT/insmod-args"
+grep -Fxq 'scope_mode=global' "$BOOT/insmod-args"
+[ ! -e "$BOOT/committed" ]
+[ ! -e "$BOOT/config/v2_migration_report" ]
+
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+printf '%s\n' "$SHARED" > "$BOOT/config/target_path.conf"
+printf '%s\n' 0 > "$BOOT/config/hide_dirents.conf"
+printf '%s\n' allow > "$BOOT/config/scope_mode.conf"
+printf '%s\n' 10211 > "$BOOT/config/allow_uids.conf"
+boot_rules ''
+[ "$(cat "$BOOT/config/rule_mode.conf")" = allow ]
+grep -Fxq "$SHARED" "$BOOT/config/allow_target_path.conf"
+[ "$(cat "$BOOT/config/allow_hide_dirents.conf")" = 0 ]
+[ ! -s "$BOOT/config/global_target_path.conf" ]
+grep -Fxq "target_paths=$SHARED" "$BOOT/insmod-args"
+grep -Fxq 'hide_dirents=0' "$BOOT/insmod-args"
+grep -Fxq 'scope_mode=allow' "$BOOT/insmod-args"
+grep -Fxq 'deny_uids=0,1000,2000,10211' "$BOOT/insmod-args"
+[ ! -e "$BOOT/committed" ]
+[ ! -e "$BOOT/config/v2_migration_report" ]
+printf '  ok upgrade from global or allow populates only that mode and skips profile migration\n'
+
+# Upgrade from earlier V2 test build (has rule_mode.conf=global + legacy target_path.conf, no global_target_path.conf).
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+printf '%s\n' global > "$BOOT/config/rule_mode.conf"
+printf '%s\n' "$SHARED" > "$BOOT/config/target_path.conf"
+printf '%s\n' 1 > "$BOOT/config/hide_dirents.conf"
+: > "$BOOT/config/.migrated-profile-paths"
+boot_rules ''
+grep -Fxq "$SHARED" "$BOOT/config/global_target_path.conf"
+grep -Fxq "target_paths=$SHARED" "$BOOT/insmod-args"
+[ ! -e "$BOOT/config/.migrated-profile-paths" ]
+printf '  ok upgrade from pre-decoupled V2 build moves active mode paths to global_* and drops marks\n'
+
+# Upgrade from v2.8.3 deny: auto-migrates legacy shared paths to per-app profiles on first boot.
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+printf '%s\n' "$SHARED" 'dir:/dev/???/scene_mode_category' "$BOOT/missing-on-upgrade" > "$BOOT/config/target_path.conf"
+printf '%s\n' deny > "$BOOT/config/scope_mode.conf"
+printf '%s\n' com.example.notes > "$BOOT/config/deny_packages.conf"
+printf '%s\n' 1 > "$BOOT/config/hide_dirents.conf"
+boot_rules ''
+[ "$(cat "$BOOT/config/rule_mode.conf")" = deny ]
+grep -Fxq 'app 0 com.example.notes 1 1' "$BOOT/config/app_profiles.conf"
+grep -Fxq "path $SHARED" "$BOOT/config/app_profiles.conf"
+grep -Fxq 'target_paths=' "$BOOT/insmod-args"
+grep -Fxq 'profile_mode=1' "$BOOT/insmod-args"
+grep -Fxq "10123 1 $SHARED" "$BOOT/committed"
+grep -Fxq 'PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category' "$BOOT/config/v2_migration_report"
+[ -s "$BOOT/config/deny_packages.conf" ]
+printf '  ok upgrade from legacy blacklist auto-migrates on first boot and records report\n'
+
+# PM unavailable during v2.8.3 deny upgrade defers migration without writing rule_mode.conf.
+rm -f "$BOOT/config/rule_mode.conf" "$BOOT/config/app_profiles.conf" "$BOOT/config/v2_migration_report"
+cat > "$BOOT/bin/cmd" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod +x "$BOOT/bin/cmd"
+if boot_rules '' > "$BOOT/output" 2>&1; then exit 1; fi
 [ ! -e "$BOOT/config/rule_mode.conf" ]
-printf '  ok an upgrade without an applied mode keeps legacy behavior\n'
+grep -Fxq 'state=failed-upgrade-migration' "$BOOT/config/boot_state"
+cat > "$BOOT/bin/cmd" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3" = 'package list packages' ] || exit 1
+printf '%s\n' 'package:com.example.notes uid:10123'
+SH
+chmod +x "$BOOT/bin/cmd"
+printf '  ok upgrade defers cleanly without losing state when package manager is unavailable\n'
+
+# Restore fixture state for remaining rule-mode boot tests with decoupled per-mode files.
+GLOBAL_ONLY="$BOOT/global-only"
+ALLOW_ONLY="$BOOT/allow-only"
+: > "$GLOBAL_ONLY"
+: > "$ALLOW_ONLY"
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+printf '%s\n' "$GLOBAL_ONLY" > "$BOOT/config/global_target_path.conf"
+printf '%s\n' 1 > "$BOOT/config/global_hide_dirents.conf"
+printf '%s\n' "$ALLOW_ONLY" > "$BOOT/config/allow_target_path.conf"
+printf '%s\n' 0 > "$BOOT/config/allow_hide_dirents.conf"
+printf '%s\n' 10211 > "$BOOT/config/allow_uids.conf"
+printf '%s\n' 'app 0 com.example.notes 1 0' "path $APP_PATH" > "$BOOT/config/app_profiles.conf"
+printf '%s\n' deny > "$BOOT/config/rule_mode.conf"
+
+# --check-app-profiles --no-path-check validates syntax/UIDs even when a path is hidden from root (e.g., active Global mode).
+printf '%s\n' 'app 0 com.example.notes 1 0' "path $BOOT/currently-hidden-by-global" > "$BOOT/hidden-profile"
+if sh "$BOOT/module/service.sh" --check-app-profiles "$BOOT/hidden-profile" > /dev/null 2>&1; then exit 1; fi
+sh "$BOOT/module/service.sh" --check-app-profiles --no-path-check "$BOOT/hidden-profile"
+printf '  ok --check-app-profiles --no-path-check avoids self-hide deadlock before rmmod\n'
 
 boot_rules deny > "$BOOT/output"
 grep -Fxq 'target_paths=' "$BOOT/insmod-args"
@@ -195,21 +306,23 @@ grep -Fxq "10123 0 $APP_PATH" "$BOOT/committed"
 grep -Fxq 'PATHMASK_RULE_MODE_OK deny' "$BOOT/output"
 printf '  ok selected blacklist uses only per-app rules\n'
 
-# Dormant, malformed profiles cannot prevent a shared-path mode from starting.
+# Dormant, malformed profiles cannot prevent global or allow from starting; global and allow stay decoupled.
 printf '%s\n' 'invalid profile' > "$BOOT/config/app_profiles.conf"
 boot_rules global > "$BOOT/output"
-grep -Fxq "target_paths=$SHARED" "$BOOT/insmod-args"
+grep -Fxq "target_paths=$GLOBAL_ONLY" "$BOOT/insmod-args"
+grep -Fxq 'hide_dirents=1' "$BOOT/insmod-args"
 grep -Fxq 'scope_mode=global' "$BOOT/insmod-args"
 grep -Fxq 'profile_mode=0' "$BOOT/insmod-args"
 [ ! -e "$BOOT/committed" ]
 grep -Fxq 'PATHMASK_RULE_MODE_OK global' "$BOOT/output"
 printf '%s\n' allow > "$BOOT/config/rule_mode.conf"
 boot_rules ''
-grep -Fxq "target_paths=$SHARED" "$BOOT/insmod-args"
+grep -Fxq "target_paths=$ALLOW_ONLY" "$BOOT/insmod-args"
+grep -Fxq 'hide_dirents=0' "$BOOT/insmod-args"
 grep -Fxq 'scope_mode=allow' "$BOOT/insmod-args"
 grep -Fxq 'deny_uids=0,1000,2000,10211' "$BOOT/insmod-args"
 [ ! -e "$BOOT/committed" ]
-printf '  ok global and saved whitelist use shared paths and not app profiles\n'
+printf '  ok global and whitelist read only their own decoupled path and hide_dirents files\n'
 
 : > "$BOOT/config/allow_uids.conf"
 : > "$BOOT/config/allow_system_uids.conf"
@@ -242,7 +355,7 @@ grep -Fxq 'PATHMASK_RELOAD_OK empty-blacklist' "$BOOT/output"
 printf '  ok empty blacklist preserves companion activation and returns the empty receipt\n'
 
 printf '%s\n' global > "$BOOT/config/rule_mode.conf"
-printf '%s\n' "$BOOT/missing" > "$BOOT/config/target_path.conf"
+printf '%s\n' "$BOOT/missing" > "$BOOT/config/global_target_path.conf"
 if PATHMASK_REQUIRE_RELOAD_RECEIPT=1 boot_rules '' > "$BOOT/output" 2>&1; then exit 1; fi
 [ ! -e "$BOOT/insmod-args" ]
 if grep -q 'PATHMASK_RELOAD_OK' "$BOOT/output"; then exit 1; fi
@@ -251,7 +364,7 @@ printf '  ok shared-mode skip returns no successful reload receipt\n'
 # Scene's late mount is pending and the detached watcher owns the load.
 printf '%s\n' '#!/bin/sh' ': > "$TEST_BOOT/watcher-started"' > "$BOOT/module/scene-debugfs-watch.sh"
 printf '%s\n' 1 > "$BOOT/config/auto_scene_debugfs.conf"
-: > "$BOOT/config/target_path.conf"
+: > "$BOOT/config/global_target_path.conf"
 PATHMASK_REQUIRE_RELOAD_RECEIPT=1 boot_rules global > "$BOOT/output"
 [ ! -e "$BOOT/insmod-args" ]
 grep -Fxq 'PATHMASK_RELOAD_OK scene-pending' "$BOOT/output"
@@ -259,7 +372,7 @@ grep -Fxq 'PATHMASK_RULE_MODE_OK global' "$BOOT/output"
 for _ in 1 2 3 4 5; do [ -e "$BOOT/watcher-started" ] && break; sleep 1; done
 [ -e "$BOOT/watcher-started" ]
 printf '%s\n' 0 > "$BOOT/config/auto_scene_debugfs.conf"
-printf '%s\n' "$BOOT/missing" > "$BOOT/config/target_path.conf"
+printf '%s\n' "$BOOT/missing" > "$BOOT/config/global_target_path.conf"
 printf '  ok pending Scene mount is acknowledged once the watcher owns it\n'
 
 # Keep every operation on synthetic local inputs; no real watchers or modules.
@@ -301,7 +414,7 @@ cat > "$BOOT/bin/rmmod" <<'SH'
 : > "$TEST_BOOT/unload-attempted"
 exit 0
 SH
-printf '%s\n' "$SHARED" > "$BOOT/config/target_path.conf"
+printf '%s\n' "$GLOBAL_ONLY" > "$BOOT/config/global_target_path.conf"
 printf '%s\n' global > "$BOOT/config/rule_mode.conf"
 sh -c 'exit 0' &
 dead=$!
@@ -326,12 +439,12 @@ rm -f "$LOCK/pid"
 rmdir "$LOCK"
 printf '  ok boot clears a stale reload lock but WebUI reloads keep it\n'
 
-# Rule mode migration. apply_mode mirrors the WebUI transaction in app.js
-# applyRuleMode() with the real service entry points: prepare candidates,
-# check, staged trial, receipts, replace, record.
-printf 'rule mode migration\n'
+# One-time v2.8.x legacy blacklist upgrade + decoupled mode switching.
+printf 'v2.8.x upgrade migration & decoupled mode switching\n'
 : > "$BOOT/modules"
-rm -f "$BOOT/module/procguard.ko" "$BOOT/config/rule_mode.conf" "$BOOT/config"/.migrated-*
+rm -rf "$BOOT/config"
+mkdir "$BOOT/config"
+rm -f "$BOOT/module/procguard.ko"
 printf '%s\n' 0 > "$BOOT/config/procguard.conf"
 printf '%s\n' 0 > "$BOOT/config/auto_scene_debugfs.conf"
 cat > "$BOOT/bin/insmod" <<'SH'
@@ -357,6 +470,7 @@ LEG_A="$BOOT/legacy-a"
 LEG_B="$BOOT/legacy b"
 : > "$LEG_A"
 : > "$LEG_B"
+printf '%s\n' deny > "$CONF/scope_mode.conf"
 printf '%s\n' "$LEG_A" "any:grp:$LEG_B" 'dir:/dev/???/scene_mode_category' \
 	"$BOOT/legacy-missing" '/bad,comma' '# note' "$LEG_A" > "$CONF/target_path.conf"
 printf '%s\n' com.example.notes com.example.absent com.example.shared > "$CONF/deny_packages.conf"
@@ -364,52 +478,6 @@ printf '%s\n' '10146, 1010123' 10147 99999 > "$CONF/deny_uids.conf"
 printf '%s\n' 0 > "$CONF/hide_dirents.conf"
 printf '%s\n' 10211 > "$CONF/allow_uids.conf"
 printf '%s\n' 'app 0 com.example.notes 1 1' "path $APP_PATH" > "$CONF/app_profiles.conf"
-
-apply_mode() {
-	MODE_WORK=$(mktemp -d "$CONF/.profile-write.XXXXXX")
-	MODE_RC=0
-	apply_mode_steps "$1" || MODE_RC=$?
-	rm -rf "$MODE_WORK"
-	return "$MODE_RC"
-}
-
-apply_mode_steps() {
-	sh "$BOOT/module/service.sh" --migrate-rule-mode "$1" "$MODE_WORK" > "$BOOT/migration" || return 34
-	MODE_REQUEST=''
-	MODE_STAGED=''
-	MODE_LIVE=''
-	MODE_ACTIVE=''
-	if [ "$1" = deny ]; then
-		MODE_STAGED="$MODE_WORK/candidate"
-		MODE_LIVE="$CONF/app_profiles.conf"
-		sh "$BOOT/module/service.sh" --check-app-profiles "$MODE_STAGED" || return 31
-		MODE_ACTIVE=$(sed -n 's/^PATHMASK_MIGRATION active //p' "$BOOT/migration")
-		MODE_REQUEST=4242
-	elif [ -f "$MODE_WORK/targets" ]; then
-		MODE_STAGED="$MODE_WORK/targets"
-		MODE_LIVE="$CONF/target_path.conf"
-	fi
-	rm -f "$BOOT/insmod-args" "$BOOT/committed"
-	(
-		export PATHMASK_RULE_MODE_REQUEST="$1" PATHMASK_REQUIRE_RELOAD_RECEIPT=1
-		export PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=0
-		if [ -n "$MODE_REQUEST" ]; then
-			export PATHMASK_PROFILE_REQUEST="$MODE_REQUEST" PATHMASK_APP_PROFILES_STAGE="$MODE_STAGED"
-		elif [ -n "$MODE_STAGED" ]; then
-			export PATHMASK_TARGET_PATHS_STAGE="$MODE_STAGED"
-		fi
-		sh "$BOOT/module/service.sh"
-	) > "$BOOT/output" 2>&1 || return 32
-	grep -Fxq "PATHMASK_RULE_MODE_OK $1" "$BOOT/output" || return 32
-	if [ -n "$MODE_REQUEST" ]; then
-		grep -Fxq "PATHMASK_APP_PROFILES_OK $MODE_REQUEST $MODE_ACTIVE" "$BOOT/output" || return 32
-	fi
-	if [ -n "$MODE_STAGED" ]; then
-		mv -f "$MODE_STAGED" "$MODE_LIVE" || return 32
-	fi
-	printf '%s\n' "$1" > "$CONF/rule_mode.conf"
-	sh "$BOOT/module/service.sh" --record-rule-mode-migration "$1" "$MODE_WORK"
-}
 
 # Count how often a path occurs in one profile block.
 profile_path_count() {
@@ -420,17 +488,7 @@ profile_path_count() {
 	' "$CONF/app_profiles.conf"
 }
 
-cp "$CONF/app_profiles.conf" "$BOOT/profiles-before"
-cp "$CONF/target_path.conf" "$BOOT/targets-before"
-if TEST_INSMOD_FAIL=1 apply_mode deny; then exit 1; fi
-[ ! -e "$CONF/rule_mode.conf" ]
-cmp -s "$CONF/app_profiles.conf" "$BOOT/profiles-before"
-cmp -s "$CONF/target_path.conf" "$BOOT/targets-before"
-if ls "$CONF"/.migrated-* > /dev/null 2>&1; then exit 1; fi
-if ls -d "$CONF"/.profile-write.* > /dev/null 2>&1; then exit 1; fi
-printf '  ok a failed blacklist trial leaves the mode, profiles and marks unchanged\n'
-
-apply_mode deny
+boot_rules '' > "$BOOT/output"
 [ "$(cat "$CONF/rule_mode.conf")" = deny ]
 grep -Fxq 'app 0 com.example.notes 1 1' "$CONF/app_profiles.conf"
 grep -Fxq 'app 0 com.example.reader 1 0' "$CONF/app_profiles.conf"
@@ -447,104 +505,81 @@ done
 grep -Fxq "10146 0 $LEG_B" "$BOOT/committed"
 grep -Fxq "1010123 0 $LEG_A" "$BOOT/committed"
 grep -Fxq "10123 1 $APP_PATH" "$BOOT/committed"
-grep -Fxq 'PATHMASK_APP_PROFILES_OK 4242 7' "$BOOT/output"
 grep -Fxq 'target_paths=' "$BOOT/insmod-args"
-grep -Fxq 'PATHMASK_MIGRATION active 7' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 2' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 2' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION uid-app 10146 com.example.reader' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.absent' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.shared' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-uid 10147' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-uid 99999' "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category' "$BOOT/migration"
-grep -Fxq "PATHMASK_MIGRATION skip-missing $BOOT/legacy-missing" "$BOOT/migration"
-grep -Fxq 'PATHMASK_MIGRATION skip-invalid /bad,comma' "$BOOT/migration"
-cmp -s "$CONF/target_path.conf" "$BOOT/targets-before"
+grep -Fxq 'PATHMASK_MIGRATION active 7' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 2' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 2' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION uid-app 10146 com.example.reader' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.absent' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.shared' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-uid 10147' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-uid 99999' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-dynamic dir:/dev/???/scene_mode_category' "$CONF/v2_migration_report"
+grep -Fxq "PATHMASK_MIGRATION skip-missing $BOOT/legacy-missing" "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-invalid /bad,comma' "$CONF/v2_migration_report"
+[ ! -s "$CONF/global_target_path.conf" ]
+[ ! -s "$CONF/allow_target_path.conf" ]
 [ -s "$CONF/deny_packages.conf" ] && [ -s "$CONF/deny_uids.conf" ]
-printf '  ok legacy blacklist apps become enabled profiles with every literal shared path\n'
+printf '  ok boot upgrade expands legacy blacklist across users and keeps global/allow empty\n'
 
-cp "$CONF/app_profiles.conf" "$BOOT/profiles-migrated"
-apply_mode deny
-cmp -s "$CONF/app_profiles.conf" "$BOOT/profiles-migrated"
-grep -Fxq 'PATHMASK_MIGRATION unchanged' "$BOOT/migration"
-# A path removed after the migration is not revived by switching again.
-grep -vFx "path $LEG_B" "$BOOT/profiles-migrated" > "$CONF/app_profiles.conf"
-cp "$CONF/app_profiles.conf" "$BOOT/profiles-edited"
-apply_mode deny
-cmp -s "$CONF/app_profiles.conf" "$BOOT/profiles-edited"
-# Changed legacy rules merge again without duplicating any path.
-printf '%s\n' "$LEG_A" > "$CONF/target_path.conf"
-printf '%s\n' com.example.notes > "$CONF/deny_packages.conf"
-: > "$CONF/deny_uids.conf"
-apply_mode deny
-[ "$(profile_path_count 0 com.example.notes "$LEG_A")" = 1 ]
-[ "$(profile_path_count 0 com.example.reader "$LEG_A")" = 1 ]
-[ "$(profile_path_count 0 com.example.notes "$LEG_B")" = 0 ]
-grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 0' "$BOOT/migration"
-printf '  ok re-applying merges into existing profiles without duplicates or revivals\n'
-
-# Shared-path modes: enabled per-app paths join the shared list once.
-GLOB_PATH="$BOOT/glob[1]"
-: > "$GLOB_PATH"
-printf '%s\n' 'app 0 com.example.notes 1 1' "path $APP_PATH" "path $LEG_A" \
-	'app 0 com.example.reader 1 0' "path $LEG_A" "path $GLOB_PATH" \
-	'app 0 com.example.also_shared 0 0' "path $BOOT/disabled-only" > "$BOOT/profiles-shared"
-cp "$BOOT/profiles-shared" "$CONF/app_profiles.conf"
-printf '%s\n' "$LEG_A" "any:grp:$LEG_B" > "$CONF/target_path.conf"
-cp "$CONF/target_path.conf" "$BOOT/targets-before"
-if TEST_INSMOD_FAIL=1 apply_mode global; then exit 1; fi
+# Switching between decoupled modes never mutates any other mode's config file.
+printf '%s\n' "$GLOBAL_ONLY" > "$CONF/global_target_path.conf"
+printf '%s\n' "$ALLOW_ONLY" > "$CONF/allow_target_path.conf"
+cp "$CONF/app_profiles.conf" "$BOOT/profiles-snap"
+cp "$CONF/global_target_path.conf" "$BOOT/global-snap"
+cp "$CONF/allow_target_path.conf" "$BOOT/allow-snap"
+apply_decoupled_mode() {
+	if [ "$1" = deny ]; then
+		sh "$BOOT/module/service.sh" --check-app-profiles --no-path-check "$CONF/app_profiles.conf" || return 31
+	fi
+	rm -f "$BOOT/insmod-args" "$BOOT/committed"
+	PATHMASK_RULE_MODE_REQUEST="$1" PATHMASK_REQUIRE_RELOAD_RECEIPT=1 \
+		PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=0 \
+		sh "$BOOT/module/service.sh" > "$BOOT/output" 2>&1 || return 32
+	grep -Fxq "PATHMASK_RULE_MODE_OK $1" "$BOOT/output" || return 32
+	printf '%s\n' "$1" > "$CONF/rule_mode.conf"
+}
+if TEST_INSMOD_FAIL=1 apply_decoupled_mode global; then exit 1; fi
 [ "$(cat "$CONF/rule_mode.conf")" = deny ]
-cmp -s "$CONF/target_path.conf" "$BOOT/targets-before"
-apply_mode global
+apply_decoupled_mode global
 [ "$(cat "$CONF/rule_mode.conf")" = global ]
-[ "$(head -n 2 "$CONF/target_path.conf")" = "$(cat "$BOOT/targets-before")" ]
-[ "$(grep -cFx "$APP_PATH" "$CONF/target_path.conf")" = 1 ]
-[ "$(grep -cFx "$LEG_A" "$CONF/target_path.conf")" = 1 ]
-if grep -Fq "$BOOT/disabled-only" "$CONF/target_path.conf"; then exit 1; fi
-if grep -Fq "$GLOB_PATH" "$CONF/target_path.conf"; then exit 1; fi
-grep -Fxq "PATHMASK_MIGRATION skip-pattern $GLOB_PATH" "$BOOT/migration"
-grep -Fxq "PATHMASK_MIGRATION shared-path $APP_PATH" "$BOOT/migration"
-case "$(grep '^target_paths=' "$BOOT/insmod-args")" in
-	*"$APP_PATH"*) ;;
-	*) exit 1 ;;
-esac
-cmp -s "$CONF/app_profiles.conf" "$BOOT/profiles-shared"
-cp "$CONF/target_path.conf" "$BOOT/targets-carried"
-apply_mode allow
-cmp -s "$CONF/target_path.conf" "$BOOT/targets-carried"
-grep -Fxq 'PATHMASK_MIGRATION unchanged' "$BOOT/migration"
-grep -Fxq 'scope_mode=allow' "$BOOT/insmod-args"
-printf '  ok global/allow carry enabled per-app paths into the shared list once\n'
+grep -Fxq "target_paths=$GLOBAL_ONLY" "$BOOT/insmod-args"
+apply_decoupled_mode allow
+[ "$(cat "$CONF/rule_mode.conf")" = allow ]
+grep -Fxq "target_paths=$ALLOW_ONLY" "$BOOT/insmod-args"
+apply_decoupled_mode deny
+[ "$(cat "$CONF/rule_mode.conf")" = deny ]
+grep -Fxq 'target_paths=' "$BOOT/insmod-args"
+grep -Fxq "10123 1 $APP_PATH" "$BOOT/committed"
+cmp -s "$CONF/app_profiles.conf" "$BOOT/profiles-snap"
+cmp -s "$CONF/global_target_path.conf" "$BOOT/global-snap"
+cmp -s "$CONF/allow_target_path.conf" "$BOOT/allow-snap"
+if ls "$CONF"/.migrated-* > /dev/null 2>&1; then exit 1; fi
+printf '  ok switching across global, allow, and deny keeps all three configs completely decoupled\n'
 
-# A legacy path removed from the shared list is not carried back from the
-# profiles it was migrated into, even after those profiles change.
-grep -vFx "$LEG_A" "$CONF/target_path.conf" > "$BOOT/targets-trimmed"
-cp "$BOOT/targets-trimmed" "$CONF/target_path.conf"
-printf '%s\n' 'app 0 com.example.work 0 0' 'path /data/local/tmp/off' >> "$CONF/app_profiles.conf"
-cp "$CONF/app_profiles.conf" "$BOOT/profiles-shared"
-apply_mode global
-cmp -s "$CONF/target_path.conf" "$BOOT/targets-trimmed"
-# A carried path is not broadcast to every blacklist app, while the legacy
-# rules edited meanwhile still merge.
-printf '%s\n' com.example.notes com.example.reader > "$CONF/deny_packages.conf"
-apply_mode deny
-[ "$(profile_path_count 0 com.example.reader "$APP_PATH")" = 0 ]
-[ "$(profile_path_count 0 com.example.notes "$APP_PATH")" = 1 ]
-[ "$(profile_path_count 0 com.example.reader "$LEG_B")" = 1 ]
-[ "$(profile_path_count 0 com.example.notes "$LEG_B")" = 1 ]
-[ "$(profile_path_count 0 com.example.reader "$LEG_A")" = 1 ]
-grep -Fxq 'app 0 com.example.also_shared 0 0' "$CONF/app_profiles.conf"
-grep -Fxq 'app 0 com.example.work 0 0' "$CONF/app_profiles.conf"
-printf '  ok migrated paths never travel back in the opposite direction\n'
-
-# Nothing to migrate and no profiles: the trial confirms an empty table.
-rm -f "$CONF"/.migrated-* "$CONF/app_profiles.conf"
-: > "$CONF/deny_packages.conf"
-: > "$CONF/deny_uids.conf"
-printf '%s\n' global > "$CONF/rule_mode.conf"
-apply_mode deny
-grep -Fxq 'PATHMASK_APP_PROFILES_OK 4242 0' "$BOOT/output"
-grep -Fxq 'PATHMASK_RELOAD_OK empty-blacklist' "$BOOT/output"
-[ ! -s "$CONF/app_profiles.conf" ]
-printf '  ok an empty legacy blacklist switches to an empty, acknowledged table\n'
+# 256-path cap overflow (Option A): first 85 apps (85 * 3 = 255) stay enabled;
+# overflow apps are preserved as disabled (enabled=0) with their paths intact.
+CAP_WORK=$(mktemp -d "$WORK/cap.XXXXXX")
+CAP_P1="$CAP_WORK/p1"; CAP_P2="$CAP_WORK/p2"; CAP_P3="$CAP_WORK/p3"
+: > "$CAP_P1"; : > "$CAP_P2"; : > "$CAP_P3"
+printf '%s\n' "$CAP_P1" "$CAP_P2" "$CAP_P3" > "$CAP_WORK/targets"
+: > "$CAP_WORK/pkgs"
+: > "$CAP_WORK/empty"
+printf '1\n' > "$CAP_WORK/hide"
+awk 'BEGIN { for (i = 1; i <= 90; i++) printf "com.example.app%03d\n", i }' > "$CAP_WORK/pkgs"
+pm_inventory_for_user() {
+	[ "$1" = 0 ] || return 1
+	awk 'BEGIN { for (i = 1; i <= 90; i++) printf "package:com.example.app%03d uid:%d\n", i, 10000 + i }'
+}
+pm_migrate_legacy_deny "$CAP_WORK/missing" "$CAP_WORK/targets" "$CAP_WORK/pkgs" \
+	"$CAP_WORK/empty" "$CAP_WORK/hide" "$CAP_WORK" > "$CAP_WORK/report"
+pm_parse_app_profiles "$CAP_WORK/candidate" > "$CAP_WORK/parsed"
+[ "$(wc -l < "$CAP_WORK/parsed")" -eq 255 ]
+grep -Fxq 'app 0 com.example.app001 1 1' "$CAP_WORK/candidate"
+grep -Fxq 'app 0 com.example.app085 1 1' "$CAP_WORK/candidate"
+grep -Fxq 'app 0 com.example.app086 0 1' "$CAP_WORK/candidate"
+grep -Fxq 'app 0 com.example.app090 0 1' "$CAP_WORK/candidate"
+[ "$(grep -c '^PATHMASK_MIGRATION app-new ' "$CAP_WORK/report")" -eq 85 ]
+[ "$(grep -c '^PATHMASK_MIGRATION app-capped ' "$CAP_WORK/report")" -eq 5 ]
+grep -Fxq 'PATHMASK_MIGRATION active 255' "$CAP_WORK/report"
+printf '  ok legacy migration caps active paths at 256 and keeps overflow apps disabled\n'
