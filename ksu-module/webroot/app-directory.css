@@ -100,4 +100,3 @@ button.directoryRow {
 #draftPathInput { font: .875rem / 1.4 var(--font-mono); }
 #draftPathInput[aria-invalid="true"] { border-color: var(--md-sys-color-error); }
 #draftPathError[hidden] { display: none; }
-#appDraftBackupInput[aria-invalid="true"] { border-color: var(--md-sys-color-error); }

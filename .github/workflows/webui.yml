@@ -41,8 +41,12 @@ jobs:
           cache-dependency-path: tools/tests/webui/package-lock.json
 
       # Cheap and first: a parse error makes every later step noise.
-      - name: Check app.js parses
-        run: node --check ksu-module/webroot/app.js
+      - name: Check WebUI scripts parse
+        run: |
+          node --check ksu-module/webroot/liquid-glass.js
+          node --check ksu-module/webroot/profile-drafts.js
+          node --check ksu-module/webroot/app-directory.js
+          node --check ksu-module/webroot/app.js
 
       - name: Install test dependencies
         working-directory: tools/tests/webui
