@@ -471,7 +471,7 @@ LEG_B="$BOOT/legacy b"
 : > "$LEG_A"
 : > "$LEG_B"
 printf '%s\n' deny > "$CONF/scope_mode.conf"
-printf '%s\n' "$LEG_A" "any:grp:$LEG_B" 'dir:/dev/???/scene_mode_category' \
+printf '%s\n' "$LEG_A" "any:grp:$LEG_B" 'dir:/dev/???/scene_mode_category' 'dir:/???' \
 	"$BOOT/legacy-missing" '/bad,comma' '# note' "$LEG_A" > "$CONF/target_path.conf"
 printf '%s\n' com.example.notes com.example.absent com.example.shared > "$CONF/deny_packages.conf"
 printf '%s\n' '10146, 1010123' 10147 99999 > "$CONF/deny_uids.conf"
@@ -482,7 +482,7 @@ printf '%s\n' 'app 0 com.example.notes 1 1' "path $APP_PATH" > "$CONF/app_profil
 # Count how often a path occurs in one profile block.
 profile_path_count() {
 	awk -v key="app $1 $2 " -v want="path $3" '
-		/^app / { inside = index($0, key) == 1; next }
+		/^(app|uid) / { inside = index($0, key) == 1; next }
 		inside && $0 == want { n++ }
 		END { print n + 0 }
 	' "$CONF/app_profiles.conf"
@@ -493,7 +493,8 @@ boot_rules '' > "$BOOT/output"
 grep -Fxq 'app 0 com.example.notes 1 1' "$CONF/app_profiles.conf"
 grep -Fxq 'app 0 com.example.reader 1 0' "$CONF/app_profiles.conf"
 grep -Fxq 'app 10 com.example.work 1 0' "$CONF/app_profiles.conf"
-if grep -q 'com.example.shared\|com.example.absent' "$CONF/app_profiles.conf"; then exit 1; fi
+grep -Fxq 'uid 10147 1 0' "$CONF/app_profiles.conf"
+if grep -q 'com.example.shared\|com.example.absent\|dir:/???' "$CONF/app_profiles.conf"; then exit 1; fi
 for key in '0 com.example.notes' '0 com.example.reader' '10 com.example.work'; do
 	# shellcheck disable=SC2086
 	[ "$(profile_path_count $key "$LEG_A")" = 1 ]
@@ -505,18 +506,20 @@ done
 [ "$(profile_path_count 0 com.example.notes "$APP_PATH")" = 1 ]
 [ "$(profile_path_count 0 com.example.reader "$APP_PATH")" = 0 ]
 grep -Fxq "10146 0 $LEG_B" "$BOOT/committed"
+grep -Fxq "10147 0 $LEG_A" "$BOOT/committed"
 grep -Fxq "1010123 0 $LEG_A" "$BOOT/committed"
 grep -Fxq "10123 1 $APP_PATH" "$BOOT/committed"
 grep -Fxq 'target_paths=' "$BOOT/insmod-args"
-grep -Fxq 'PATHMASK_MIGRATION active 10' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION active 13' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION app-merged 0 com.example.notes 3' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 3' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION uid-app 10146 com.example.reader' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION uid-rule 10147' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.absent' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.shared' "$CONF/v2_migration_report"
-grep -Fxq 'PATHMASK_MIGRATION skip-uid 10147' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-uid 99999' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION path dir:/dev/???/scene_mode_category' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION skip-invalid dir:/???' "$CONF/v2_migration_report"
 grep -Fxq "PATHMASK_MIGRATION skip-missing $BOOT/legacy-missing" "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-invalid /bad,comma' "$CONF/v2_migration_report"
 [ ! -s "$CONF/global_target_path.conf" ]
@@ -667,7 +670,42 @@ EOF
 pm_compile_app_profiles "$GLOB_WORK/zero.conf" "$GLOB_WORK" 2
 [ "$APP_PROFILE_COUNT" -eq 0 ]
 
-# dir:/top resolves to / and must be rejected.
+# dir:/top resolves to / and must be rejected across parse & compile.
 printf 'uid 10123 1 0\npath dir:/top\n' > "$GLOB_WORK/rootdir.conf"
+if pm_parse_app_profiles "$GLOB_WORK/rootdir.conf" > /dev/null 2>&1; then exit 1; fi
 if pm_compile_app_profiles "$GLOB_WORK/rootdir.conf" "$GLOB_WORK" 1; then exit 1; fi
+printf 'uid 10123 1 0\npath dir:/???\n' > "$GLOB_WORK/rootglob.conf"
+if pm_parse_app_profiles "$GLOB_WORK/rootglob.conf" > /dev/null 2>&1; then exit 1; fi
 printf '  ok blacklist ???/dir:/any:<group>: expansion, runtime missing fallback, and dir:/top guard work\n'
+
+# check_mode=2 skips missing literal paths without aborting valid siblings in the same profile.
+cat > "$GLOB_WORK/partial.conf" <<EOF
+uid 10123 1 0
+path $GLOB_WORK/lit_hit
+path $GLOB_WORK/lit_missing
+EOF
+if pm_compile_app_profiles "$GLOB_WORK/partial.conf" "$GLOB_WORK" 1; then exit 1; fi
+pm_compile_app_profiles "$GLOB_WORK/partial.conf" "$GLOB_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 1 ]
+grep -Fxq "10123 0 $GLOB_WORK/lit_hit" "$GLOB_WORK/rules"
+printf '  ok runtime check_mode=2 skips missing literal paths while preserving valid targets\n'
+
+# Pre-reboot applyRuleMode (PATHMASK_RULE_MODE_REQUEST=deny) on an unmigrated v2.8.3 install migrates deny rules once without writing rule_mode.conf.
+rm -rf "$CONF"
+mkdir "$CONF"
+cat > "$BOOT/bin/cmd" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3 $4" = 'package list packages --user' ] || exit 1
+[ "$5" = 0 ] && printf '%s\n' 'package:com.example.notes uid:10123'
+SH
+chmod +x "$BOOT/bin/cmd"
+printf '%s\n' "$LEG_A" > "$CONF/target_path.conf"
+printf '%s\n' deny > "$CONF/scope_mode.conf"
+printf '%s\n' com.example.notes > "$CONF/deny_packages.conf"
+printf '%s\n' 1 > "$CONF/hide_dirents.conf"
+boot_rules deny > "$BOOT/output"
+[ ! -e "$CONF/rule_mode.conf" ]
+grep -Fxq 'PATHMASK_RULE_MODE_OK deny' "$BOOT/output"
+grep -Fxq "10123 1 $LEG_A" "$BOOT/committed"
+grep -Fxq 'app 0 com.example.notes 1 1' "$CONF/app_profiles.conf"
+printf '  ok explicit pre-reboot deny mode request runs v2.8.3 migration without premature rule_mode write\n'

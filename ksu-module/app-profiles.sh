@@ -77,9 +77,15 @@ pm_parse_app_profiles() {
 			if (!key || path ~ /[,;[:cntrl:]]/ || path ~ / $/ || length(path) > 255) exit 1
 			inner = path
 			if (inner ~ /^any:[A-Za-z0-9_-]+:/) sub(/^any:[A-Za-z0-9_-]+:/, "", inner)
-			if (inner ~ /^dir:/) inner = substr(inner, 5)
-			if (inner !~ /^\// || inner ~ /^\/+$/ || ++paths[key] > max_paths ||
-			    unique[key SUBSEP path]++) exit 1
+			parent = 0
+			if (inner ~ /^dir:/) { parent = 1; inner = substr(inner, 5) }
+			if (inner !~ /^\// || inner ~ /^\/+$/) exit 1
+			if (parent) {
+				tmp = inner
+				sub(/\/+$/, "", tmp)
+				if (tmp !~ /^\/[^\/]+\/.+/) exit 1
+			}
+			if (++paths[key] > max_paths || unique[key SUBSEP path]++) exit 1
 			if (enabled == "1") {
 				if (++active_count > max_paths) exit 1
 				print user " " name " " filter " " path
@@ -182,13 +188,11 @@ pm_stage_profile_path() {
 		fi
 	fi
 	if [ "$PM_STAGE_CHECK" != 0 ] && [ ! -e "$PM_STAGE_INNER" ]; then
-		if [ -n "$PM_STAGE_GROUP" ]; then
-			return 0
-		fi
-		if [ "$PM_STAGE_CHECK" = 1 ]; then
+		if [ "$PM_STAGE_CHECK" = 1 ] && [ -z "$PM_STAGE_GROUP" ]; then
 			APP_PROFILE_ERROR="configured path is not available for $PM_STAGE_KEY"
 			return 1
 		fi
+		return 0
 	fi
 	if [ -n "$PM_STAGE_GROUP" ]; then
 		printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-ok" || return 1
@@ -425,7 +429,18 @@ pm_migrate_legacy_deny() {
 				printf '%s %s\n' "$PM_MIG_USER" "$PM_MIG_PKG" >> "$PM_MIG_WORK/apps"
 				pm_migration_report uid-app "$PM_MIG_UID" "$PM_MIG_PKG"
 			else
-				pm_migration_report skip-uid "$PM_MIG_UID"
+				case "$PM_MIG_UID" in
+					0?*|'') pm_migration_report skip-uid "$PM_MIG_UID" ;;
+					*)
+						if [ "${#PM_MIG_UID}" -le 10 ] && [ "$PM_MIG_UID" -le 2147483647 ] &&
+						   [ "$((PM_MIG_UID % 100000))" -ge 10000 ] && [ "$((PM_MIG_UID % 100000))" -le 19999 ]; then
+							printf 'uid %s\n' "$PM_MIG_UID" >> "$PM_MIG_WORK/apps"
+							pm_migration_report uid-rule "$PM_MIG_UID"
+						else
+							pm_migration_report skip-uid "$PM_MIG_UID"
+						fi
+						;;
+				esac
 			fi
 		done < "$PM_MIG_WORK/uids"
 	fi
@@ -453,6 +468,11 @@ pm_migrate_legacy_deny() {
 				parent = 0
 				if (line ~ /^dir:/) { parent = 1; line = substr(line, 5) }
 				if (line !~ /^\// || line ~ /^\/+$/) { print "invalid " raw; next }
+				if (parent) {
+					tmp = line
+					sub(/\/+$/, "", tmp)
+					if (tmp !~ /^\/[^\/]+\/.+/) { print "invalid " raw; next }
+				}
 				if (line ~ /[*?[]/) {
 					if (!(raw in excluded) && !seen[raw]++) print "glob " raw
 					next
@@ -562,14 +582,14 @@ pm_migrate_legacy_deny() {
 					}
 					profile_count++
 					if (active + np <= max_paths) {
-						print "app " user[k] " " pkg[k] " 1 " filter
+						print (user[k] == "uid" ? "uid " pkg[k] : "app " user[k] " " pkg[k]) " 1 " filter
 						for (j = 1; j <= np; j++) print "path " path[j]
 						exists[k] = 1; enabled[k] = "1"; count[k] = np; active += np
 						print "app-new " user[k] " " pkg[k] " " np > report
 					} else {
 						# Preserve overflow apps as disabled so boot stays within the
 						# kernel active-path limit without losing any migrated rules.
-						print "app " user[k] " " pkg[k] " 0 " filter
+						print (user[k] == "uid" ? "uid " pkg[k] : "app " user[k] " " pkg[k]) " 0 " filter
 						for (j = 1; j <= np; j++) print "path " path[j]
 						exists[k] = 1; enabled[k] = "0"; count[k] = np
 						print "app-capped " user[k] " " pkg[k] " " np > report

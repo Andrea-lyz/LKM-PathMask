@@ -993,6 +993,8 @@ const EN_TEXT = {
 	"正在撤销恢复...": "Restoring previous backup...",
 	"已还原上次恢复前的配置。": "Previous configuration restored from backup.",
 	"没有找到可还原的备份。": "No backup available to restore.",
+	"黑名单模式不启用共享 Scene 自动识别，请在应用路径中添加 dir:/dev/???/scene_mode_category。":
+		"Shared Scene auto-discovery is inactive in Blacklist mode; add dir:/dev/???/scene_mode_category to individual app rules instead.",
 	"热重载失败，已自动回滚到上一份配置。": "Hot reload failed; automatically rolled back to previous config.",
 	"热重载失败且回滚未确认，请查看诊断。": "Hot reload failed and rollback could not be verified; check diagnostics.",
 	"存在": "Exists",
@@ -2218,7 +2220,9 @@ function updateAutoSceneDebugfsStatus(snapshot = lastSnapshot) {
 	const loaded = !!(snapshot.moduleText || "").trim();
 
 	let message = "";
-	if (loaded && configured !== applied) {
+	if (configured && savedRuleMode(snapshot) === "deny") {
+		message = t("黑名单模式不启用共享 Scene 自动识别，请在应用路径中添加 dir:/dev/???/scene_mode_category。");
+	} else if (loaded && configured !== applied) {
 		message = configured
 			? t("已保存，热重载或重启后开始自动识别")
 			: t("已关闭，热重载或重启后移除已识别路径");
@@ -4519,6 +4523,7 @@ async function reloadSavedSettings(options = {}) {
 async function applyRuleMode() {
 	const mode = currentScope();
 	if (mode === "deny" && !appDirectory) throw new Error(t("新版配置资源不可用，当前模式未更改。"));
+	const legacyFallback = !savedRuleMode() && mode === configuredRuleScope();
 	const reload = reloadCommand();
 	const service = shellQuote(files.service);
 	// Modes are decoupled: switching mode trial-loads that mode's own config
@@ -4553,7 +4558,13 @@ else
 	tfile=${shellQuote(mode === "global" ? files.globalTargets : files.allowTargets)}
 	auto_scene=$(head -n 1 ${shellQuote(files.autoSceneDebugfs)} 2>/dev/null | tr -d '\\r ')
 	case "$auto_scene" in 1|true|True|yes|Yes|on|On) auto_scene=1 ;; *) auto_scene=0 ;; esac
-	if [ "$auto_scene" != 1 ] && ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$tfile" 2>/dev/null; then
+	has_targets=0
+	if grep -Eq '^[[:space:]]*[^#[:space:]]' "$tfile" 2>/dev/null; then
+		has_targets=1
+	elif [ ${legacyFallback ? "1" : "0"} = 1 ] && [ ! -e "$tfile" ] && grep -Eq '^[[:space:]]*[^#[:space:]]' ${shellQuote(files.targets)} 2>/dev/null; then
+		has_targets=1
+	fi
+	if [ "$auto_scene" != 1 ] && [ "$has_targets" != 1 ]; then
 		printf '%s\\n' RULE_MODE_EMPTY_TARGETS >&2
 		exit 35
 	fi
@@ -4630,7 +4641,10 @@ function migrationSummary(output) {
 	if (skipped.length) parts.push(t("已跳过：{0}。", [skipped.join(t("、"))]));
 	const details = [];
 	const list = items => items.slice(0, 6).join(", ") + (items.length > 6 ? " …" : "");
-	const appNameOf = row => row.split(" ")[1] || row;
+	const appNameOf = row => {
+		const parts = row.split(" ");
+		return parts[0] === "uid" && parts[1] ? "UID " + parts[1] : (parts[1] || row);
+	};
 	if (cappedApps.length) details.push(t("已停用保留的应用：{0}", [list(cappedApps.map(appNameOf))]));
 	if (skippedPaths.length) details.push(t("未迁移的路径：{0}", [list(skippedPaths)]));
 	if (missingPaths.length) details.push(t("不存在的路径：{0}", [list(missingPaths)]));
