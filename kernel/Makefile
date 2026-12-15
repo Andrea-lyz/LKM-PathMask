@@ -1,4 +1,4 @@
-obj-m := pathmask.o procguard.o
+obj-m := pathmask.o procguard.o clockguard.o
 
 KDIR := $(KDIR)
 MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -12,6 +12,7 @@ endif
 
 pathmask-y := src/pathmask.o $(DEPS_OBJS_ALL)
 procguard-y := src/procguard.o
+clockguard-y := src/clockguard.o $(DEPS_OBJS_ALL)
 
 ccflags-y += -std=gnu11
 ccflags-y += -Wno-declaration-after-statement

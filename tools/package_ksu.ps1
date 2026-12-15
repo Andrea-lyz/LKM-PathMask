@@ -19,6 +19,7 @@
 param(
     [string]$KoPath = "",
     [string]$ProcguardKoPath = "",
+    [string]$ClockguardKoPath = "",
     [string]$Output = "out\pathmask-ksu.zip",
     [string]$TargetPath,
     [ValidateSet("0", "1")]
@@ -101,6 +102,19 @@ if ($ProcguardKoPath) {
         throw "Missing procguard kernel module: $ProcguardKoPath"
     }
     Copy-Item -LiteralPath $ProcguardKoPath -Destination (Join-Path $StageDir "procguard.ko") -Force
+}
+
+# Optional clockguard companion ko (cross-process POSIX CPU clock guard).
+# Bundled only when explicitly supplied; service.sh tolerates its
+# absence and the WebUI then shows the protection as unavailable.
+if ($ClockguardKoPath) {
+    if (-not [System.IO.Path]::IsPathRooted($ClockguardKoPath)) {
+        $ClockguardKoPath = Join-Path $RepoRoot $ClockguardKoPath
+    }
+    if (-not (Test-Path -LiteralPath $ClockguardKoPath)) {
+        throw "Missing clockguard kernel module: $ClockguardKoPath"
+    }
+    Copy-Item -LiteralPath $ClockguardKoPath -Destination (Join-Path $StageDir "clockguard.ko") -Force
 }
 
 $ModulePropPath = Join-Path $StageDir "module.prop"

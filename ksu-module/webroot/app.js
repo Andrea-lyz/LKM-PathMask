@@ -48,6 +48,8 @@ const LEGACY_MODULE_ID = "nohello-demo";
 const MODULE_NAME = "pathmask";
 const LEGACY_MODULE_NAME = "nohello";
 const PROCGUARD_MODULE_NAME = "procguard";
+const CLOCKGUARD_MODULE_NAME = "clockguard";
+const DEFAULT_CLOCKGUARD_TARGET_COMMS = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd";
 const MODDIR = `/data/adb/modules/${MODULE_ID}`;
 const LEGACY_MODDIR = `/data/adb/modules/${LEGACY_MODULE_ID}`;
 const CONFIGDIR = "/data/adb/pathmask";
@@ -110,6 +112,11 @@ const files = {
 	ko: `${MODDIR}/pathmask.ko`,
 	procguardKo: `${MODDIR}/procguard.ko`,
 	procguardConf: `${CONFIGDIR}/procguard.conf`,
+	clockguardKo: `${MODDIR}/clockguard.ko`,
+	clockguardConf: `${CONFIGDIR}/clockguard.conf`,
+	clockguardActionMode: `${CONFIGDIR}/clockguard_action_mode.conf`,
+	clockguardDenyMode: `${CONFIGDIR}/clockguard_deny_mode.conf`,
+	clockguardTargetComms: `${CONFIGDIR}/clockguard_target_comms.conf`,
 	writeOpPolicy: `${CONFIGDIR}/write_op_policy.conf`,
 	appProfiles: `${CONFIGDIR}/app_profiles.conf`,
 	ruleMode: `${CONFIGDIR}/rule_mode.conf`,
@@ -418,6 +425,18 @@ const EN_TEXT = {
 	"隔离防护已停用": "Isolated-process guard disabled",
 	"隔离进程仍可遍历 /proc；需要时到「防护」页启用。":
 		"Isolated processes can still walk /proc; enable it on the Guard tab when you need it.",
+	"clockguard.ko 缺失": "clockguard.ko is missing",
+	"clockguard.conf 为启用但模块包里没有 clockguard.ko，跨进程 CPU 时钟防护不可用。":
+		"clockguard.conf enables it, but the module package has no clockguard.ko, so the cross-process CPU clock guard is unavailable.",
+	"跨进程 CPU 时钟防护生效中": "Cross-process CPU clock guard active",
+	"clockguard 已加载：精确冻结生效（已冻结 {0} 次，槽位 {1}，策略：{2}）。":
+		"clockguard is loaded: precision freeze active (frozen {0} reads, {1} slots, mode: {2}).",
+	"clockguard 已加载：全局拦截生效（已拦截 {0} 次，返回码：{1}）。":
+		"clockguard is loaded: blanket block active (blocked {0} calls, errno: {1}).",
+	"跨进程 CPU 时钟防护已启用但未加载": "Cross-process CPU clock guard enabled but not loaded",
+	"跨进程 CPU 时钟防护已停用": "Cross-process CPU clock guard disabled",
+	"普通应用仍可读取跨进程 CPU 时钟；需要时到「防护」页启用。":
+		"Regular apps can still read cross-process CPU clocks; enable it on the Guard tab when you need it.",
 	"{0}为空": "{0} is empty",
 	"{0} 模式下没有包名或 UID，service.sh 会跳过加载。":
 		"No package names or UIDs in {0} mode, so service.sh skips the load.",
@@ -687,6 +706,7 @@ const EN_TEXT = {
 	"=== 配置文件 ===": "=== Configuration files ===",
 	"(未采集)": "(not collected)",
 	"=== procguard（隔离防护） ===": "=== procguard (isolated-process guard) ===",
+	"=== clockguard（跨进程 CPU 时钟防护） ===": "=== clockguard (cross-process CPU clock guard) ===",
 	"=== 脚本日志 logcat ===": "=== Script log (logcat) ===",
 	"(无 pathmask 相关 logcat{0})": "(no pathmask logcat lines{0})",
 	"=== dmesg pathmask 相关 ===": "=== dmesg pathmask lines ===",
@@ -709,6 +729,23 @@ const EN_TEXT = {
 		"Enabled but not loaded yet: toggle the switch again or hot reload",
 	"已停用：隔离进程仍可遍历 /proc": "Disabled: isolated processes can still walk /proc",
 	"隔离防护已启用": "Isolated-process guard enabled",
+	"当前模块包未包含 clockguard.ko，防护不可用":
+		"This module package does not include clockguard.ko, so the guard is unavailable",
+	"clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}）":
+		"clockguard loaded: frozen {0} reads (slots={1}, hooked={2}, missed={3})",
+	"clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}）":
+		"clockguard loaded: blocked {0} cross-process clock lookups (policy={1}, hooked={2}, missed={3})",
+	"已停用：普通应用仍可读取跨进程 CPU 时钟":
+		"Disabled: regular apps can still read cross-process CPU clocks",
+	"跨进程 CPU 时钟防护已启用": "Cross-process CPU clock guard enabled",
+	"跨进程 CPU 时钟防护已停用": "Cross-process CPU clock guard disabled",
+	"防护策略已切换为「精准冻结」": "Guard mode switched to precision freeze",
+	"防护策略已切换为「全局拦截」": "Guard mode switched to blanket block",
+	"防护策略已保存为 {0}（将于启用后生效）": "Guard mode saved as {0} (applies when enabled)",
+	"冻结目标已更新并热生效": "Freeze targets updated and hot-applied",
+	"冻结目标已保存（将于启用后生效）": "Freeze targets saved (applies when enabled)",
+	"拦截返回码已切换为 {0}": "Block errno switched to {0}",
+	"拦截返回码已保存为 {0}（将于启用后生效）": "Block errno saved as {0} (applies when enabled)",
 	"开机服务正在准备": "The boot service is starting",
 	"service.sh 已开始执行，正在加载配置。":
 		"service.sh has started and is loading the configuration.",
@@ -804,6 +841,11 @@ const EN_TEXT = {
 		"(No history yet. Every Run diagnostics saves one snapshot.)",
 	"正在启用隔离防护...": "Enabling the isolated-process guard...",
 	"正在停用隔离防护...": "Disabling the isolated-process guard...",
+	"正在启用跨进程 CPU 时钟防护...": "Enabling cross-process CPU clock guard...",
+	"正在停用跨进程 CPU 时钟防护...": "Disabling cross-process CPU clock guard...",
+	"正在切换防护策略...": "Switching clockguard mode...",
+	"正在应用冻结目标...": "Applying freeze target comms...",
+	"正在切换拦截返回码...": "Switching clockguard errno policy...",
 	"正在启用 Scene 自动识别...": "Enabling Scene auto-detection...",
 	"正在停用 Scene 自动识别...": "Disabling Scene auto-detection...",
 	"正在应用 Scene 自动识别...": "Applying Scene auto-detection...",
@@ -821,6 +863,26 @@ const EN_TEXT = {
 	"启用隔离防护(procguard)": "Enable the isolated-process guard (procguard)",
 	"隔离进程会从 zygote 继承 gid 3009(AID_READPROC)，可以遍历全部 <code>/proc/&lt;pid&gt;</code> 并读取任意进程的 mountinfo / cmdline / maps，借此发现 Magisk/KSU 模块挂载(LSPosed Privisolated 披露)。启用后由 procguard.ko 在内核 <code>in_group_p()</code> 处让该 gid 对隔离 UID(90000-99999)失效，<code>/proc/self</code> 不受影响。开关默认关闭，由你决定是否启用。":
 		"Isolated processes inherit gid 3009 (AID_READPROC) from zygote, which lets them walk every <code>/proc/&lt;pid&gt;</code> and read any process's mountinfo / cmdline / maps, exposing Magisk/KSU module mounts (disclosed by LSPosed Privisolated). With the guard on, procguard.ko makes that gid fail for isolated UIDs (90000-99999) inside the kernel's <code>in_group_p()</code>; <code>/proc/self</code> is unaffected. The switch is off by default; enabling it is your call.",
+	"跨进程 CPU 时钟防护": "Cross-process CPU clock guard",
+	"启用跨进程 CPU 时钟防护(clockguard)": "Enable cross-process CPU clock guard (clockguard)",
+	"限制普通应用(UID 10000-19999)与隔离进程(90000-99999)读取其他进程的动态 POSIX CPU 时钟（<code>clock_gettime</code> / <code>clock_getres</code> / <code>timer_create</code>），防止通过 CPU 活动采样关联后台守护进程。标准单调时钟、自身进程与同进程兄弟线程不受影响。开关默认关闭。":
+		"Restricts regular apps (UID 10000-19999) and isolated processes (90000-99999) from reading other processes' dynamic POSIX CPU clocks (<code>clock_gettime</code> / <code>clock_getres</code> / <code>timer_create</code>), preventing CPU activity correlation against background daemons. Standard monotonic clocks, self process, and sibling threads in the same process are unaffected. Off by default.",
+	"拦截返回码": "Block errno policy",
+	"防护策略": "Guard mode",
+	"精准冻结（推荐）": "Precision freeze (Rec.)",
+	"全局拦截": "Blanket block",
+	"精准冻结仅冻结命中目标进程（comm / exe）的跨进程 CPU 时钟增量，普通进程完全放行；全局拦截则拒绝普通应用全部跨进程 CPU 时钟读取。":
+		"Precision freeze freezes CPU clock deltas only for matched target processes (comm / exe) while passing normal processes through; blanket block rejects all cross-process CPU clock reads from regular apps.",
+	"冻结目标进程名": "Frozen target comms",
+	"热更新": "Hot update",
+	"应用目标": "Apply targets",
+	"逗号分隔进程名或可执行文件名（支持末尾 * 前缀匹配，同时匹配 comm 与 exe 基名）；留空并应用则不冻结任何进程。":
+		"Comma-separated process comm or exe basenames (optional trailing * prefix match, matching both comm and exe); applying an empty list freezes no targets.",
+	"热切换": "Hot switch",
+	"EPERM（推荐）": "EPERM (Recommended)",
+	"EINVAL（模拟不存在）": "EINVAL (Absent PID)",
+	"EPERM 显式返回权限拒绝；EINVAL 模拟目标 PID 不存在。两者均在内核写入用户态缓冲前生效，切换立即热更新，不重启 pathmask。":
+		"EPERM explicitly denies permission; EINVAL mimics an absent PID. Both take effect before the kernel touches user buffers and hot-switch without restarting pathmask.",
 	"正在读取状态…": "Reading status…",
 	"写入行为伪装": "Write behaviour masking",
 	"检测方对隐藏路径执行写操作（mkdir / Create / rename / 删除）时返回的错误码策略。切换后自动保存并热重载生效。":
@@ -1015,6 +1077,58 @@ const EN_TEXT = {
 	"[白名单] 已卸载应用": "[Whitelist] Uninstalled app",
 	"[白名单] 不存在路径": "[Whitelist] Missing path",
 	"[全局] 不存在路径": "[Global] Missing path",
+
+	// Home overview cards.
+	"防护能力总览": "Protection overview",
+	"前往防护": "Open guards",
+	"跨进程时钟防护": "Cross-process clock guard",
+	"运行摘要": "Runtime summary",
+	"Scene 自动识别": "Scene auto-detect",
+	"连续失败保护": "Boot failure guard",
+	"健康检查项": "Health checks",
+	"快捷操作": "Quick actions",
+	"编辑隐藏规则": "Edit hidden rules",
+	"配置路径与应用范围": "Paths, whitelist & app scope",
+	"防护与时钟策略": "Guard & clock policy",
+	"隔离防护 / 时钟冻结": "Procguard / clock freeze",
+	"一键生成诊断": "Run diagnostics",
+	"检查内核、日志与规则": "Inspect kernel, logs & rules",
+	"查看运行日志": "View runtime logs",
+	"内核 dmesg 与脚本日志": "Kernel dmesg & service log",
+	"模块包内缺失 procguard.ko": "procguard.ko is missing from the module package",
+	"异常": "Error",
+	"gid 3009 屏蔽运行中 · 已拦截 {0} 次": "gid 3009 hidden · blocked {0} probes",
+	"生效中": "Active",
+	"已配置启用，等待下一次热重载或开关切换": "Enabled in config; waiting for hot reload or toggle",
+	"待生效": "Pending",
+	"未启用 · 隔离进程仍可遍历 /proc": "Disabled · isolated apps can still scan /proc",
+	"未启用": "Off",
+	"精准冻结 · 已冻结 {0} 次 · 槽位 {1}": "Freeze · {0} reads frozen · {1} slots",
+	"精准冻结": "Freeze",
+	"全局拦截 · 已拦截 {0} 次 · {1}": "Block · {0} blocked · {1}",
+	"模块包内缺失 clockguard.ko": "clockguard.ko is missing from the module package",
+	"未启用 · 应用仍可读取跨进程 CPU 时钟": "Disabled · apps can read cross-process CPU clocks",
+	"返回 EACCES / ENOENT，阻断存在性探测": "Returns EACCES / ENOENT to block existence probing",
+	"兼容模式 · 写操作一律返回 ENOENT": "Compatibility mode · all writes return ENOENT",
+	"不拦截写操作，由底层文件系统决定": "Passthrough · native filesystem decides errno",
+	"已启用 {0} 个系统调用（含 faccessat 风险项）": "{0} syscalls enabled (includes risky faccessat)",
+	"注意": "Caution",
+	"已启用 {0} 个安全系统调用兜底": "{0} safe syscall fallbacks enabled",
+	"已关闭 · 仅使用 VFS 层挂钩": "Disabled · VFS hooks only",
+	"已关闭": "Off",
+	"{0} 项异常": "{0} issue(s)",
+	"{0} 项注意": "{0} warning(s)",
+	"全部正常": "Healthy",
+	"{0}：{1}": "{0}: {1}",
+	"当前配置与内核运行状态一致，点击右侧按钮可按需生成完整诊断。": "Config matches running kernel state. Run diagnostics anytime for a full check.",
+	"已开启 {0} 个应用": "{0} apps enabled",
+	"已开启": "On",
+	"黑名单未启用": "Off in blacklist",
+	"{0} 个挂载点": "{0} mount(s)",
+	"未安装": "Not installed",
+	"监视中": "Watching",
+	"触发 {0}/3 次": "Tripped {0}/3",
+	"{0} 项": "{0} check(s)",
 };
 
 /*
@@ -1154,6 +1268,7 @@ function refreshRenderedText() {
 	if (hasSnapshot) {
 		updateSummary(lastSnapshot);
 		renderProcguard(lastSnapshot);
+		renderClockguard(lastSnapshot);
 		if (lastSnapshot.sceneDebugfsState || lastSnapshot.sceneDebugfsPathsText) {
 			updateAutoSceneDebugfsStatus(lastSnapshot);
 		}
@@ -2304,6 +2419,34 @@ function updateHealthList() {
 		items.push({ level: "ok", title: t("隔离防护已停用"), body: t("隔离进程仍可遍历 /proc；需要时到「防护」页启用。") });
 	}
 
+	const cgKoPresent = (snapshot.clockguardKoInfo || "").trim() === "present";
+	const cgLoaded = !!(snapshot.clockguardModuleText || "").trim();
+	const cgEnabled = parseBoolish(snapshot.clockguardConfText, false);
+	const cgAction = normalizeClockguardActionMode(snapshot.clockguardRunningActionMode || snapshot.clockguardActionModeText);
+	const cgMode = normalizeClockguardDenyMode(snapshot.clockguardRunningDenyMode || snapshot.clockguardDenyModeText);
+	if (!cgKoPresent && cgEnabled) {
+		items.push({ level: "warn", title: t("clockguard.ko 缺失"), body: t("clockguard.conf 为启用但模块包里没有 clockguard.ko，跨进程 CPU 时钟防护不可用。") });
+	} else if (cgLoaded) {
+		items.push({
+			level: "ok",
+			title: t("跨进程 CPU 时钟防护生效中"),
+			body: cgAction === "freeze"
+				? t("clockguard 已加载：精确冻结生效（已冻结 {0} 次，槽位 {1}，策略：{2}）。", [
+					(snapshot.clockguardFrozenHits || "").trim() || "0",
+					(snapshot.clockguardFrozenSlots || "").trim() || "0",
+					cgAction,
+				])
+				: t("clockguard 已加载：全局拦截生效（已拦截 {0} 次，返回码：{1}）。", [
+					(snapshot.clockguardHits || "").trim() || "0",
+					cgMode,
+				]),
+		});
+	} else if (cgEnabled) {
+		items.push({ level: "warn", title: t("跨进程 CPU 时钟防护已启用但未加载"), body: t("在「防护」页重新切换一次开关，或点「保存并热重载」。") });
+	} else {
+		items.push({ level: "ok", title: t("跨进程 CPU 时钟防护已停用"), body: t("普通应用仍可读取跨进程 CPU 时钟；需要时到「防护」页启用。") });
+	}
+
 	const autoSceneEnabled = managed !== "deny" && !!$("#autoSceneDebugfsInput")?.checked;
 	if (managed === "deny") {
 		const receipt = /^\d+ (\d+)$/.exec((snapshot.sysAppProfiles || "").trim());
@@ -2394,6 +2537,148 @@ function updateHealthList() {
 	}
 
 	renderHealth(items);
+	renderHomeOverview(snapshot, items);
+}
+
+function setHomePill(selector, text, tone) {
+	const node = $(selector);
+	if (!node) return;
+	node.textContent = text;
+	node.dataset.tone = tone;
+}
+
+function renderHomeOverview(snapshot = lastSnapshot, healthItems = []) {
+	if (!snapshot || !$("#homeGuardsPanel")) return;
+
+	const pgKoPresent = (snapshot.procguardKoInfo || "").trim() === "present";
+	const pgLoaded = !!(snapshot.procguardModuleText || "").trim();
+	const pgEnabled = parseBoolish(snapshot.procguardConfText, false);
+	if (!pgKoPresent && pgEnabled) {
+		setText("#homeProcguardDetail", t("模块包内缺失 procguard.ko"));
+		setHomePill("#homeProcguardPill", t("异常"), "bad");
+	} else if (pgLoaded) {
+		setText("#homeProcguardDetail", t("gid 3009 屏蔽运行中 · 已拦截 {0} 次", [(snapshot.procguardHits || "").trim() || "0"]));
+		setHomePill("#homeProcguardPill", t("生效中"), "ok");
+	} else if (pgEnabled) {
+		setText("#homeProcguardDetail", t("已配置启用，等待下一次热重载或开关切换"));
+		setHomePill("#homeProcguardPill", t("待生效"), "warn");
+	} else {
+		setText("#homeProcguardDetail", t("未启用 · 隔离进程仍可遍历 /proc"));
+		setHomePill("#homeProcguardPill", t("未启用"), "off");
+	}
+
+	const cgKoPresent = (snapshot.clockguardKoInfo || "").trim() === "present";
+	const cgLoaded = !!(snapshot.clockguardModuleText || "").trim();
+	const cgEnabled = parseBoolish(snapshot.clockguardConfText, false);
+	const cgAction = normalizeClockguardActionMode(snapshot.clockguardRunningActionMode || snapshot.clockguardActionModeText);
+	const cgMode = normalizeClockguardDenyMode(snapshot.clockguardRunningDenyMode || snapshot.clockguardDenyModeText);
+	if (!cgKoPresent && cgEnabled) {
+		setText("#homeClockguardDetail", t("模块包内缺失 clockguard.ko"));
+		setHomePill("#homeClockguardPill", t("异常"), "bad");
+	} else if (cgLoaded) {
+		if (cgAction === "freeze") {
+			setText("#homeClockguardDetail", t("精准冻结 · 已冻结 {0} 次 · 槽位 {1}", [
+				(snapshot.clockguardFrozenHits || "").trim() || "0",
+				(snapshot.clockguardFrozenSlots || "").trim() || "0",
+			]));
+			setHomePill("#homeClockguardPill", t("精准冻结"), "ok");
+		} else {
+			setText("#homeClockguardDetail", t("全局拦截 · 已拦截 {0} 次 · {1}", [
+				(snapshot.clockguardHits || "").trim() || "0",
+				cgMode.toUpperCase(),
+			]));
+			setHomePill("#homeClockguardPill", t("全局拦截"), "ok");
+		}
+	} else if (cgEnabled) {
+		setText("#homeClockguardDetail", t("已配置启用，等待下一次热重载或开关切换"));
+		setHomePill("#homeClockguardPill", t("待生效"), "warn");
+	} else {
+		setText("#homeClockguardDetail", t("未启用 · 应用仍可读取跨进程 CPU 时钟"));
+		setHomePill("#homeClockguardPill", t("未启用"), "off");
+	}
+
+	const wpRaw = (snapshot.writePolicyText || "").trim();
+	const wp = ["passthrough", "eacces", "enoent"].includes(wpRaw) ? wpRaw : "passthrough";
+	if (wp === "eacces") {
+		setText("#homeWritePolicyDetail", t("返回 EACCES / ENOENT，阻断存在性探测"));
+		setHomePill("#homeWritePolicyPill", t("伪装不存在"), "ok");
+	} else if (wp === "enoent") {
+		setText("#homeWritePolicyDetail", t("兼容模式 · 写操作一律返回 ENOENT"));
+		setHomePill("#homeWritePolicyPill", t("旧版行为"), "warn");
+	} else {
+		setText("#homeWritePolicyDetail", t("不拦截写操作，由底层文件系统决定"));
+		setHomePill("#homeWritePolicyPill", t("跟随原厂"), "off");
+	}
+
+	const sysHooksOn = parseBoolish(snapshot.enableSyscallHooksText, true);
+	const enabledHooks = sysHooksOn ? [...parseSyscallHooksText(snapshot.syscallHooksText)] : [];
+	if (!sysHooksOn) {
+		setText("#homeSyscallDetail", t("已关闭 · 仅使用 VFS 层挂钩"));
+		setHomePill("#homeSyscallPill", t("已关闭"), "off");
+	} else if (enabledHooks.includes("faccessat")) {
+		setText("#homeSyscallDetail", t("已启用 {0} 个系统调用（含 faccessat 风险项）", [enabledHooks.length]));
+		setHomePill("#homeSyscallPill", t("注意"), "warn");
+	} else {
+		setText("#homeSyscallDetail", t("已启用 {0} 个安全系统调用兜底", [enabledHooks.length]));
+		setHomePill("#homeSyscallPill", t("生效中"), "ok");
+	}
+
+	const badCount = healthItems.filter((item) => item.level === "bad").length;
+	const warnCount = healthItems.filter((item) => item.level === "warn").length;
+	const firstIssue = healthItems.find((item) => item.level !== "ok");
+	if (badCount > 0) {
+		setHomePill("#homeHealthBadge", t("{0} 项异常", [badCount]), "bad");
+	} else if (warnCount > 0) {
+		setHomePill("#homeHealthBadge", t("{0} 项注意", [warnCount]), "warn");
+	} else {
+		setHomePill("#homeHealthBadge", t("全部正常"), "ok");
+	}
+	setText(
+		"#homeHealthSummary",
+		firstIssue
+			? t("{0}：{1}", [firstIssue.title, firstIssue.body])
+			: t("当前配置与内核运行状态一致，点击右侧按钮可按需生成完整诊断。"),
+	);
+
+	const managed = savedRuleMode(snapshot);
+	const scope = runningRuleScope(snapshot) || configuredRuleScope(snapshot);
+	let direntsText;
+	if (managed === "deny") {
+		let dirApps = 0;
+		if (snapshot.appProfilesParsed) {
+			for (const rule of snapshot.appProfilesParsed.values()) {
+				if (rule.enabled && rule.paths.length && rule.filterDirectory) dirApps += 1;
+			}
+		}
+		direntsText = dirApps > 0 ? t("已开启 {0} 个应用", [dirApps]) : t("已关闭");
+	} else {
+		const hideFlag = parseHideDirents(scope === "allow" ? snapshot.allowHideText : snapshot.globalHideText);
+		direntsText = hideFlag ? t("已开启") : t("已关闭");
+	}
+	setText("#homeDirentsValue", direntsText);
+
+	const autoSceneEnabled = parseBoolish(snapshot.autoSceneDebugfsText, DEFAULT_AUTO_SCENE_DEBUGFS);
+	const sceneState = snapshot.sceneDebugfsState || {};
+	let sceneText;
+	if (managed === "deny") {
+		sceneText = t("黑名单未启用");
+	} else if (!autoSceneEnabled) {
+		sceneText = t("已关闭");
+	} else if (sceneState.status === "found" || sceneState.status === "late-found") {
+		const count = linesFromText(snapshot.sceneDebugfsPathsText || "").length;
+		sceneText = t("{0} 个挂载点", [count]);
+	} else if (sceneState.status === "no-package") {
+		sceneText = t("未安装");
+	} else if (sceneState.status === "late-watching" || sceneState.status === "waiting") {
+		sceneText = t("监视中");
+	} else {
+		sceneText = t("已开启");
+	}
+	setText("#homeSceneValue", sceneText);
+
+	const loadFailCount = Number.parseInt(firstLine(snapshot.loadFailCountText), 10) || 0;
+	setText("#homeFailGuardValue", t("触发 {0}/3 次", [loadFailCount]));
+	setText("#homeHealthCountValue", t("{0} 项", [healthItems.length]));
 }
 
 function paginate(text) {
@@ -2784,7 +3069,7 @@ true
 		probeExec(`[ -f ${shellQuote(files.ko)} ] && sha1sum ${shellQuote(files.ko)} 2>&1 | awk '{print $1}' || echo missing`),
 		probeExec(`[ -f ${shellQuote(files.ko)} ] && stat -c '%s' ${shellQuote(files.ko)} 2>&1 || echo missing`),
 		probeExec(`cat /proc/modules 2>&1`),
-		probeExec(`dmesg 2>&1 | grep -Ei 'pathmask|procguard|nohello|module_layout|disagrees|unknown symbol|invalid module|exec format' | tail -n 80`),
+		probeExec(`dmesg 2>&1 | grep -Ei 'pathmask|procguard|clockguard|nohello|module_layout|disagrees|unknown symbol|invalid module|exec format' | tail -n 80`),
 		probeExec(denyResolveScript),
 	]);
 
@@ -2794,7 +3079,7 @@ true
 	const otherLkms = allModules
 		.split(/\r?\n/)
 		.map((l) => l.split(" ")[0])
-		.filter((n) => n && n !== "pathmask" && n !== "procguard" && n !== "nohello");
+		.filter((n) => n && n !== "pathmask" && n !== "procguard" && n !== "clockguard" && n !== "nohello");
 
 	const dmesgRaw = ok(dmesgRes);
 	const dmesgRestrict = ok(dmesgRestrictRes);
@@ -3593,6 +3878,36 @@ function buildProcguardSection(snapshot) {
 	return lines.join("\n");
 }
 
+function buildClockguardSection(snapshot) {
+	const koPresent = (snapshot.clockguardKoInfo || "").trim() === "present";
+	const loaded = !!(snapshot.clockguardModuleText || "").trim();
+	const enabled = parseBoolish(snapshot.clockguardConfText, false);
+	const confAction = normalizeClockguardActionMode(snapshot.clockguardActionModeText);
+	const confMode = normalizeClockguardDenyMode(snapshot.clockguardDenyModeText);
+	const confComms = normalizeClockguardComms(snapshot.clockguardTargetCommsText);
+	const lines = [
+		t("clockguard.ko: {0}", [koPresent ? t("存在") : t("缺失")]),
+		t("clockguard.conf: {0}", [enabled ? t("1（启用）") : t("0（停用）")]),
+		`clockguard_action_mode.conf: ${confAction}`,
+		`clockguard_deny_mode.conf: ${confMode}`,
+		`clockguard_target_comms.conf: ${confComms}`,
+		t(`已加载: {0}`, [loaded ? t("是") : t("否")]),
+	];
+	if (loaded) {
+		lines.push(`action_mode: ${normalizeClockguardActionMode(snapshot.clockguardRunningActionMode || confAction)}`);
+		lines.push(`frozen_hits: ${(snapshot.clockguardFrozenHits || "").trim() || "0"}`);
+		lines.push(`frozen_slots: ${(snapshot.clockguardFrozenSlots || "").trim() || "0"}`);
+		lines.push(`blocked_hits: ${(snapshot.clockguardHits || "").trim() || "0"}`);
+		lines.push(`missed: ${(snapshot.clockguardMissed || "").trim() || "0"}`);
+		lines.push(`hooked_count: ${(snapshot.clockguardHooked || "").trim() || "0"}`);
+		lines.push(`deny_mode: ${normalizeClockguardDenyMode(snapshot.clockguardRunningDenyMode || confMode)}`);
+		if ((snapshot.clockguardRunningComms || "").trim()) {
+			lines.push(`target_comms: ${(snapshot.clockguardRunningComms || "").trim()}`);
+		}
+	}
+	return lines.join("\n");
+}
+
 function buildReport(snapshot = lastSnapshot) {
 	const facts = snapshot.facts;
 	const verdict = snapshot.verdict;
@@ -3624,6 +3939,9 @@ function buildReport(snapshot = lastSnapshot) {
 		"",
 		t("=== procguard（隔离防护） ==="),
 		buildProcguardSection(snapshot),
+		"",
+		t("=== clockguard（跨进程 CPU 时钟防护） ==="),
+		buildClockguardSection(snapshot),
 		"",
 		t("=== 脚本日志 logcat ==="),
 		snapshot.scriptLog && !/^ERROR:/.test(snapshot.scriptLog) && snapshot.scriptLog.trim()
@@ -3743,6 +4061,176 @@ async function setProcguardEnabled(enable) {
 	showToast(enable ? t("隔离防护已启用") : t("隔离防护已停用"));
 }
 
+function normalizeClockguardActionMode(text) {
+	return firstLine(text || "").trim() === "block" ? "block" : "freeze";
+}
+
+function normalizeClockguardDenyMode(text) {
+	return firstLine(text || "").trim() === "einval" ? "einval" : "eperm";
+}
+
+function normalizeClockguardComms(text) {
+	if (text === undefined || text === null) return DEFAULT_CLOCKGUARD_TARGET_COMMS;
+	return String(text)
+		.split(/[\r\n,]+/)
+		.map((s) => s.trim())
+		.filter((s) => s && !s.startsWith("#"))
+		.join(",");
+}
+
+function renderClockguard(snapshot) {
+	const input = $("#clockguardEnableInput");
+	const stats = $("#clockguardStats");
+	const actionRadios = $$('input[name="clockguardActionMode"]');
+	const radios = $$('input[name="clockguardDenyMode"]');
+	const freezeOptions = $("#clockguardFreezeOptions");
+	const blockOptions = $("#clockguardBlockOptions");
+	const commsInput = $("#clockguardTargetCommsInput");
+	const commsBtn = $("#saveClockguardCommsBtn");
+	const koPresent = (snapshot.clockguardKoInfo || "").trim() === "present";
+	const loaded = !!(snapshot.clockguardModuleText || "").trim();
+	const enabled = parseBoolish(snapshot.clockguardConfText, false);
+	const actionMode = normalizeClockguardActionMode(
+		loaded && snapshot.clockguardRunningActionMode
+			? snapshot.clockguardRunningActionMode
+			: snapshot.clockguardActionModeText,
+	);
+	const mode = normalizeClockguardDenyMode(
+		loaded && snapshot.clockguardRunningDenyMode
+			? snapshot.clockguardRunningDenyMode
+			: snapshot.clockguardDenyModeText,
+	);
+	const comms = loaded && snapshot.clockguardRunningComms !== undefined && snapshot.clockguardRunningComms !== null
+		? normalizeClockguardComms(snapshot.clockguardRunningComms)
+		: normalizeClockguardComms(snapshot.clockguardTargetCommsText);
+	for (const radio of actionRadios) {
+		radio.disabled = !koPresent;
+		radio.checked = radio.value === actionMode;
+	}
+	for (const radio of radios) {
+		radio.disabled = !koPresent;
+		radio.checked = radio.value === mode;
+	}
+	if (freezeOptions) freezeOptions.hidden = actionMode !== "freeze";
+	if (blockOptions) blockOptions.hidden = actionMode !== "block";
+	if (commsInput) {
+		commsInput.disabled = !koPresent;
+		if (document.activeElement !== commsInput) commsInput.value = comms;
+	}
+	if (commsBtn) commsBtn.disabled = !koPresent;
+	if (!input || !stats) return;
+	input.disabled = !koPresent;
+	input.checked = enabled || loaded;
+	if (!koPresent) {
+		stats.textContent = t("当前模块包未包含 clockguard.ko，防护不可用");
+		return;
+	}
+	if (loaded) {
+		const frozenHits = (snapshot.clockguardFrozenHits || "").trim() || "0";
+		const frozenSlots = (snapshot.clockguardFrozenSlots || "").trim() || "0";
+		const hits = (snapshot.clockguardHits || "").trim() || "0";
+		const missed = (snapshot.clockguardMissed || "").trim() || "0";
+		const hooked = (snapshot.clockguardHooked || "").trim() || "0";
+		stats.textContent = actionMode === "freeze"
+			? t("clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}）", [frozenHits, frozenSlots, hooked, missed])
+			: t("clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}）", [hits, mode, hooked, missed]);
+	} else if (enabled) {
+		stats.textContent = t("已启用但尚未加载：重新切换一次开关或热重载后生效");
+	} else {
+		stats.textContent = t("已停用：普通应用仍可读取跨进程 CPU 时钟");
+	}
+}
+
+async function applyClockguardWithReceipt(expectedAction, expectedDeny) {
+	const output = await execShell(withReloadLock(`sh ${shellQuote(files.service)} --apply-clockguard`));
+	const lines = linesFromText(output);
+	const ok = lines.some((l) =>
+		l === `PATHMASK_CLOCKGUARD_OK enabled ${expectedAction} ${expectedDeny}`
+		|| l === `PATHMASK_CLOCKGUARD_OK enabled ${expectedDeny}`
+		|| l === "PATHMASK_CLOCKGUARD_OK enabled",
+	);
+	if (!ok)
+		throw new Error(t("设置已保存，但未确认防护状态，请查看诊断。"));
+}
+
+async function setClockguardEnabled(enable) {
+	await writeLines(files.clockguardConf, [enable ? "1" : "0"]);
+	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
+	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
+	try {
+		const output = await execShell(withReloadLock(`sh ${shellQuote(files.service)} --apply-clockguard`));
+		const lines = linesFromText(output);
+		const ok = enable
+			? lines.some((l) => l === `PATHMASK_CLOCKGUARD_OK enabled ${expectedAction} ${expectedDeny}` || l.startsWith("PATHMASK_CLOCKGUARD_OK enabled"))
+			: lines.includes("PATHMASK_CLOCKGUARD_OK disabled");
+		if (!ok)
+			throw new Error(t("设置已保存，但未确认防护状态，请查看诊断。"));
+	} finally {
+		await refreshConfig().catch(() => {});
+	}
+	showToast(enable ? t("跨进程 CPU 时钟防护已启用") : t("跨进程 CPU 时钟防护已停用"));
+}
+
+async function setClockguardActionMode(mode) {
+	const normalized = normalizeClockguardActionMode(mode);
+	await writeLines(files.clockguardActionMode, [normalized]);
+	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
+	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
+		|| !!(lastSnapshot.clockguardModuleText || "").trim()
+		|| !!$("#clockguardEnableInput")?.checked;
+	try {
+		if (shouldApply) {
+			await applyClockguardWithReceipt(normalized, expectedDeny);
+		}
+	} finally {
+		await refreshConfig().catch(() => {});
+	}
+	if (shouldApply) {
+		showToast(normalized === "freeze" ? t("防护策略已切换为「精准冻结」") : t("防护策略已切换为「全局拦截」"));
+	} else {
+		showToast(t("防护策略已保存为 {0}（将于启用后生效）", [normalized]));
+	}
+}
+
+async function setClockguardDenyMode(mode) {
+	const normalized = normalizeClockguardDenyMode(mode);
+	await writeLines(files.clockguardDenyMode, [normalized]);
+	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
+	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
+		|| !!(lastSnapshot.clockguardModuleText || "").trim()
+		|| !!$("#clockguardEnableInput")?.checked;
+	try {
+		if (shouldApply) {
+			await applyClockguardWithReceipt(expectedAction, normalized);
+		}
+	} finally {
+		await refreshConfig().catch(() => {});
+	}
+	showToast(
+		shouldApply
+			? t("拦截返回码已切换为 {0}", [normalized.toUpperCase()])
+			: t("拦截返回码已保存为 {0}（将于启用后生效）", [normalized.toUpperCase()]),
+	);
+}
+
+async function saveClockguardTargetComms() {
+	const normalized = normalizeClockguardComms($("#clockguardTargetCommsInput")?.value || "");
+	await writeLines(files.clockguardTargetComms, normalized ? [normalized] : []);
+	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
+	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
+	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
+		|| !!(lastSnapshot.clockguardModuleText || "").trim()
+		|| !!$("#clockguardEnableInput")?.checked;
+	try {
+		if (shouldApply) {
+			await applyClockguardWithReceipt(expectedAction, expectedDeny);
+		}
+	} finally {
+		await refreshConfig().catch(() => {});
+	}
+	showToast(shouldApply ? t("冻结目标已更新并热生效") : t("冻结目标已保存（将于启用后生效）"));
+}
+
 async function refreshConfig() {
 	const seq = ++configRefreshSeq;
 	const [
@@ -3778,6 +4266,20 @@ async function refreshConfig() {
 		procguardHits,
 		procguardMissed,
 		procguardGid,
+		clockguardConfText,
+		clockguardActionModeText,
+		clockguardDenyModeText,
+		clockguardTargetCommsText,
+		clockguardModuleText,
+		clockguardKoInfo,
+		clockguardHits,
+		clockguardFrozenHits,
+		clockguardFrozenSlots,
+		clockguardMissed,
+		clockguardHooked,
+		clockguardRunningActionMode,
+		clockguardRunningDenyMode,
+		clockguardRunningComms,
 		koInfo,
 		moduleFlags,
 		legacyConfigInfo,
@@ -3819,6 +4321,20 @@ async function refreshConfig() {
 		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/blocked_hits || true`),
 		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/missed || true`),
 		safeExec(`[ -f /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid ] && cat /sys/module/${PROCGUARD_MODULE_NAME}/parameters/target_gid || true`),
+		readFile(files.clockguardConf),
+		readFile(files.clockguardActionMode),
+		readFile(files.clockguardDenyMode),
+		readFileOrDefault(files.clockguardTargetComms, [DEFAULT_CLOCKGUARD_TARGET_COMMS]),
+		safeExec(`grep '^${CLOCKGUARD_MODULE_NAME} ' /proc/modules || true`),
+		safeExec(`[ -f ${shellQuote(files.clockguardKo)} ] && echo present || echo missing`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/blocked_hits ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/blocked_hits || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_hits ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_hits || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_slots ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_slots || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/missed ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/missed || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hooked_count ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hooked_count || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/action_mode ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/action_mode || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/deny_mode ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/deny_mode || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/target_comms ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/target_comms || true`),
 		safeExec(`[ -f ${shellQuote(files.ko)} ] && ls -l ${shellQuote(files.ko)} || echo missing`),
 		safeExec(`ls -1 ${shellQuote(MODDIR)}/disable ${shellQuote(MODDIR)}/remove 2>/dev/null || true`),
 		safeExec(`[ -d ${shellQuote(LEGACY_CONFIGDIR)} ] && echo ${shellQuote(LEGACY_CONFIGDIR)} || true`),
@@ -3917,6 +4433,20 @@ async function refreshConfig() {
 		procguardHits,
 		procguardMissed,
 		procguardGid,
+		clockguardConfText,
+		clockguardActionModeText,
+		clockguardDenyModeText,
+		clockguardTargetCommsText,
+		clockguardModuleText,
+		clockguardKoInfo,
+		clockguardHits,
+		clockguardFrozenHits,
+		clockguardFrozenSlots,
+		clockguardMissed,
+		clockguardHooked,
+		clockguardRunningActionMode,
+		clockguardRunningDenyMode,
+		clockguardRunningComms,
 		writePolicyText,
 		koInfo,
 		moduleFlags,
@@ -3936,6 +4466,7 @@ async function refreshConfig() {
 	updateSummary(lastSnapshot);
 	renderMigrationNotice(lastSnapshot);
 	renderProcguard(lastSnapshot);
+	renderClockguard(lastSnapshot);
 	updateAutoSceneDebugfsStatus(lastSnapshot);
 	updateHealthList();
 	scheduleBootPolling(lastSnapshot.bootState);
@@ -4469,7 +5000,7 @@ if grep -q '^${MODULE_NAME} ' /proc/modules 2>/dev/null; then rmmod ${MODULE_NAM
 if grep -q '^${MODULE_NAME} ' /proc/modules 2>/dev/null; then exit 21; fi
 PATHMASK_REQUIRE_RELOAD_RECEIPT=1 PATHMASK_RESET_FAIL_GUARD=1 PATHMASK_IGNORE_FAIL_GUARD=1 PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=5 sh ${shellQuote(files.service)}
 rc=$?
-dmesg | grep -Ei 'pathmask|procguard|nohello|unknown symbol|invalid module|exec format|module_layout' | tail -n 30
+dmesg | grep -Ei 'pathmask|procguard|clockguard|nohello|unknown symbol|invalid module|exec format|module_layout' | tail -n 30
 exit "$rc"`;
 }
 
@@ -5047,7 +5578,7 @@ getprop ro.build.version.release 2>/dev/null || true
 getprop ro.product.manufacturer 2>/dev/null || true
 getprop ro.product.device 2>/dev/null || true
 echo '--- modules ---'
-grep -E '^(pathmask|procguard|nohello) ' /proc/modules 2>/dev/null || true
+grep -E '^(pathmask|procguard|clockguard|nohello) ' /proc/modules 2>/dev/null || true
 echo '--- module files ---'
 ls -l ${shellQuote(MODDIR)} 2>/dev/null || true
 ls -l ${shellQuote(LEGACY_MODDIR)} 2>/dev/null || true
@@ -5055,6 +5586,8 @@ echo '--- sysfs parameters ---'
 for f in /sys/module/pathmask/parameters/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
 echo '--- procguard parameters ---'
 for f in /sys/module/procguard/parameters/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
+echo '--- clockguard parameters ---'
+for f in /sys/module/clockguard/parameters/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
 echo '--- load failure guard ---'
 [ -f ${shellQuote(files.failCount)} ] && echo "load_fail_count=$(cat ${shellQuote(files.failCount)} 2>/dev/null)" || echo "load_fail_count=0"
 [ -f ${shellQuote(files.failReason)} ] && echo "load_fail_reason=$(cat ${shellQuote(files.failReason)} 2>/dev/null)"
@@ -5496,6 +6029,18 @@ $("#draftPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal
 $("#batchPathHelpBtn")?.addEventListener("click", () => openModal("pathHelpModal"));
 $("#modePreviewApplyBtn")?.addEventListener("click", () =>
 	runAction(t("正在应用所选模式..."), applyRuleMode).catch(() => {}));
+$("#homeOpenGuardsBtn")?.addEventListener("click", () => switchTab("procguard"));
+$("#homeProcguardRow")?.addEventListener("click", () => switchTab("procguard"));
+$("#homeClockguardRow")?.addEventListener("click", () => switchTab("procguard"));
+$("#homeWritePolicyRow")?.addEventListener("click", () => switchTab("procguard"));
+$("#homeSyscallRow")?.addEventListener("click", () => switchTab("general"));
+$("#homeQuickRulesBtn")?.addEventListener("click", () => switchTab("apps"));
+$("#homeQuickGuardBtn")?.addEventListener("click", () => switchTab("procguard"));
+$("#homeQuickDiagBtn")?.addEventListener("click", () => {
+	switchTab("diagnosis");
+	runReadAction("diagnostics", t("正在生成诊断..."), refreshDiagnostics).catch(() => {});
+});
+$("#homeQuickLogsBtn")?.addEventListener("click", () => switchTab("logs"));
 $("#donateBtn").addEventListener("click", () => openModal("donateModal"));
 $("#historyBtn").addEventListener("click", () => runReadAction("history", t("正在加载历史诊断..."), openHistoryModal).catch(() => {}));
 $("#historyCopyBtn").addEventListener("click", () => copyText($("#historyView").value).catch((error) => showToast(error.message)));
@@ -5510,6 +6055,19 @@ $("#procguardEnableInput").addEventListener("change", () => {
 	const enable = $("#procguardEnableInput").checked;
 	runAction(enable ? t("正在启用隔离防护...") : t("正在停用隔离防护..."), () => setProcguardEnabled(enable)).catch(() => refreshConfig());
 });
+$("#clockguardEnableInput")?.addEventListener("change", () => {
+	const enable = $("#clockguardEnableInput").checked;
+	runAction(enable ? t("正在启用跨进程 CPU 时钟防护...") : t("正在停用跨进程 CPU 时钟防护..."), () => setClockguardEnabled(enable)).catch(() => refreshConfig());
+});
+for (const radio of $$('input[name="clockguardActionMode"]')) {
+	radio.addEventListener("change", () => runAction(t("正在切换防护策略..."), () => setClockguardActionMode(radio.value)).catch(() => refreshConfig()));
+}
+$("#saveClockguardCommsBtn")?.addEventListener("click", () => {
+	runAction(t("正在应用冻结目标..."), saveClockguardTargetComms).catch(() => refreshConfig());
+});
+for (const radio of $$('input[name="clockguardDenyMode"]')) {
+	radio.addEventListener("change", () => runAction(t("正在切换拦截返回码..."), () => setClockguardDenyMode(radio.value)).catch(() => refreshConfig()));
+}
 for (const radio of $$('input[name="writePolicy"]')) {
 	radio.addEventListener("change", () => runAction(t("正在应用写入伪装策略..."), applyWritePolicy).catch(() => refreshConfig()));
 }

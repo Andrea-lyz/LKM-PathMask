@@ -8,6 +8,8 @@ KO_NAME=pathmask.ko
 KO_PATH="$MODDIR/$KO_NAME"
 PROC_GUARD_KO_NAME=procguard.ko
 PROC_GUARD_KO_PATH="$MODDIR/$PROC_GUARD_KO_NAME"
+CLOCK_GUARD_KO_NAME=clockguard.ko
+CLOCK_GUARD_KO_PATH="$MODDIR/$CLOCK_GUARD_KO_NAME"
 SCENE_WATCH_SCRIPT="$MODDIR/scene-debugfs-watch.sh"
 SCENE_PACKAGE="com.omarea.vtools"
 PERSIST_DIR="/data/adb/pathmask"
@@ -30,6 +32,10 @@ MOD_SYSCALL_HOOKS_CONFIG="$MODDIR/syscall_hooks.conf"
 MOD_WRITE_OP_POLICY_CONFIG="$MODDIR/write_op_policy.conf"
 MOD_AUTO_SCENE_DEBUGFS_CONFIG="$MODDIR/auto_scene_debugfs.conf"
 MOD_PROC_GUARD_CONFIG="$MODDIR/procguard.conf"
+MOD_CLOCK_GUARD_CONFIG="$MODDIR/clockguard.conf"
+MOD_CLOCK_GUARD_ACTION_MODE_CONFIG="$MODDIR/clockguard_action_mode.conf"
+MOD_CLOCK_GUARD_DENY_MODE_CONFIG="$MODDIR/clockguard_deny_mode.conf"
+MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG="$MODDIR/clockguard_target_comms.conf"
 MOD_APP_PROFILES_CONFIG="$MODDIR/app_profiles.conf"
 
 CONFIG_PATH="$PERSIST_DIR/target_path.conf"
@@ -50,6 +56,10 @@ SYSCALL_HOOKS_CONFIG="$PERSIST_DIR/syscall_hooks.conf"
 WRITE_OP_POLICY_CONFIG="$PERSIST_DIR/write_op_policy.conf"
 AUTO_SCENE_DEBUGFS_CONFIG="$PERSIST_DIR/auto_scene_debugfs.conf"
 PROC_GUARD_CONFIG="$PERSIST_DIR/procguard.conf"
+CLOCK_GUARD_CONFIG="$PERSIST_DIR/clockguard.conf"
+CLOCK_GUARD_ACTION_MODE_CONFIG="$PERSIST_DIR/clockguard_action_mode.conf"
+CLOCK_GUARD_DENY_MODE_CONFIG="$PERSIST_DIR/clockguard_deny_mode.conf"
+CLOCK_GUARD_TARGET_COMMS_CONFIG="$PERSIST_DIR/clockguard_target_comms.conf"
 APP_PROFILES_CONFIG="$PERSIST_DIR/app_profiles.conf"
 RULE_MODE_CONFIG="$PERSIST_DIR/rule_mode.conf"
 MIGRATION_REPORT_PATH="$PERSIST_DIR/v2_migration_report"
@@ -343,6 +353,10 @@ init_persistent_config() {
 		WRITE_OP_POLICY_CONFIG="$MOD_WRITE_OP_POLICY_CONFIG"
 		AUTO_SCENE_DEBUGFS_CONFIG="$MOD_AUTO_SCENE_DEBUGFS_CONFIG"
 		PROC_GUARD_CONFIG="$MOD_PROC_GUARD_CONFIG"
+		CLOCK_GUARD_CONFIG="$MOD_CLOCK_GUARD_CONFIG"
+		CLOCK_GUARD_ACTION_MODE_CONFIG="$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG"
+		CLOCK_GUARD_DENY_MODE_CONFIG="$MOD_CLOCK_GUARD_DENY_MODE_CONFIG"
+		CLOCK_GUARD_TARGET_COMMS_CONFIG="$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG"
 		APP_PROFILES_CONFIG="$MOD_APP_PROFILES_CONFIG"
 		return
 	fi
@@ -404,6 +418,10 @@ init_persistent_config() {
 	seed_config_file "$WRITE_OP_POLICY_CONFIG" "$MOD_WRITE_OP_POLICY_CONFIG" "passthrough"
 	seed_config_file "$AUTO_SCENE_DEBUGFS_CONFIG" "$MOD_AUTO_SCENE_DEBUGFS_CONFIG" "0"
 	seed_config_file "$PROC_GUARD_CONFIG" "$MOD_PROC_GUARD_CONFIG" "0"
+	seed_config_file "$CLOCK_GUARD_CONFIG" "$MOD_CLOCK_GUARD_CONFIG" "0"
+	seed_config_file "$CLOCK_GUARD_ACTION_MODE_CONFIG" "$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG" "freeze"
+	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "eperm"
+	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
 	# Don't change the config's existence while an explicit apply is staging
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
 	if [ -z "${PATHMASK_PROFILE_REQUEST:-}" ]; then
@@ -1356,6 +1374,84 @@ apply_procguard() {
 	fi
 }
 
+clockguard_enabled() {
+	[ "$(head -n 1 "$CLOCK_GUARD_CONFIG" 2>/dev/null | tr -d '\r ')" = "1" ]
+}
+
+clockguard_action_mode() {
+	_cg_action="$(head -n 1 "$CLOCK_GUARD_ACTION_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_action" in
+		block) printf 'block\n' ;;
+		*) printf 'freeze\n' ;;
+	esac
+}
+
+clockguard_deny_mode() {
+	_cg_mode="$(head -n 1 "$CLOCK_GUARD_DENY_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_mode" in
+		einval) printf 'einval\n' ;;
+		*) printf 'eperm\n' ;;
+	esac
+}
+
+clockguard_target_comms() {
+	if [ ! -f "$CLOCK_GUARD_TARGET_COMMS_CONFIG" ]; then
+		printf 'keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd\n'
+		return 0
+	fi
+	awk '
+		{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+		$0 == "" || /^#/ { next }
+		{ out = (out == "" ? $0 : out "," $0) }
+		END { print out }
+	' "$CLOCK_GUARD_TARGET_COMMS_CONFIG" 2>/dev/null
+}
+
+load_clockguard() {
+	_cg_action="$(clockguard_action_mode)"
+	_cg_mode="$(clockguard_deny_mode)"
+	_cg_comms="$(clockguard_target_comms)"
+	if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+		if [ -w /sys/module/clockguard/parameters/action_mode ]; then
+			printf '%s\n' "$_cg_action" > /sys/module/clockguard/parameters/action_mode 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/deny_mode ]; then
+			printf '%s\n' "$_cg_mode" > /sys/module/clockguard/parameters/deny_mode 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/target_comms ]; then
+			printf '%s\n' "$_cg_comms" > /sys/module/clockguard/parameters/target_comms 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/block_cross_proc ]; then
+			printf '1\n' > /sys/module/clockguard/parameters/block_cross_proc 2>/dev/null || true
+		fi
+		return 0
+	fi
+	[ -f "$CLOCK_GUARD_KO_PATH" ] || return 1
+	insmod "$CLOCK_GUARD_KO_PATH" action_mode="$_cg_action" deny_mode="$_cg_mode" target_comms="$_cg_comms" || return 1
+	grep -q '^clockguard ' /proc/modules 2>/dev/null || return 1
+	log_i "loaded $CLOCK_GUARD_KO_PATH action_mode=$_cg_action deny_mode=$_cg_mode"
+	return 0
+}
+
+apply_clockguard() {
+	if clockguard_enabled; then
+		if ! load_clockguard; then
+			printf 'clockguard did not load\n' >&2
+			return 1
+		fi
+		printf 'PATHMASK_CLOCKGUARD_OK enabled %s %s\n' "$(clockguard_action_mode)" "$(clockguard_deny_mode)"
+	else
+		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+			rmmod clockguard || return 1
+		fi
+		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+			printf 'clockguard is still loaded\n' >&2
+			return 1
+		fi
+		printf 'PATHMASK_CLOCKGUARD_OK disabled\n'
+	fi
+}
+
 if [ "${1:-}" = "--check-app-profiles" ]; then
 	if [ "$#" -eq 2 ] && profile_compile "$2" 1; then
 		exit 0
@@ -1556,6 +1652,12 @@ if [ "${1:-}" = "--apply-procguard" ]; then
 	exit "$?"
 fi
 
+if [ "${1:-}" = "--apply-clockguard" ]; then
+	[ "$#" -eq 1 ] || exit 2
+	apply_clockguard
+	exit "$?"
+fi
+
 # Pause writes a stop sentinel before unloading so the background watcher
 # cannot race it and restore the module. A normal boot or explicit WebUI hot
 # reload starts a fresh service run and clears the sentinel. An internal late-
@@ -1580,6 +1682,10 @@ write_boot_state "init" "" ""
 # Companion settings are independent of whether PathMask has any paths.
 if procguard_enabled && ! load_procguard; then
 	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
+fi
+
+if clockguard_enabled && ! load_clockguard; then
+	log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
 fi
 
 if [ -n "${PATHMASK_LOAD_FAIL_LIMIT:-}" ]; then

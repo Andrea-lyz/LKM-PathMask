@@ -97,6 +97,8 @@ const markup = markupKeys();
  *   "  {0} -> {1}"      package -> uid, uid falls back to t("(未解析)")
  *   "procguard.ko: {0}" {0} is t("存在") / t("缺失")
  *   "procguard.conf: {0}"  {0} is t("1（启用）") / t("0（停用）")
+ *   "clockguard.ko: {0}" {0} is t("存在") / t("缺失")
+ *   "clockguard.conf: {0}"  {0} is t("1（启用）") / t("0（停用）")
  *   "({0})"             parenthesised, {0} is an already-translated reason
  *
  * Listed by hand on purpose: the exemption has to be reviewed to grow.
@@ -107,6 +109,8 @@ const NEUTRAL_KEYS = new Set([
 	"  {0} -> {1}",
 	"procguard.ko: {0}",
 	"procguard.conf: {0}",
+	"clockguard.ko: {0}",
+	"clockguard.conf: {0}",
 	"({0})",
 ]);
 
