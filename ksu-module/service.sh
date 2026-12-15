@@ -30,6 +30,7 @@ MOD_WAIT_SECONDS_CONFIG="$MODDIR/wait_seconds.conf"
 MOD_ENABLE_SYSCALL_HOOKS_CONFIG="$MODDIR/enable_syscall_hooks.conf"
 MOD_SYSCALL_HOOKS_CONFIG="$MODDIR/syscall_hooks.conf"
 MOD_WRITE_OP_POLICY_CONFIG="$MODDIR/write_op_policy.conf"
+MOD_SYMRES_CONFIG="$MODDIR/symres.conf"
 MOD_AUTO_SCENE_DEBUGFS_CONFIG="$MODDIR/auto_scene_debugfs.conf"
 MOD_PROC_GUARD_CONFIG="$MODDIR/procguard.conf"
 MOD_CLOCK_GUARD_CONFIG="$MODDIR/clockguard.conf"
@@ -54,6 +55,7 @@ WAIT_SECONDS_CONFIG="$PERSIST_DIR/wait_seconds.conf"
 ENABLE_SYSCALL_HOOKS_CONFIG="$PERSIST_DIR/enable_syscall_hooks.conf"
 SYSCALL_HOOKS_CONFIG="$PERSIST_DIR/syscall_hooks.conf"
 WRITE_OP_POLICY_CONFIG="$PERSIST_DIR/write_op_policy.conf"
+SYMRES_CONFIG="$PERSIST_DIR/symres.conf"
 AUTO_SCENE_DEBUGFS_CONFIG="$PERSIST_DIR/auto_scene_debugfs.conf"
 PROC_GUARD_CONFIG="$PERSIST_DIR/procguard.conf"
 CLOCK_GUARD_CONFIG="$PERSIST_DIR/clockguard.conf"
@@ -79,6 +81,7 @@ WAIT_SECONDS=60
 ENABLE_SYSCALL_HOOKS=0
 SYSCALL_HOOKS=""
 WRITE_OP_POLICY=passthrough
+SYMRES=auto
 AUTO_SCENE_DEBUGFS=0
 SCENE_DEBUGFS_PATHS=""
 SCENE_DEBUGFS_COUNT=0
@@ -351,6 +354,7 @@ init_persistent_config() {
 		ENABLE_SYSCALL_HOOKS_CONFIG="$MOD_ENABLE_SYSCALL_HOOKS_CONFIG"
 		SYSCALL_HOOKS_CONFIG="$MOD_SYSCALL_HOOKS_CONFIG"
 		WRITE_OP_POLICY_CONFIG="$MOD_WRITE_OP_POLICY_CONFIG"
+		SYMRES_CONFIG="$MOD_SYMRES_CONFIG"
 		AUTO_SCENE_DEBUGFS_CONFIG="$MOD_AUTO_SCENE_DEBUGFS_CONFIG"
 		PROC_GUARD_CONFIG="$MOD_PROC_GUARD_CONFIG"
 		CLOCK_GUARD_CONFIG="$MOD_CLOCK_GUARD_CONFIG"
@@ -416,6 +420,7 @@ init_persistent_config() {
 	seed_config_file "$ENABLE_SYSCALL_HOOKS_CONFIG" "$MOD_ENABLE_SYSCALL_HOOKS_CONFIG" "1"
 	seed_config_file "$SYSCALL_HOOKS_CONFIG" "$MOD_SYSCALL_HOOKS_CONFIG" "newfstatat,statx,faccessat2,readlinkat,openat,openat2"
 	seed_config_file "$WRITE_OP_POLICY_CONFIG" "$MOD_WRITE_OP_POLICY_CONFIG" "passthrough"
+	seed_config_file "$SYMRES_CONFIG" "$MOD_SYMRES_CONFIG" "auto"
 	seed_config_file "$AUTO_SCENE_DEBUGFS_CONFIG" "$MOD_AUTO_SCENE_DEBUGFS_CONFIG" "0"
 	seed_config_file "$PROC_GUARD_CONFIG" "$MOD_PROC_GUARD_CONFIG" "0"
 	seed_config_file "$CLOCK_GUARD_CONFIG" "$MOD_CLOCK_GUARD_CONFIG" "0"
@@ -1407,10 +1412,26 @@ clockguard_target_comms() {
 	' "$CLOCK_GUARD_TARGET_COMMS_CONFIG" 2>/dev/null
 }
 
+read_symres_mode() {
+	SYMRES=auto
+	if [ -f "$SYMRES_CONFIG" ]; then
+		SYMRES="$(head -n 1 "$SYMRES_CONFIG" | tr -d '\r ')"
+	fi
+	case "$SYMRES" in
+		auto|kallrecon|probe) ;;
+		*)
+			log_i "unsupported symres=$SYMRES, fallback to auto"
+			SYMRES=auto
+			;;
+	esac
+}
+
 load_clockguard() {
 	_cg_action="$(clockguard_action_mode)"
 	_cg_mode="$(clockguard_deny_mode)"
 	_cg_comms="$(clockguard_target_comms)"
+	read_symres_mode
+	_cg_symres="$SYMRES"
 	if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
 		if [ -w /sys/module/clockguard/parameters/action_mode ]; then
 			printf '%s\n' "$_cg_action" > /sys/module/clockguard/parameters/action_mode 2>/dev/null || return 1
@@ -1427,9 +1448,9 @@ load_clockguard() {
 		return 0
 	fi
 	[ -f "$CLOCK_GUARD_KO_PATH" ] || return 1
-	insmod "$CLOCK_GUARD_KO_PATH" action_mode="$_cg_action" deny_mode="$_cg_mode" target_comms="$_cg_comms" || return 1
+	insmod "$CLOCK_GUARD_KO_PATH" action_mode="$_cg_action" deny_mode="$_cg_mode" target_comms="$_cg_comms" symres="$_cg_symres" || return 1
 	grep -q '^clockguard ' /proc/modules 2>/dev/null || return 1
-	log_i "loaded $CLOCK_GUARD_KO_PATH action_mode=$_cg_action deny_mode=$_cg_mode"
+	log_i "loaded $CLOCK_GUARD_KO_PATH action_mode=$_cg_action deny_mode=$_cg_mode symres=$_cg_symres"
 	return 0
 }
 
@@ -1993,9 +2014,11 @@ if [ "$AUTO_SCENE_DEBUGFS" = "1" ] && [ "$SCENE_DEBUGFS_COUNT" -gt 0 ]; then
 	write_scene_debugfs_state "found" "0" "discovered $SCENE_DEBUGFS_COUNT matching mount(s) before insmod"
 fi
 
-if insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE"; then
+read_symres_mode
+INSMOD_ERR=""
+if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE" symres="$SYMRES" 2>&1)"; then
 	reset_load_failure_guard
-	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE"
+	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE symres=$SYMRES"
 	if [ "$PROFILE_MODE" = "1" ] || [ -n "$PROFILE_REQUEST" ]; then
 		PROFILE_GENERATION="${PROFILE_REQUEST:-$(date +%s)$$}"
 		if ! pm_apply_app_profiles "$PROFILE_GENERATION"; then
@@ -2017,8 +2040,14 @@ if insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" s
 		write_scene_debugfs_state "disabled" "0" ""
 	fi
 else
-	log_e "failed to load $KO_PATH"
-	record_load_failure "insmod failed: $KO_PATH"
+	INSMOD_ERR="$(printf '%s' "$INSMOD_ERR" | tr '\r\n' '  ' | sed 's/^[ \t]*//;s/[ \t]*$//')"
+	if [ -n "$INSMOD_ERR" ]; then
+		log_e "failed to load $KO_PATH: $INSMOD_ERR"
+		record_load_failure "insmod failed: $KO_PATH ($INSMOD_ERR)"
+	else
+		log_e "failed to load $KO_PATH"
+		record_load_failure "insmod failed: $KO_PATH"
+	fi
 	write_boot_state "failed-insmod" "$KO_PATH" ""
 	exit 1
 fi

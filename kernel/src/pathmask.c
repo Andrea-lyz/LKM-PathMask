@@ -30,8 +30,7 @@
 #include <asm/syscall.h>
 #include <asm/unistd.h>
 
-#include "core.h"
-#include "hint.h"
+#include "symres.h"
 
 #define PM_LOG_PREFIX "pathmask: "
 
@@ -302,44 +301,47 @@ static int __nocfi pm_invoke_close_fd(unsigned int fd)
 	return pm_close_fd(fd);
 }
 
-static unsigned long __nocfi pm_resolve(const char *name)
+static char symres[16] = "auto";
+module_param_string(symres, symres, sizeof(symres), 0444);
+MODULE_PARM_DESC(symres,
+	"Symbol resolution mode: auto (KallRecon with kretprobe fallback), kallrecon, or probe");
+
+static struct pm_symres_state pm_symres;
+
+static int pm_symres_method_get(char *buf, const struct kernel_param *kp)
 {
-	unsigned long addr;
-
-	addr = kallrecon_klp(name);
-	if (!addr)
-		addr = kallsyms_name_to_addr(name);
-
-	return addr;
+	return sprintf(buf, "%s\n", pm_symres_method_str(&pm_symres));
 }
 
-static int pm_symrecon_init(void)
+static const struct kernel_param_ops pm_symres_method_ops = {
+	.get = pm_symres_method_get,
+};
+module_param_cb(symres_method, &pm_symres_method_ops, NULL, 0444);
+MODULE_PARM_DESC(symres_method,
+	"Actual symbol resolution backend used at load time");
+
+static int pm_kallrecon_status_get(char *buf, const struct kernel_param *kp)
 {
-	struct kallrecon_hint hint = {
-		.scan_back = 0x2000000,
-	};
-
-	find_kallsyms_base();
-	if (kallrecon_fail_reason() == KALLRECON_NO_OFFSETS) {
-		pr_info(PM_LOG_PREFIX "offsets not found; retrying with 32 MiB scan window\n");
-		kallrecon_supply(&hint);
-		find_kallsyms_base();
-	}
-	if (!klnum_val || !kallrecon_klp) {
-		pr_err(PM_LOG_PREFIX "kallsyms recovery failed\n");
-		return -ENODATA;
-	}
-
-	pr_info(PM_LOG_PREFIX "kallsyms ready, %u symbols\n", klnum_val);
-	return 0;
+	return sprintf(buf, "%s\n", pm_symres.kallrecon_status ?: "uninit");
 }
+
+static const struct kernel_param_ops pm_kallrecon_status_ops = {
+	.get = pm_kallrecon_status_get,
+};
+module_param_cb(kallrecon_status, &pm_kallrecon_status_ops, NULL, 0444);
+MODULE_PARM_DESC(kallrecon_status,
+	"KallRecon initialization status at load time");
 
 static int resolve_path_helpers(void)
 {
 	if (!pm_kern_path)
-		pm_kern_path = (pm_kern_path_t) pm_resolve("kern_path");
+		pm_kern_path = (pm_kern_path_t) pm_symres_lookup(&pm_symres,
+								 "kern_path",
+								 PM_LOG_PREFIX);
 	if (!pm_path_put)
-		pm_path_put = (pm_path_put_t) pm_resolve("path_put");
+		pm_path_put = (pm_path_put_t) pm_symres_lookup(&pm_symres,
+							       "path_put",
+							       PM_LOG_PREFIX);
 
 	if (!pm_kern_path || !pm_path_put)
 		return -ENOENT;
@@ -351,9 +353,14 @@ static int resolve_path_helpers(void)
 	 * we just don't hook openat at all.
 	 */
 	if (!pm_close_fd)
-		pm_close_fd = (pm_close_fd_t) pm_resolve("close_fd");
+		pm_close_fd = (pm_close_fd_t) pm_symres_lookup(&pm_symres,
+							       "close_fd",
+							       PM_LOG_PREFIX);
 
-	pr_info(PM_LOG_PREFIX "resolved VFS path helpers via kallsyms\n");
+	pr_info(PM_LOG_PREFIX
+		"resolved VFS path helpers via %s (symres=%s, kallrecon=%s)\n",
+		pm_symres_method_str(&pm_symres), symres,
+		pm_symres.kallrecon_status ?: "uninit");
 	return 0;
 }
 
@@ -1857,7 +1864,7 @@ static int __init pathmask_init(void)
 					   : (profile_mode ? "" : target_path);
 	int ret;
 
-	ret = pm_symrecon_init();
+	ret = pm_symres_init(&pm_symres, symres, PM_LOG_PREFIX);
 	if (ret)
 		return ret;
 
@@ -1964,9 +1971,10 @@ static int __init pathmask_init(void)
 	}
 
 	pr_info(PM_LOG_PREFIX
-		"loaded -- %u target(s) hidden, scope=%s, scope_uid_count=%u hide_isolated=%d enable_syscall_hooks=%d syscall_hooks=\"%s\" write_op_policy=%s\n",
+		"loaded -- %u target(s) hidden, scope=%s, scope_uid_count=%u hide_isolated=%d enable_syscall_hooks=%d syscall_hooks=\"%s\" write_op_policy=%s symres=%s(%s)\n",
 		target_count, scope_mode, deny_uid_count, hide_isolated,
-		enable_syscall_hooks, syscall_hooks, write_op_policy);
+		enable_syscall_hooks, syscall_hooks, write_op_policy,
+		symres, pm_symres_method_str(&pm_symres));
 	mutex_lock(&pm_app_rules_lock);
 	pm_app_rules_ready = true;
 	mutex_unlock(&pm_app_rules_lock);

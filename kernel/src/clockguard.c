@@ -41,8 +41,7 @@
 #include <linux/spinlock.h>
 #include <asm/ptrace.h>
 
-#include "core.h"
-#include "hint.h"
+#include "symres.h"
 
 #define CG_LOG_PREFIX "clockguard: "
 
@@ -239,50 +238,49 @@ static struct cg_syscall_probe cg_probes[] = {
 #define __nocfi
 #endif
 
-static unsigned long __nocfi cg_resolve(const char *name)
+static char symres[16] = "auto";
+module_param_string(symres, symres, sizeof(symres), 0400);
+MODULE_PARM_DESC(symres,
+		 "Symbol resolution mode: auto, kallrecon, or probe");
+
+static struct pm_symres_state cg_symres;
+
+static int cg_symres_method_get(char *buf, const struct kernel_param *kp)
 {
-	unsigned long addr;
-
-	addr = kallrecon_klp(name);
-	if (!addr)
-		addr = kallsyms_name_to_addr(name);
-
-	return addr;
+	return sprintf(buf, "%s\n", pm_symres_method_str(&cg_symres));
 }
 
-static int cg_symrecon_init(void)
+static const struct kernel_param_ops cg_symres_method_ops = {
+	.get = cg_symres_method_get,
+};
+module_param_cb(symres_method, &cg_symres_method_ops, NULL, 0400);
+MODULE_PARM_DESC(symres_method,
+		 "Actual symbol resolution backend used at load time");
+
+static int cg_kallrecon_status_get(char *buf, const struct kernel_param *kp)
 {
-	struct kallrecon_hint hint = {
-		.scan_back = 0x2000000,
-	};
-
-	find_kallsyms_base();
-	if (kallrecon_fail_reason() == KALLRECON_NO_OFFSETS) {
-		pr_info(CG_LOG_PREFIX
-			"offsets not found; retrying with 32 MiB scan window\n");
-		kallrecon_supply(&hint);
-		find_kallsyms_base();
-	}
-	if (!klnum_val || !kallrecon_klp) {
-		pr_warn(CG_LOG_PREFIX
-			"kallsyms recovery unavailable (non-fatal)\n");
-		return -ENODATA;
-	}
-
-	pr_info(CG_LOG_PREFIX "kallsyms ready, %u symbols\n", klnum_val);
-	return 0;
+	return sprintf(buf, "%s\n", cg_symres.kallrecon_status ?: "uninit");
 }
+
+static const struct kernel_param_ops cg_kallrecon_status_ops = {
+	.get = cg_kallrecon_status_get,
+};
+module_param_cb(kallrecon_status, &cg_kallrecon_status_ops, NULL, 0400);
+MODULE_PARM_DESC(kallrecon_status,
+		 "KallRecon initialization status at load time");
 
 static void cg_resolve_pid_helpers(void)
 {
-	cg_find_task_by_vpid_fn =
-		(cg_find_task_by_vpid_t)cg_resolve("find_task_by_vpid");
+	cg_find_task_by_vpid_fn = (cg_find_task_by_vpid_t)pm_symres_lookup(
+		&cg_symres, "find_task_by_vpid", CG_LOG_PREFIX);
 	if (!cg_find_task_by_vpid_fn) {
-		cg_find_vpid_fn = (cg_find_vpid_t)cg_resolve("find_vpid");
-		cg_pid_task_fn = (cg_pid_task_t)cg_resolve("pid_task");
+		cg_find_vpid_fn = (cg_find_vpid_t)pm_symres_lookup(
+			&cg_symres, "find_vpid", CG_LOG_PREFIX);
+		cg_pid_task_fn = (cg_pid_task_t)pm_symres_lookup(
+			&cg_symres, "pid_task", CG_LOG_PREFIX);
 	}
-	cg_task_pid_nr_ns_fn =
-		(cg_task_pid_nr_ns_t)cg_resolve("__task_pid_nr_ns");
+	cg_task_pid_nr_ns_fn = (cg_task_pid_nr_ns_t)pm_symres_lookup(
+		&cg_symres, "__task_pid_nr_ns", CG_LOG_PREFIX);
 
 	cg_thread_lookup_ready =
 		(cg_find_task_by_vpid_fn != NULL) ||
@@ -945,7 +943,7 @@ static const struct kernel_param_ops cg_thread_lookup_ready_ops = {
 };
 module_param_cb(thread_lookup_ready, &cg_thread_lookup_ready_ops, NULL, 0400);
 MODULE_PARM_DESC(thread_lookup_ready,
-		 "1 when KallRecon resolved task lookup helpers");
+		 "1 when task lookup helpers were resolved via symres");
 
 static inline bool cg_uid_is_app_or_isolated(uid_t uid)
 {
@@ -1477,7 +1475,11 @@ static int __init clockguard_init(void)
 		}
 	}
 
-	cg_symrecon_init();
+	ret = pm_symres_init(&cg_symres, symres, CG_LOG_PREFIX);
+	if (ret == -EINVAL) {
+		cg_free_rcu_tables();
+		return ret;
+	}
 	cg_resolve_pid_helpers();
 
 	for (i = 0; i < ARRAY_SIZE(cg_probes); i++) {
@@ -1516,13 +1518,14 @@ static int __init clockguard_init(void)
 	}
 
 	pr_info(CG_LOG_PREFIX
-		"loaded: hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d\n",
+		"loaded: hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d symres=%s(%s)\n",
 		cg_hooked_count,
 		READ_ONCE(cg_action_mode) == CG_ACT_MODE_BLOCK ? "block" : "freeze",
 		READ_ONCE(cg_deny_mode) == CG_DENY_EINVAL ? "einval" : "eperm",
 		READ_ONCE(cg_scope_mode) == CG_SCOPE_DENY ? "deny" : "apps",
 		READ_ONCE(block_cross_proc) ? 1 : 0,
-		cg_thread_lookup_ready ? 1 : 0);
+		cg_thread_lookup_ready ? 1 : 0,
+		symres, pm_symres_method_str(&cg_symres));
 
 	return 0;
 }
