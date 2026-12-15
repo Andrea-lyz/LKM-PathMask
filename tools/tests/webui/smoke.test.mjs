@@ -2040,6 +2040,115 @@ test("v2.8.3 upgrade Scene status banner and pre-reboot global mode apply work c
 	}
 });
 
+test("kallsyms recovery failure verdict avoids KMI/CRC false positive", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "rule_mode.conf"]: "global",
+		[root + "boot_state"]: "state=failed-insmod\ndetail=/data/adb/modules/pathmask/pathmask.ko",
+		[root + "load_fail_count"]: "1",
+		[root + "load_fail_reason"]: "insmod failed: /data/adb/modules/pathmask/pathmask.ko (No data available)",
+	};
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("--- basic ---")) {
+					return {
+						stdout: [
+							"--- basic ---",
+							"Linux localhost 5.10.275-abogki-g799f9f70 #1 SMP PREEMPT aarch64",
+							"--- modules ---",
+							"--- module files ---",
+							"-rw------- 1 root root 184320 2026-10-01 12:00 pathmask.ko",
+							"--- sysfs parameters ---",
+							"--- procguard parameters ---",
+							"--- clockguard parameters ---",
+							"--- load failure guard ---",
+							"load_fail_count=1",
+							"load_fail_reason=insmod failed: /data/adb/modules/pathmask/pathmask.ko (No data available)",
+						].join("\n"),
+					};
+				}
+				if (command.includes("grep '^pathmask '")) return { stdout: "" };
+				if (command.includes("cat /proc/modules")) return { stdout: "procguard 20480 0 - Live 0xffffffffc0200000 (O)\n" };
+				if (command.includes("uname -r")) return { stdout: "5.10.275-abogki-g799f9f70" };
+				if (command.includes("dmesg 2>&1 | grep")) {
+					return {
+						stdout: [
+							"[   60.533337] pathmask: offsets not found; retrying with 32 MiB scan window",
+							"[   60.712307] pathmask: kallsyms recovery failed (reason=no-offsets)",
+						].join("\n"),
+					};
+				}
+			},
+		},
+	}));
+	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "kallsyms failure diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(report.includes("kallsyms"), "report diagnoses kallsyms failure");
+		assert(report.includes("symres.conf"), "report suggests symres.conf probe fallback");
+		assert(report.includes("[symbol resolution / kallsyms]"), "dmesg groups kallsyms lines");
+		assert(!report.includes("多半是 KMI / OEM"), "does not misdiagnose as KMI/CRC mismatch");
+		assert(!report.includes("多半就是这里不兼容"), "does not elevate OEM suffix to CRC mismatch");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("loaded module reports symres fallback status in key facts", async () => {
+	const page = await bootReady(await bootPage({
+		stub: {
+			respond(command) {
+				if (command.includes("--- basic ---")) {
+					return {
+						stdout: [
+							"--- basic ---",
+							"Mon Oct  5 12:00:00 UTC 2026",
+							"Linux localhost 5.10.275-g799f9f70 #1 SMP PREEMPT aarch64",
+							"15",
+							"Xiaomi",
+							"marble",
+							"--- modules ---",
+							"pathmask 163840 0 - Live 0xffffffffc0800000 (O)",
+							"--- module files ---",
+							"-rw------- 1 root root 184320 2026-10-01 12:00 pathmask.ko",
+							"--- sysfs parameters ---",
+							"target_paths=/dev/cpuset/scene-daemon",
+							"resolved_count=1",
+							"scope_mode=deny",
+							"deny_uids=10123",
+							"enable_syscall_hooks=Y",
+							"syscall_hooks=newfstatat,statx,faccessat2,readlinkat,openat,openat2",
+							"write_op_policy=passthrough",
+							"symres=auto",
+							"symres_method=probe",
+							"kallrecon_status=no-offsets",
+							"--- procguard parameters ---",
+							"--- clockguard parameters ---",
+							"--- load failure guard ---",
+							"load_fail_count=0",
+						].join("\n"),
+					};
+				}
+			},
+		},
+	}));
+	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "symres key facts diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(report.includes("符号解析"), "report includes symbol resolution row");
+		assert(report.includes("probe（symres=auto, kallrecon=no-offsets）（KallRecon 未就绪，已自动回退）"),
+			"report shows fallback method and kallrecon status");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

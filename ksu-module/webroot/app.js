@@ -571,8 +571,18 @@ const EN_TEXT = {
 	"最近发生过 {0}/3 次 insmod 失败": "{0}/3 recent insmod failures",
 	"下次开机会再试一次；继续失败将触发跳过保护。":
 		"The next boot tries once more; further failures trip the skip guard.",
-	"如果反复失败，多半是 KMI / OEM 内核 CRC 不兼容（看「内核环境」段）。":
-		"Repeated failures usually mean a KMI / OEM kernel CRC mismatch (see the Kernel environment section).",
+	"如果反复失败，可查看下方 dmesg 与「内核环境」段确认具体原因。":
+		"If it keeps failing, check the dmesg and Kernel environment sections below for the exact cause.",
+	"dmesg 或 insmod 输出显示 KMI / OEM 内核符号 CRC 不兼容（看下方 dmesg 与「内核环境」段）。":
+		"dmesg or insmod output indicates a KMI / OEM kernel symbol CRC mismatch (see dmesg and Kernel environment below).",
+	"失败发生在模块初始化时的 kallsyms 符号恢复（并非 KMI / CRC 不兼容）。":
+		"The failure happened during kallsyms symbol recovery in module init (not a KMI / CRC mismatch).",
+	"请在 {0}/symres.conf 写入 probe 后保存或重启，或升级到支持 kretprobe 自动回退的版本。":
+		"Write probe into {0}/symres.conf and reboot/reload, or update to a build with automatic kretprobe fallback.",
+	"模块在初始化阶段返回错误（并非 KMI / CRC 不兼容），请看下方 dmesg「模块初始化错误」段。":
+		"The module returned an error during initialization (not a KMI / CRC mismatch); see the module init errors section in dmesg below.",
+	"重点看下方「dmesg pathmask 相关」段确认具体原因（可能是 KMI / CRC 不兼容、符号解析失败或模块参数错误）。":
+		"Check the dmesg section below for the exact cause (possible KMI / CRC mismatch, symbol resolution failure, or invalid module parameter).",
 	"service.sh 等待目标路径超时": "service.sh timed out waiting for target paths",
 	"开机时 wait_seconds 内目标路径仍不可见，所以 service.sh 主动跳过加载（这是预期行为，不算 bug）。":
 		"The target paths never became visible within wait_seconds at boot, so service.sh skipped the load on purpose (expected behaviour, not a bug).",
@@ -599,8 +609,6 @@ const EN_TEXT = {
 		"Uninstall the old nohello module before installing PathMask, or disable nohello in KernelSU Manager and reboot.",
 	"service.sh 报告 {0}": "service.sh reports {0}",
 	"详情：{0}": "Details: {0}",
-	"重点看下方「dmesg pathmask 相关」段，最常见是 KMI / CRC 不匹配。":
-		"Look at the dmesg section below; the usual cause is a KMI / CRC mismatch.",
 	"service.sh 觉得加载成功，但 /proc/modules 里没有 pathmask":
 		"service.sh believes the load succeeded, but /proc/modules has no pathmask",
 	"模块加载后又被卸载了，或者 insmod 返回 0 但内核拒绝了模块。":
@@ -644,6 +652,9 @@ const EN_TEXT = {
 	"内核解析 {0} / 配置 {1}{2}": "kernel {0} / configured {1}{2}",
 	"写入伪装策略": "Write policy",
 	"（配置为 {0}，未热重载）": " (configured as {0}, not hot reloaded)",
+	"符号解析": "Symbol resolution",
+	"（KallRecon 未就绪，已自动回退）": " (KallRecon unavailable; fell back automatically)",
+	"{0}（symres={1}{2}）{3}": "{0} (symres={1}{2}){3}",
 	"hook 命中": "Hook hits",
 	"已实战触发：{0}": "Triggered in the wild: {0}",
 	"挂载 {0} 个，但 dmesg 中尚未见任何 'fired (first time)' 行（开机不久或作用 UID 未访问目标）":
@@ -674,6 +685,8 @@ const EN_TEXT = {
 		"{0} (make sure the installed zip matches this KMI)",
 	"{0}（{1}）— OEM 改过 GKI；dmesg 可见 CRC / unknown symbol 错误，多半就是这里不兼容。换 SukiSU / KernelPatch 或自编内核试试":
 		"{0} ({1}) — the OEM changed the GKI; CRC / unknown symbol errors in dmesg usually come from here. Try SukiSU / KernelPatch or a self-built kernel",
+	"{0}（{1}）— OEM 改过 GKI，但当前 dmesg 未见 CRC / unknown symbol 拒绝信号":
+		"{0} ({1}) — the OEM changed the GKI, though dmesg shows no CRC / unknown symbol rejection",
 	"{0}（{1}）— OEM 改过 GKI，CRC 理论上可能不兼容，但当前模块跑得正常":
 		"{0} ({1}) — the OEM changed the GKI, so a CRC mismatch is theoretically possible, but the module runs fine right now",
 	"OEM 后缀": "OEM suffix",
@@ -2898,6 +2911,9 @@ function summarizeDmesg(text) {
 		loadedLine: "",        // "pathmask: loaded -- 3 target(s) hidden..."
 		targetLines: [],       // ["target[0] /dev/cpuset/scene-daemon ino=346 dev=0:80"]
 		notFoundLines: [],     // ["pathmask: /dev/foo not found (err=-2), skip"]
+		kallsymsLines: [],     // KallRecon / kretprobe symbol resolution lines
+		kallsymsFailed: false,
+		initErrorLines: [],    // pathmask module_init errors
 		errorLines: [],        // disagrees, unknown symbol, etc
 	};
 	// dmesg keeps every load cycle since boot (each hot reload appends
@@ -2924,6 +2940,13 @@ function summarizeDmesg(text) {
 			pushUnique(sum.targetLines, m[1]);
 		} else if (/pathmask:.*not found|skip/.test(clean) && clean.includes("err=")) {
 			pushUnique(sum.notFoundLines, clean.replace(/^pathmask:\s+/, ""));
+		} else if (/^(?:pathmask|clockguard):\s+.*(?:kallsyms recovery failed|offsets not found|falling back to kretprobe|resolved VFS path helpers|kallsyms ready|symres=|failed sprint_symbol check|could not resolve VFS path helpers)|^\[kallrecon\]/i.test(clean)) {
+			pushUnique(sum.kallsymsLines, clean);
+			if (/kallsyms recovery failed|could not resolve VFS path helpers/i.test(clean)) {
+				sum.kallsymsFailed = true;
+			}
+		} else if (/^pathmask:\s+.*(?:register_kretprobe\([^)]+\) failed|no valid targets|invalid symres=)/i.test(clean)) {
+			pushUnique(sum.initErrorLines, clean);
 		} else if (/disagrees about version of symbol|Unknown symbol|invalid module format|exec format error|module_layout/i.test(clean)) {
 			sum.errorLines.push(clean);
 		}
@@ -3069,7 +3092,7 @@ true
 		probeExec(`[ -f ${shellQuote(files.ko)} ] && sha1sum ${shellQuote(files.ko)} 2>&1 | awk '{print $1}' || echo missing`),
 		probeExec(`[ -f ${shellQuote(files.ko)} ] && stat -c '%s' ${shellQuote(files.ko)} 2>&1 || echo missing`),
 		probeExec(`cat /proc/modules 2>&1`),
-		probeExec(`dmesg 2>&1 | grep -Ei 'pathmask|procguard|clockguard|nohello|module_layout|disagrees|unknown symbol|invalid module|exec format' | tail -n 80`),
+		probeExec(`dmesg 2>&1 | grep -Ei 'pathmask|procguard|clockguard|nohello|kallrecon|module_layout|disagrees|unknown symbol|invalid module|exec format' | tail -n 80`),
 		probeExec(denyResolveScript),
 	]);
 
@@ -3274,6 +3297,36 @@ true
  * user is never told to look at "scope_mode is empty" when the
  * actual problem is "the .ko isn't on disk".
  */
+function buildInsmodFailureCauseSuggestions(facts) {
+	const dmesg = facts.dmesgSummary || {};
+	const failReason = facts.failReason || "";
+	const hasLoaderError = (dmesg.errorLines && dmesg.errorLines.length > 0) ||
+		/Exec format error|Invalid module format|Unknown symbol|disagrees/i.test(failReason);
+	const hasKallsymsFailure = !!dmesg.kallsymsFailed ||
+		/No data available/i.test(failReason);
+	const hasInitError = dmesg.initErrorLines && dmesg.initErrorLines.length > 0;
+
+	if (hasLoaderError) {
+		return [
+			t("dmesg 或 insmod 输出显示 KMI / OEM 内核符号 CRC 不兼容（看下方 dmesg 与「内核环境」段）。"),
+		];
+	}
+	if (hasKallsymsFailure) {
+		return [
+			t("失败发生在模块初始化时的 kallsyms 符号恢复（并非 KMI / CRC 不兼容）。"),
+			t("请在 {0}/symres.conf 写入 probe 后保存或重启，或升级到支持 kretprobe 自动回退的版本。", [CONFIGDIR]),
+		];
+	}
+	if (hasInitError) {
+		return [
+			t("模块在初始化阶段返回错误（并非 KMI / CRC 不兼容），请看下方 dmesg「模块初始化错误」段。"),
+		];
+	}
+	return [
+		t("重点看下方「dmesg pathmask 相关」段确认具体原因（可能是 KMI / CRC 不兼容、符号解析失败或模块参数错误）。"),
+	];
+}
+
 function computeVerdict(facts) {
 	if (["failed-app-profiles", "failed-rule-mode", "failed-upgrade-migration"].includes(facts.bootStateName)) {
 		return { level: FACT_BAD, headline: t(`service.sh 报告 {0}`, [facts.bootStateName]),
@@ -3404,6 +3457,7 @@ function computeVerdict(facts) {
 				facts.failReason
 					? t(`失败原因：{0}`, [facts.failReason])
 					: t("修复底层原因（看下方建议）后再重试。"),
+				...buildInsmodFailureCauseSuggestions(facts),
 				t("在「快速操作」点「校验配置」找具体原因；修好后用「保存并热重载」即可重置失败保护。"),
 			],
 		};
@@ -3417,7 +3471,7 @@ function computeVerdict(facts) {
 				facts.failReason
 					? t(`失败原因：{0}`, [facts.failReason])
 					: t("下次开机会再试一次；继续失败将触发跳过保护。"),
-				t("如果反复失败，多半是 KMI / OEM 内核 CRC 不兼容（看「内核环境」段）。"),
+				...buildInsmodFailureCauseSuggestions(facts),
 			],
 		};
 	}
@@ -3479,12 +3533,15 @@ function computeVerdict(facts) {
 	}
 
 	if (facts.bootStateName && facts.bootStateName.startsWith("failed-")) {
+		const isInsmodFail = facts.bootStateName === "failed-insmod";
 		return {
 			level: FACT_BAD,
 			headline: t(`service.sh 报告 {0}`, [facts.bootStateName]),
 			suggestions: [
 				t(`详情：{0}`, [facts.bootStateDetail || t("无")]),
-				t("重点看下方「dmesg pathmask 相关」段，最常见是 KMI / CRC 不匹配。"),
+				...(isInsmodFail
+					? buildInsmodFailureCauseSuggestions(facts)
+					: [t("如果反复失败，可查看下方 dmesg 与「内核环境」段确认具体原因。")]),
 			],
 		};
 	}
@@ -3660,6 +3717,21 @@ function buildKeyFacts(facts) {
 		));
 	}
 
+	const symresMode = ((facts.sysfsParams || {}).symres || "").trim();
+	const symresMethod = ((facts.sysfsParams || {}).symres_method || "").trim();
+	const kallreconStatus = ((facts.sysfsParams || {}).kallrecon_status || "").trim();
+	if (facts.moduleLoaded && (symresMethod || symresMode)) {
+		const isFallback = symresMode === "auto" && symresMethod.includes("probe") &&
+			kallreconStatus && kallreconStatus !== "ok" && kallreconStatus !== "skipped";
+		const statusNote = kallreconStatus ? `, kallrecon=${kallreconStatus}` : "";
+		const fallbackNote = isFallback ? t("（KallRecon 未就绪，已自动回退）") : "";
+		lines.push(fmtFactRow(
+			t("符号解析"),
+			isFallback ? FACT_INFO : FACT_OK,
+			t("{0}（symres={1}{2}）{3}", [symresMethod || "?", symresMode || "auto", statusNote, fallbackNote]),
+		));
+	}
+
 	// Hook fired: shows whether any listed UID has actually triggered
 	// our hooks since boot. Empty list on a freshly-loaded module is
 	// fine; empty list 5+ minutes after load is suspicious.
@@ -3795,6 +3867,14 @@ function buildDmesgSection(summary, raw) {
 		out.push("[paths not found at insmod]");
 		for (const l of summary.notFoundLines) out.push("  " + l);
 	}
+	if (summary.kallsymsLines && summary.kallsymsLines.length) {
+		out.push("[symbol resolution / kallsyms]");
+		for (const l of summary.kallsymsLines) out.push("  " + l);
+	}
+	if (summary.initErrorLines && summary.initErrorLines.length) {
+		out.push("[module init errors]");
+		for (const l of summary.initErrorLines) out.push("  " + l);
+	}
 	if (summary.errorLines.length) {
 		out.push("[errors / kernel rejection]");
 		for (const l of summary.errorLines) out.push("  " + l);
@@ -3823,10 +3903,16 @@ function buildKernelEnv(facts) {
 		// them to ignore warnings.
 		const dmesgHasCrcError = (facts.dmesgSummary && facts.dmesgSummary.errorLines &&
 			facts.dmesgSummary.errorLines.length > 0);
-		const elevate = !facts.moduleLoaded && (dmesgHasCrcError || !facts.dmesgState.available);
+		const dmesgHasInitFailure = (facts.dmesgSummary && (facts.dmesgSummary.kallsymsFailed ||
+			(facts.dmesgSummary.initErrorLines && facts.dmesgSummary.initErrorLines.length > 0))) ||
+			/No data available/i.test(facts.failReason || "");
+		const elevate = !facts.moduleLoaded &&
+			(dmesgHasCrcError || (!facts.dmesgState.available && !dmesgHasInitFailure));
 		const oemMessage = elevate
 			? t(`{0}（{1}）— OEM 改过 GKI；dmesg 可见 CRC / unknown symbol 错误，多半就是这里不兼容。换 SukiSU / KernelPatch 或自编内核试试`, [facts.oem.tag, facts.oem.vendor])
-			: t(`{0}（{1}）— OEM 改过 GKI，CRC 理论上可能不兼容，但当前模块跑得正常`, [facts.oem.tag, facts.oem.vendor]);
+			: (!facts.moduleLoaded
+				? t(`{0}（{1}）— OEM 改过 GKI，但当前 dmesg 未见 CRC / unknown symbol 拒绝信号`, [facts.oem.tag, facts.oem.vendor])
+				: t(`{0}（{1}）— OEM 改过 GKI，CRC 理论上可能不兼容，但当前模块跑得正常`, [facts.oem.tag, facts.oem.vendor]));
 		lines.push(fmtFactRow(t("OEM 后缀"), elevate ? FACT_WARN : FACT_INFO, oemMessage));
 	}
 	if (facts.pageSize) {

@@ -1,3 +1,37 @@
+# PathMask 2.9.0
+
+## 简体中文
+
+- **两级符号解析与 `kretprobe` 兼容回退（#24）**：升级 KallRecon 至上游提交 [60df897e](https://github.com/Dere3046/KallRecon/commit/60df897e8d09a9b616637f6d101126f71e199f33)，并将符号解析抽象为共享的 `auto` / `kallrecon` / `probe` 三模式（`ksu-module/symres.conf` 默认 `auto`）。KallRecon 失败时不再直接拒绝加载，而是自动回退到 `register_kretprobe(..., KPROBE_FLAG_DISABLED)`，不新增 `register_kprobe` 导入，同时用 `sprint_symbol()` 校验函数入口；只读 sysfs 参数 `symres`、`symres_method`、`kallrecon_status` 暴露解析方式与状态。
+- **修复 WebUI 诊断误判与 `service.sh` 错误记录**：`service.sh` 捕获 `insmod` stderr 写入 `load_fail_reason`；WebUI 诊断页根据 `dmesg` 与 `failReason` 区分 KMI/CRC 拒绝与 `kallsyms` 初始化失败，不再误报“KMI / OEM 内核 CRC 不兼容”，并在关键事实段展示当前符号解析方式。
+- **ClockGuard 跨进程 CPU 时钟防护（`clockguard.ko`）**：新增可选伴生模块与 WebUI 主页概览/控制，支持 `freeze`（默认，仅冻结目标进程快照 `dt=0`）与 `block` 双模式、`eperm`/`einval` 拒绝语义、`apps`/`deny` 作用域及 `block_cross_proc` 热开关；同步修复 `clockguard.c` 在 KallRecon 失败时调用空指针 `kallrecon_klp` 导致的内核 panic，使其同样享受 `symres` 自动回退。
+- **逐应用隐藏规则与 V2 Liquid Glass WebUI**：黑名单模式改由 `app_profiles.conf` 按应用（含普通应用直接 UID、多用户 UID 与路径通配/前缀 `???`/`dir:`/`any:`）独立管理路径并经 RCU 快照原子提交内核；WebUI 升级为半透明液态玻璃风格，支持按路径批量编辑、过时配置一键清理（含自动备份/撤销）、独立状态与诊断历史，以及无头冒烟与翻译全覆盖测试门禁。
+- **独立规则模式与 v2.8.x 自动迁移**：`deny`（黑名单）、`global`（全局）与 `allow`（白名单）各自保存独立的路径与 `hide_dirents` 配置并支持热重载确认；首次从 v2.8.x 升级启动时自动迁移旧黑名单/全局/白名单配置并生成一次性迁移提示。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.0 / versionCode 60。
+
+### 验证与升级
+
+- 本地 DDK 容器编译覆盖 `android12-5.10` 至 `android16-6.12` 共 7 个 KMI（确认 `pathmask.ko` 与 `clockguard.ko` 均无 `register_kprobe` 导入），并在 QEMU 上完成全部 7 个 GKI 内核的 `symres=auto` 与 `5.10` / `6.1` / `6.12` 的 `symres=probe` / 非法参数拒绝冒烟测试。
+- 已在 OnePlus 13（`6.6.118-android15-8-abogki`）真机实测 `symres=auto`（KallRecon `60df897e`，恢复 110,538 个符号）、`symres.conf=probe` 强制回退、`symres=bogus` 参数拒绝以及逐应用规则提交与 ClockGuard `freeze` 模式。
+- 项目 CI 覆盖 Android 12 / 5.10 至 Android 17 / 6.18 共 8 个 KMI、WebUI 无头测试/翻译覆盖与打包/升级迁移回归测试。
+- 安装与设备 KMI 匹配的 KernelSU ZIP。从 v2.8.x 升级的设备会在首次开机时自动迁移现有配置并保留旧文件备份；本版新增 `symres.conf`（默认 `auto`），无需手动迁移。
+
+## English
+
+- **Two-tier symbol resolution with `kretprobe` fallback (#24)**: bumped KallRecon to upstream [60df897e](https://github.com/Dere3046/KallRecon/commit/60df897e8d09a9b616637f6d101126f71e199f33) and introduced shared `symres=auto|kallrecon|probe` resolution (`ksu-module/symres.conf`, default `auto`). When KallRecon recovery fails in `auto` mode, modules warn and fall back to `register_kretprobe(..., KPROBE_FLAG_DISABLED)` without importing `register_kprobe`, verifying resolved entry points via `sprint_symbol()` and exposing `symres`, `symres_method`, and `kallrecon_status` over sysfs.
+- **Fixed WebUI diagnostic misdiagnosis and `service.sh` error capture**: `service.sh` now captures `insmod` stderr into `load_fail_reason`, and the WebUI diagnostic verdict distinguishes `kallsyms` init failures from actual KMI/CRC rejections while surfacing active symbol-resolution details under Key facts.
+- **ClockGuard cross-process POSIX CPU clock guard (`clockguard.ko`)**: added an optional companion module with WebUI home overview and controls supporting `freeze` (default, targeted snapshot `dt=0`) and `block` modes, `eperm`/`einval` responses, `apps`/`deny` scopes, and live `block_cross_proc` toggling; also fixed a NULL-pointer dereference in `clockguard.c` when KallRecon failed so it shares the two-tier `symres` fallback.
+- **Per-app hide rules and V2 Liquid Glass WebUI**: denylist mode now manages per-app and direct ordinary-UID rules in `app_profiles.conf` (including `???`/`dir:`/`any:` expansion) published via RCU snapshots; refreshed the WebUI with batch-by-path editing, one-click stale config pruning with backup/undo, and a headless smoke + i18n test suite.
+- **Decoupled rule modes and automatic v2.8.x upgrade migration**: `deny`, `global`, and `allow` modes store independent path lists and `hide_dirents` settings with reload receipts, and first boot after upgrading from v2.8.x automatically migrates existing configs into the new layout.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.0 / versionCode 60.
+
+### Validation and upgrading
+
+- Local DDK builds passed across seven KMIs (`android12-5.10` through `android16-6.12`) with zero `register_kprobe` imports in `pathmask.ko` or `clockguard.ko`, and QEMU smoke tests passed across all seven GKI kernels for `symres=auto` plus `symres=probe` and invalid-parameter rejection on `5.10`, `6.1`, and `6.12`.
+- Live device verification on OnePlus 13 (`6.6.118-android15-8-abogki`) confirmed `symres=auto` (`110,538` symbols via KallRecon `60df897e`), `symres.conf=probe` fallback, `symres=bogus` rejection, per-app profile commits, and ClockGuard `freeze` mode.
+- CI covers eight KMIs from Android 12 / 5.10 through Android 17 / 6.18, headless WebUI/i18n checks, and packaging/migration regression tests.
+- Install the KernelSU ZIP matching your device KMI. Existing v2.8.x setups auto-migrate on first boot while preserving legacy config backups; `symres.conf` defaults to `auto` with no manual migration required.
+
 # PathMask 2.8.3
 
 ## 简体中文
