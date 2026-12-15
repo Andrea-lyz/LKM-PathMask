@@ -6,9 +6,10 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.8.3** (versionCode **59**). This release updates KallRecon
-and retries kallsyms discovery with a wider window when the offsets table is
-outside its default range, as reported on a Xiaomi 13 Pro custom 5.15 kernel.
+Current release: **v2.9.0** (versionCode **60**). This release introduces per-app
+hide rules with a V2 WebUI, decoupled modes with automatic v2.8.x migration, the
+dual-mode ClockGuard CPU clock guard, and two-tier symbol resolution
+(`KallRecon 60df897e` with automatic `register_kretprobe` fallback).
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
