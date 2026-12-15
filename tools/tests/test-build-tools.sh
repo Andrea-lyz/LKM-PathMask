@@ -34,12 +34,14 @@ for kmi in android12-5.10 android13-5.10 android13-5.15 android14-5.15 \
 	mkdir -p "$PACKAGE_ROOT/kernel/out/$kmi"
 	printf '%s' "$kmi" > "$PACKAGE_ROOT/kernel/out/$kmi/pathmask.ko"
 	printf '%s' "guard-$kmi" > "$PACKAGE_ROOT/kernel/out/$kmi/procguard.ko"
+	printf '%s' "clock-$kmi" > "$PACKAGE_ROOT/kernel/out/$kmi/clockguard.ko"
 	sh "$PACKAGE_ROOT/tools/package_ksu.sh" "kernel/out/$kmi/pathmask.ko" out/test.zip > "$FIXTURE_ROOT/package.log"
 	check_package "$kmi" "https://raw.githubusercontent.com/Andrea-lyz/LKM-PathMask/main/update/$kmi.json"
 	python3 - "$PACKAGE_ROOT/out/test.zip" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     assert "procguard.ko" in z.namelist(), "sibling procguard missing"
+    assert "clockguard.ko" in z.namelist(), "sibling clockguard missing"
 PY
 done
 latest="$PACKAGE_ROOT/kernel/out/android15-6.6/pathmask.ko"

@@ -151,6 +151,9 @@ case "$1" in
 	*/procguard.ko)
 		printf '%s\n' 'procguard 4096 0 - Live' >> "$TEST_BOOT/modules"
 		: > "$TEST_BOOT/companion-loaded" ;;
+	*/clockguard.ko)
+		printf '%s\n' 'clockguard 4096 0 - Live' >> "$TEST_BOOT/modules"
+		printf '%s\n' "$@" > "$TEST_BOOT/clockguard-insmod-args" ;;
 	*) printf '%s\n' "$@" > "$TEST_BOOT/insmod-args" ;;
 esac
 SH
@@ -709,3 +712,44 @@ grep -Fxq 'PATHMASK_RULE_MODE_OK deny' "$BOOT/output"
 grep -Fxq "10123 1 $LEG_A" "$BOOT/committed"
 grep -Fxq 'app 0 com.example.notes 1 1' "$CONF/app_profiles.conf"
 printf '  ok explicit pre-reboot deny mode request runs v2.8.3 migration without premature rule_mode write\n'
+
+# ClockGuard companion boot + --apply-clockguard lifecycle.
+: > "$BOOT/modules"
+: > "$BOOT/module/clockguard.ko"
+: > "$CONF/app_profiles.conf"
+printf '%s\n' deny > "$CONF/rule_mode.conf"
+printf '%s\n' 1 > "$CONF/clockguard.conf"
+printf '%s\n' block > "$CONF/clockguard_action_mode.conf"
+printf '%s\n' einval > "$CONF/clockguard_deny_mode.conf"
+printf '%s\n' 'keymint,zn-*' > "$CONF/clockguard_target_comms.conf"
+cat > "$BOOT/bin/insmod" <<'SH'
+#!/bin/sh
+case "$1" in
+	*/clockguard.ko)
+		printf '%s\n' 'clockguard 4096 0 - Live' >> "$TEST_BOOT/modules"
+		printf '%s\n' "$@" > "$TEST_BOOT/clockguard-insmod-args" ;;
+	*) printf '%s\n' "$@" > "$TEST_BOOT/insmod-args" ;;
+esac
+SH
+cat > "$BOOT/bin/rmmod" <<'SH'
+#!/bin/sh
+grep -v "^$1 " "$TEST_BOOT/modules" > "$TEST_BOOT/modules.tmp" || true
+mv "$TEST_BOOT/modules.tmp" "$TEST_BOOT/modules"
+SH
+chmod +x "$BOOT/bin/insmod" "$BOOT/bin/rmmod"
+rm -f "$BOOT/clockguard-insmod-args" "$BOOT/insmod-args"
+PATHMASK_REQUIRE_RELOAD_RECEIPT=1 boot_rules '' > "$BOOT/output"
+[ ! -f "$BOOT/insmod-args" ] && grep -Fxq 'action_mode=block' "$BOOT/clockguard-insmod-args"
+grep -Fxq 'deny_mode=einval' "$BOOT/clockguard-insmod-args"
+grep -Fxq 'target_comms=keymint,zn-*' "$BOOT/clockguard-insmod-args"
+grep -Fxq 'PATHMASK_RELOAD_OK empty-blacklist' "$BOOT/output"
+sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/cg-apply"
+grep -Fxq 'PATHMASK_CLOCKGUARD_OK enabled block einval' "$BOOT/cg-apply"
+printf '%s\n' freeze > "$CONF/clockguard_action_mode.conf"
+sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/cg-apply"
+grep -Fxq 'PATHMASK_CLOCKGUARD_OK enabled freeze einval' "$BOOT/cg-apply"
+printf '%s\n' 0 > "$CONF/clockguard.conf"
+sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/cg-apply"
+grep -Fxq 'PATHMASK_CLOCKGUARD_OK disabled' "$BOOT/cg-apply"
+! grep -q '^clockguard ' "$BOOT/modules"
+printf '  ok clockguard companion loads with action_mode/deny_mode/target_comms and toggles via --apply-clockguard\n'

@@ -48,6 +48,9 @@ function Test-Package([string]$Name, [hashtable]$Arguments, [string]$UpdateUrl, 
         if ($Arguments.ContainsKey("ProcguardKoPath") -and -not $Archive.GetEntry("procguard.ko")) {
             throw "$Name lost the explicit procguard companion"
         }
+        if ($Arguments.ContainsKey("ClockguardKoPath") -and -not $Archive.GetEntry("clockguard.ko")) {
+            throw "$Name lost the explicit clockguard companion"
+        }
         foreach ($Conf in Get-ChildItem -LiteralPath (Join-Path $SourceRoot "ksu-module") -Filter "*.conf") {
             $Expected = [System.IO.File]::ReadAllText($Conf.FullName).Replace("`r`n", "`n")
             if ((Read-Entry $Archive $Conf.Name).Replace("`r`n", "`n") -ne $Expected) {
@@ -68,9 +71,11 @@ try {
     foreach ($Kmi in $Kmis) {
         $Ko = "kernel/out/$Kmi/pathmask.ko"
         $Guard = "kernel/out/$Kmi/procguard.ko"
+        $ClockGuard = "kernel/out/$Kmi/clockguard.ko"
         Write-Fixture (Join-Path $FixtureRoot $Ko) $Kmi
         Write-Fixture (Join-Path $FixtureRoot $Guard) "guard-$Kmi"
-        Test-Package "explicit-$Kmi" @{ KoPath = $Ko; ProcguardKoPath = $Guard } "https://raw.githubusercontent.com/Andrea-lyz/LKM-PathMask/main/update/$Kmi.json" $Kmi
+        Write-Fixture (Join-Path $FixtureRoot $ClockGuard) "clock-$Kmi"
+        Test-Package "explicit-$Kmi" @{ KoPath = $Ko; ProcguardKoPath = $Guard; ClockguardKoPath = $ClockGuard } "https://raw.githubusercontent.com/Andrea-lyz/LKM-PathMask/main/update/$Kmi.json" $Kmi
     }
     $Latest = Join-Path $FixtureRoot "kernel/out/android15-6.6/pathmask.ko"
     [System.IO.File]::SetLastWriteTimeUtc($Latest, [DateTime]::UtcNow.AddMinutes(1))

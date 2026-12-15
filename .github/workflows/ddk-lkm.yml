@@ -59,6 +59,11 @@ jobs:
           llvm-strip -d "/github/workspace/out/${{ inputs.kmi }}_procguard.ko"
         fi
 
+        if [ -f "$KO_DIR/clockguard.ko" ]; then
+          cp "$KO_DIR/clockguard.ko" "/github/workspace/out/${{ inputs.kmi }}_clockguard.ko"
+          llvm-strip -d "/github/workspace/out/${{ inputs.kmi }}_clockguard.ko"
+        fi
+
     - name: Upload PathMask artifacts
       uses: actions/upload-artifact@v7
       with:

@@ -565,6 +565,121 @@ test("companion activation does not reload an empty blacklist", async () => {
 	} finally { await settle(page); page.close(); }
 });
 
+test("clockguard activation, freeze target update, and block/deny_mode hot switch do not reload PathMask", async () => {
+	const root = "/data/adb/pathmask/";
+	let loaded = false;
+	let runningAction = "freeze";
+	let runningMode = "eperm";
+	let runningComms = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd";
+	const conf = { [root + "rule_mode.conf"]: "deny", [root + "boot_state"]: "state=skipped-empty-targets\nrule_mode=deny" };
+	const page = await bootReady(await bootPage({ stub: { conf, respond(command) {
+		if (command.includes("--apply-clockguard")) {
+			assert(!command.includes("rmmod pathmask"), "clockguard request does not unload PathMask");
+			const enabled = conf[root + "clockguard.conf"] === "1";
+			runningAction = conf[root + "clockguard_action_mode.conf"] || "freeze";
+			runningMode = conf[root + "clockguard_deny_mode.conf"] || "eperm";
+			if (root + "clockguard_target_comms.conf" in conf) {
+				runningComms = conf[root + "clockguard_target_comms.conf"];
+			}
+			loaded = enabled;
+			return { stdout: enabled ? `PATHMASK_CLOCKGUARD_OK enabled ${runningAction} ${runningMode}\n` : "PATHMASK_CLOCKGUARD_OK disabled\n" };
+		}
+		if (command.endsWith(" > '/data/adb/pathmask/clockguard.conf'")) {
+			conf[root + "clockguard.conf"] = command.includes("'1'") ? "1" : "0";
+			return { stdout: "" };
+		}
+		if (command.endsWith(" > '/data/adb/pathmask/clockguard_action_mode.conf'")) {
+			conf[root + "clockguard_action_mode.conf"] = command.includes("'block'") ? "block" : "freeze";
+			return { stdout: "" };
+		}
+		if (command.endsWith(" > '/data/adb/pathmask/clockguard_deny_mode.conf'")) {
+			conf[root + "clockguard_deny_mode.conf"] = command.includes("'einval'") ? "einval" : "eperm";
+			return { stdout: "" };
+		}
+		if (command.includes("/data/adb/pathmask/clockguard_target_comms.conf") && (command.includes(" > '") || command.includes(": > '"))) {
+			const m = /'([^']*)' > '\/data\/adb\/pathmask\/clockguard_target_comms\.conf'/.exec(command);
+			conf[root + "clockguard_target_comms.conf"] = m ? m[1] : "";
+			return { stdout: "" };
+		}
+		if (command.includes("grep '^clockguard '")) return { stdout: loaded ? "clockguard 4096 0 - Live" : "" };
+		if (command.includes("/sys/module/clockguard/parameters/action_mode")) return { stdout: loaded ? runningAction : "" };
+		if (command.includes("/sys/module/clockguard/parameters/deny_mode")) return { stdout: loaded ? runningMode : "" };
+		if (command.includes("/sys/module/clockguard/parameters/target_comms")) return { stdout: loaded ? runningComms : "" };
+		if (command.includes("/sys/module/clockguard/parameters/frozen_hits")) return { stdout: loaded ? "25" : "" };
+		if (command.includes("/sys/module/clockguard/parameters/frozen_slots")) return { stdout: loaded ? "2" : "" };
+		if (command.includes("/sys/module/clockguard/parameters/hooked_count")) return { stdout: loaded ? "6" : "" };
+		if (command.includes("/sys/module/clockguard/parameters/blocked_hits")) return { stdout: loaded ? "12" : "" };
+		if (command.includes("/sys/module/clockguard/parameters/missed")) return { stdout: loaded ? "0" : "" };
+		if (command.includes("grep '^pathmask '") || command.includes("cat /proc/modules")) return { stdout: "" };
+	} } }));
+	try {
+		page.$("#dock-settings").click(); page.$("#tab-procguard").click();
+		page.$("#clockguardEnableInput").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("跨进程 CPU 时钟防护已启用"), "clockguard enable receipt");
+		assert(loaded && page.$("#clockguardStats").textContent.includes("精确冻结 25 次"), "clockguard defaults to freeze mode");
+		assert(!page.$("#clockguardFreezeOptions").hidden && page.$("#clockguardBlockOptions").hidden, "freeze options shown");
+		assertEqual(page.$("#moduleState").textContent, "未加载", "empty PathMask is not reloaded");
+
+		page.$("#clockguardTargetCommsInput").value = "keymint,zn-*";
+		page.$("#saveClockguardCommsBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("冻结目标已更新并热生效"), "target_comms hot update");
+		assertEqual(page.$("#clockguardTargetCommsInput").value, "keymint,zn-*", "updated target_comms displayed");
+
+		const blockRadio = page.$('input[name="clockguardActionMode"][value="block"]');
+		blockRadio.checked = true;
+		fireChange(page, blockRadio);
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("防护策略已切换为「全局拦截」"), "action_mode switch to block");
+		assert(page.$("#clockguardFreezeOptions").hidden && !page.$("#clockguardBlockOptions").hidden, "block options shown");
+		assert(page.$("#clockguardStats").textContent.includes("策略=eperm"), "default deny_mode displayed in block mode");
+
+		const einvalRadio = page.$('input[name="clockguardDenyMode"][value="einval"]');
+		einvalRadio.checked = true;
+		fireChange(page, einvalRadio);
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("拦截返回码已切换为 EINVAL"), "clockguard deny_mode hot switch");
+		assert(page.$("#clockguardStats").textContent.includes("策略=einval"), "updated deny_mode displayed");
+
+		page.$("#clockguardEnableInput").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("跨进程 CPU 时钟防护已停用"), "clockguard disable receipt");
+		assert(!loaded && page.$("#clockguardStats").textContent.includes("已停用"), "clockguard returns to disabled state");
+	} finally { await settle(page); page.close(); }
+});
+
+test("home overview cards reflect runtime guards and navigate to target panels", async () => {
+	const root = "/data/adb/pathmask/";
+	const conf = {
+		[root + "procguard.conf"]: "1",
+		[root + "clockguard.conf"]: "1",
+		[root + "clockguard_action_mode.conf"]: "freeze",
+		[root + "write_op_policy.conf"]: "eacces",
+	};
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf,
+			respond(command) {
+				if (command.includes("grep '^procguard '")) return { stdout: "procguard 4096 0 - Live" };
+				if (command.includes("/sys/module/procguard/parameters/blocked_hits")) return { stdout: "7" };
+				if (command.includes("grep '^clockguard '")) return { stdout: "clockguard 4096 0 - Live" };
+				if (command.includes("/sys/module/clockguard/parameters/action_mode")) return { stdout: "freeze" };
+				if (command.includes("/sys/module/clockguard/parameters/frozen_hits")) return { stdout: "42" };
+				if (command.includes("/sys/module/clockguard/parameters/frozen_slots")) return { stdout: "3" };
+			},
+		},
+	}));
+	try {
+		assert(page.$("#homeProcguardDetail").textContent.includes("已拦截 7 次"), "home procguard hit count rendered");
+		assertEqual(page.$("#homeClockguardPill").textContent, "精准冻结", "home clockguard freeze badge rendered");
+		assert(page.$("#homeClockguardDetail").textContent.includes("已冻结 42 次"), "home clockguard freeze hits rendered");
+		assertEqual(page.$("#homeWritePolicyPill").textContent, "伪装不存在", "home write policy badge rendered");
+		assert(page.$("#homeHealthBadge").textContent.length > 0, "home health badge rendered");
+
+		page.$("#homeClockguardRow").click();
+		assert(page.$("#procguardPanel").classList.contains("active"), "clicking clockguard card opens procguard tab");
+		page.$("#dock-home").click();
+		page.$("#homeQuickLogsBtn").click();
+		assert(page.$("#logsPanel").classList.contains("active"), "quick logs action opens logs tab");
+	} finally { await settle(page); page.close(); }
+});
+
 test("whitelist diagnostics and rows honor the active UID set", async () => {
 	const root = "/data/adb/pathmask/";
 	const conf = { [root + "scope_mode.conf"]: "deny", [root + "rule_mode.conf"]: "allow", [root + "boot_state"]: "state=loaded\nrule_mode=allow" };

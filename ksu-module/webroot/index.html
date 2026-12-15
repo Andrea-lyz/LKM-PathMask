@@ -122,6 +122,102 @@
 				<p id="ruleModeStatus" class="hint" role="status" aria-live="polite"></p>
 				<button id="applyRuleModeBtn" class="primary" type="button" disabled data-i18n>应用所选模式</button>
 			</section>
+			<section id="homeGuardsPanel" class="panel directoryPanel" aria-labelledby="homeGuardsTitle">
+				<div class="sectionTitle">
+					<h2 id="homeGuardsTitle" data-i18n>防护能力总览</h2>
+					<button id="homeOpenGuardsBtn" class="textButton" type="button" data-i18n>前往防护</button>
+				</div>
+				<div class="homeGuardList">
+					<button id="homeProcguardRow" class="homeGuardRow" type="button">
+						<span class="homeGuardMeta">
+							<strong data-i18n>隔离防护</strong>
+							<small id="homeProcguardDetail" data-i18n>正在读取状态…</small>
+						</span>
+						<span id="homeProcguardPill" class="homePill" data-tone="off">—</span>
+					</button>
+					<button id="homeClockguardRow" class="homeGuardRow" type="button">
+						<span class="homeGuardMeta">
+							<strong data-i18n>跨进程时钟防护</strong>
+							<small id="homeClockguardDetail" data-i18n>正在读取状态…</small>
+						</span>
+						<span id="homeClockguardPill" class="homePill" data-tone="off">—</span>
+					</button>
+					<button id="homeWritePolicyRow" class="homeGuardRow" type="button">
+						<span class="homeGuardMeta">
+							<strong data-i18n>写入行为伪装</strong>
+							<small id="homeWritePolicyDetail" data-i18n>正在读取状态…</small>
+						</span>
+						<span id="homeWritePolicyPill" class="homePill" data-tone="off">—</span>
+					</button>
+					<button id="homeSyscallRow" class="homeGuardRow" type="button">
+						<span class="homeGuardMeta">
+							<strong data-i18n>syscall 兜底</strong>
+							<small id="homeSyscallDetail" data-i18n>正在读取状态…</small>
+						</span>
+						<span id="homeSyscallPill" class="homePill" data-tone="off">—</span>
+					</button>
+				</div>
+			</section>
+			<section id="homeHealthPanel" class="panel directoryPanel" aria-labelledby="homeHealthTitle">
+				<div class="sectionTitle">
+					<h2 id="homeHealthTitle" data-i18n>运行摘要</h2>
+					<span id="homeHealthBadge" class="homePill" data-tone="ok">—</span>
+				</div>
+				<p id="homeHealthSummary" class="hint homeHealthSummary" data-i18n>正在读取状态…</p>
+				<div class="homeMetaGrid">
+					<div class="homeMetaItem">
+						<span data-i18n>目录列表过滤</span>
+						<strong id="homeDirentsValue">—</strong>
+					</div>
+					<div class="homeMetaItem">
+						<span data-i18n>Scene 自动识别</span>
+						<strong id="homeSceneValue">—</strong>
+					</div>
+					<div class="homeMetaItem">
+						<span data-i18n>连续失败保护</span>
+						<strong id="homeFailGuardValue">—</strong>
+					</div>
+					<div class="homeMetaItem">
+						<span data-i18n>健康检查项</span>
+						<strong id="homeHealthCountValue">—</strong>
+					</div>
+				</div>
+			</section>
+			<section id="homeQuickPanel" class="panel directoryPanel" aria-labelledby="homeQuickTitle">
+				<div class="sectionTitle">
+					<h2 id="homeQuickTitle" data-i18n>快捷操作</h2>
+				</div>
+				<div class="homeQuickGrid">
+					<button id="homeQuickRulesBtn" class="homeQuickBtn" type="button">
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M4 6h16M4 12h10M4 18h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+						</svg>
+						<strong data-i18n>编辑隐藏规则</strong>
+						<small data-i18n>配置路径与应用范围</small>
+					</button>
+					<button id="homeQuickGuardBtn" class="homeQuickBtn" type="button">
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+						</svg>
+						<strong data-i18n>防护与时钟策略</strong>
+						<small data-i18n>隔离防护 / 时钟冻结</small>
+					</button>
+					<button id="homeQuickDiagBtn" class="homeQuickBtn" type="button">
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M9 12.5 11.2 14.7 15.5 10.2M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+						</svg>
+						<strong data-i18n>一键生成诊断</strong>
+						<small data-i18n>检查内核、日志与规则</small>
+					</button>
+					<button id="homeQuickLogsBtn" class="homeQuickBtn" type="button">
+						<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+							<path d="M7 4h10l3 3v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm2 6h8M9 14h8M9 18h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+						</svg>
+						<strong data-i18n>查看运行日志</strong>
+						<small data-i18n>内核 dmesg 与脚本日志</small>
+					</button>
+				</div>
+			</section>
 		</section>
 
 		<section id="appsPanel" class="tabPanel" aria-labelledby="dock-apps" tabindex="-1">
@@ -435,6 +531,67 @@
 						</span>
 						<input id="autoSceneDebugfsInput" type="checkbox" role="switch">
 					</label>
+				</section>
+
+				<section class="panel">
+					<div class="sectionTitle">
+						<h2 data-i18n>跨进程 CPU 时钟防护</h2>
+					</div>
+					<label class="switchRow">
+						<span data-i18n-lead>
+							启用跨进程 CPU 时钟防护(clockguard) <em class="immediateTag" data-i18n>切换即生效</em>
+							<small class="hint" data-i18n-html>
+								限制普通应用(UID 10000-19999)与隔离进程(90000-99999)读取其他进程的动态 POSIX CPU 时钟（<code>clock_gettime</code> / <code>clock_getres</code> / <code>timer_create</code>），防止通过 CPU 活动采样关联后台守护进程。标准单调时钟、自身进程与同进程兄弟线程不受影响。开关默认关闭。
+							</small>
+						</span>
+						<input id="clockguardEnableInput" type="checkbox" role="switch">
+					</label>
+					<p id="clockguardStats" class="hint" data-i18n>正在读取状态…</p>
+					<div class="subPanelCard">
+						<div class="sectionTitle">
+							<h3 id="clockguardActionModeTitle" data-i18n>防护策略</h3>
+							<span class="immediateTag" data-i18n>热切换</span>
+						</div>
+						<div class="segmented segmentedTwo" role="radiogroup" aria-labelledby="clockguardActionModeTitle">
+							<label>
+								<input type="radio" name="clockguardActionMode" value="freeze">
+								<span data-i18n>精准冻结（推荐）</span>
+							</label>
+							<label>
+								<input type="radio" name="clockguardActionMode" value="block">
+								<span data-i18n>全局拦截</span>
+							</label>
+						</div>
+						<p class="hint" data-i18n>精准冻结仅冻结命中目标进程（comm / exe）的跨进程 CPU 时钟增量，普通进程完全放行；全局拦截则拒绝普通应用全部跨进程 CPU 时钟读取。</p>
+					</div>
+					<div id="clockguardFreezeOptions" class="subPanelCard">
+						<div class="sectionTitle">
+							<h3 id="clockguardCommsTitle" data-i18n>冻结目标进程名</h3>
+							<span class="immediateTag" data-i18n>热更新</span>
+						</div>
+						<textarea id="clockguardTargetCommsInput" class="subCardTextarea" rows="2" aria-labelledby="clockguardCommsTitle" placeholder="keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd" autocomplete="off" spellcheck="false"></textarea>
+						<p class="hint" data-i18n>逗号分隔进程名或可执行文件名（支持末尾 * 前缀匹配，同时匹配 comm 与 exe 基名）；留空并应用则不冻结任何进程。</p>
+						<div class="subCardActions">
+							<button id="saveClockguardCommsBtn" class="tonal" type="button" data-i18n>应用目标</button>
+						</div>
+					</div>
+					<div id="clockguardBlockOptions" class="subPanelCard">
+						<div class="sectionTitle">
+							<h3 id="clockguardDenyModeTitle" data-i18n>拦截返回码</h3>
+							<span class="immediateTag" data-i18n>热切换</span>
+						</div>
+						<div class="segmented segmentedTwo" role="radiogroup" aria-labelledby="clockguardDenyModeTitle">
+							<label>
+								<input type="radio" name="clockguardDenyMode" value="eperm">
+								<span data-i18n>EPERM（推荐）</span>
+							</label>
+							<label>
+								<input type="radio" name="clockguardDenyMode" value="einval">
+								<span data-i18n>EINVAL（模拟不存在）</span>
+							</label>
+						</div>
+						<p class="hint" data-i18n>EPERM 显式返回权限拒绝；EINVAL 模拟目标 PID 不存在。两者均在内核写入用户态缓冲前生效，切换立即热更新，不重启 pathmask。</p>
+					</div>
 				</section>
 
 				<section class="panel">

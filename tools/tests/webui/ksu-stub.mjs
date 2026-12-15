@@ -53,6 +53,10 @@ const CONF = {
 	"/data/adb/pathmask/scene_debugfs_paths": "",
 	"/data/adb/pathmask/scene_debugfs_state": "",
 	"/data/adb/pathmask/procguard.conf": "0",
+	"/data/adb/pathmask/clockguard.conf": "0",
+	"/data/adb/pathmask/clockguard_action_mode.conf": "freeze",
+	"/data/adb/pathmask/clockguard_deny_mode.conf": "eperm",
+	"/data/adb/pathmask/clockguard_target_comms.conf": "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd",
 	"/data/adb/pathmask/write_op_policy.conf": "passthrough",
 	"/data/adb/pathmask/boot_state":
 		`state=loaded\nupdated=${FIXED_EPOCH - 900}\ndeadline=0\ndetail=`,
@@ -82,6 +86,7 @@ enable_syscall_hooks=Y
 syscall_hooks=newfstatat,statx,faccessat2,readlinkat,openat,openat2
 write_op_policy=passthrough
 --- procguard parameters ---
+--- clockguard parameters ---
 --- load failure guard ---
 load_fail_count=0
 `;
@@ -127,7 +132,8 @@ const RULES = [
 	["grep '^pathmask '", () => "pathmask 163840 0 - Live 0xffffffffc0800000 (O)"],
 	["grep '^nohello '", () => ""],
 	["grep '^procguard '", () => ""],
-	["grep -E '^(pathmask|procguard|nohello) '", () =>
+	["grep '^clockguard '", () => ""],
+	["grep -E '^(pathmask|procguard|clockguard|nohello) '", () =>
 		"pathmask 163840 0 - Live 0xffffffffc0800000 (O)"],
 	["cat /proc/modules", () => MODULES_ALL],
 	["parameters/scope_mode", () => "deny"],
@@ -136,7 +142,14 @@ const RULES = [
 	["parameters/blocked_hits", () => ""],
 	["parameters/missed", () => ""],
 	["parameters/target_gid", () => ""],
+	["parameters/deny_mode", () => ""],
+	["parameters/action_mode", () => ""],
+	["parameters/frozen_hits", () => ""],
+	["parameters/frozen_slots", () => ""],
+	["parameters/target_comms", () => ""],
+	["parameters/hooked_count", () => ""],
 	["procguard.ko", () => "present"],
+	["clockguard.ko", () => "present"],
 	// Quoted needles: every path reaches the shell through shellQuote(),
 	// so an unquoted needle never matches.
 	["&& ls -l '", () =>

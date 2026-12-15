@@ -140,6 +140,38 @@ if [ -n "${PROCGUARD_KO:-}" ]; then
 	cp "$PROCGUARD_KO" "$STAGE_DIR/procguard.ko"
 fi
 
+# Optional clockguard companion ko (cross-process POSIX CPU clock guard).
+# Explicit CLOCKGUARD_KO wins; otherwise auto-detect a sibling of the
+# pathmask ko ("<base>_clockguard.ko" or plain "clockguard.ko"). Skipped
+# silently when absent -- service.sh tolerates a missing clockguard.ko
+# and the WebUI Protection tab then reports it as unavailable.
+if [ -z "${CLOCKGUARD_KO:-}" ]; then
+	KO_DIR=$(dirname -- "$KO_PATH")
+	KO_BASE=$(basename "$KO_PATH" .ko)
+	case "$KO_BASE" in
+		*_pathmask)
+			CANDIDATE="$KO_DIR/${KO_BASE%_pathmask}_clockguard.ko"
+			;;
+		*)
+			CANDIDATE="$KO_DIR/clockguard.ko"
+			;;
+	esac
+	if [ -f "$CANDIDATE" ]; then
+		CLOCKGUARD_KO="$CANDIDATE"
+	fi
+fi
+if [ -n "${CLOCKGUARD_KO:-}" ]; then
+	case "$CLOCKGUARD_KO" in
+	/*) ;;
+	*) CLOCKGUARD_KO="$REPO_ROOT/$CLOCKGUARD_KO" ;;
+	esac
+	if [ ! -f "$CLOCKGUARD_KO" ]; then
+		echo "Missing clockguard kernel module: $CLOCKGUARD_KO" >&2
+		exit 1
+	fi
+	cp "$CLOCKGUARD_KO" "$STAGE_DIR/clockguard.ko"
+fi
+
 if [ -n "$UPDATE_JSON_URL" ]; then
 	grep -v '^updateJson=' "$STAGE_DIR/module.prop" > "$STAGE_DIR/module.prop.tmp" || true
 	mv "$STAGE_DIR/module.prop.tmp" "$STAGE_DIR/module.prop"
