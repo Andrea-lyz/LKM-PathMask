@@ -405,6 +405,14 @@ const EN_TEXT = {
 	// keyed here.
 
 	// Health list (Diagnostics tab).
+	"拦截后端": "Interception backend",
+	"VFS 后端生效中（vfs_hooks_active={0}，missed={1}）。":
+		"VFS backend active (vfs_hooks_active={0}, missed={1}).",
+	"VFS 部分生效，已自动混合回退（vfs_hooks_active={0}/2，missed={1}）。":
+		"VFS partially active with automatic hybrid fallback (vfs_hooks_active={0}/2, missed={1}).",
+	"Syscall 回退后端运行中（vfs_hooks_active=0，missed={0}）。":
+		"Syscall fallback backend running (vfs_hooks_active=0, missed={0}).",
+	"探针丢弃计数 missed={0}。": "Probe missed count: {0}.",
 	"旧 nohello 模块仍在运行": "The legacy nohello module is still running",
 	"卸载旧模块并重启后再安装 PathMask。":
 		"Uninstall the old module, reboot, then install PathMask.",
@@ -655,6 +663,13 @@ const EN_TEXT = {
 	"符号解析": "Symbol resolution",
 	"（KallRecon 未就绪，已自动回退）": " (KallRecon unavailable; fell back automatically)",
 	"{0}（symres={1}{2}）{3}": "{0} (symres={1}{2}){3}",
+	"VFS（path_lookupat + do_filp_open，vfs_hooks_active={0}）":
+		"VFS (path_lookupat + do_filp_open, vfs_hooks_active={0})",
+	"混合回退（vfs_hooks_active={0}/2）": "Hybrid fallback (vfs_hooks_active={0}/2)",
+	"Syscall 回退（vfs_hooks_active=0）": "Syscall fallback (vfs_hooks_active=0)",
+	"探针丢弃": "Missed probes",
+	"{0} 次（kretprobe maxactive 曾耗尽）": "{0} (kretprobe maxactive exhausted)",
+	"0 次": "0",
 	"hook 命中": "Hook hits",
 	"已实战触发：{0}": "Triggered in the wild: {0}",
 	"挂载 {0} 个，但 dmesg 中尚未见任何 'fired (first time)' 行（开机不久或作用 UID 未访问目标）":
@@ -744,10 +759,11 @@ const EN_TEXT = {
 	"隔离防护已启用": "Isolated-process guard enabled",
 	"当前模块包未包含 clockguard.ko，防护不可用":
 		"This module package does not include clockguard.ko, so the guard is unavailable",
-	"clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}）":
-		"clockguard loaded: frozen {0} reads (slots={1}, hooked={2}, missed={3})",
-	"clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}）":
-		"clockguard loaded: blocked {0} cross-process clock lookups (policy={1}, hooked={2}, missed={3})",
+	"，后端={0}": ", backend={0}",
+	"clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}{4}）":
+		"clockguard loaded: frozen {0} reads (slots={1}, hooked={2}, missed={3}{4})",
+	"clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}{4}）":
+		"clockguard loaded: blocked {0} cross-process clock lookups (policy={1}, hooked={2}, missed={3}{4})",
 	"已停用：普通应用仍可读取跨进程 CPU 时钟":
 		"Disabled: regular apps can still read cross-process CPU clocks",
 	"跨进程 CPU 时钟防护已启用": "Cross-process CPU clock guard enabled",
@@ -2402,6 +2418,24 @@ function updateHealthList() {
 
 	if (loaded) {
 		items.push({ level: "ok", title: t("模块已加载"), body: loaded });
+		const vfsRaw = (snapshot.sysVfsHooksActive || "").trim();
+		const vfsActive = vfsRaw === "" ? -1 : Number.parseInt(vfsRaw, 10);
+		const pmMissedRaw = (snapshot.sysPathmaskMissed || "").trim();
+		const pmMissed = pmMissedRaw === "" ? 0 : (Number.parseInt(pmMissedRaw, 10) || 0);
+		if (vfsRaw !== "" || pmMissedRaw !== "") {
+			const backendBody = vfsActive === 2
+				? t("VFS 后端生效中（vfs_hooks_active={0}，missed={1}）。", [vfsActive, pmMissed])
+				: vfsActive === 1
+					? t("VFS 部分生效，已自动混合回退（vfs_hooks_active={0}/2，missed={1}）。", [vfsActive, pmMissed])
+					: vfsActive === 0
+						? t("Syscall 回退后端运行中（vfs_hooks_active=0，missed={0}）。", [pmMissed])
+						: t("探针丢弃计数 missed={0}。", [pmMissed]);
+			items.push({
+				level: (pmMissed > 0 || vfsActive === 1) ? "warn" : "ok",
+				title: t("拦截后端"),
+				body: backendBody,
+			});
+		}
 	} else if (legacyLoaded) {
 		items.push({ level: "warn", title: t("旧 nohello 模块仍在运行"), body: t("卸载旧模块并重启后再安装 PathMask。") });
 	} else if (!intentionalEmpty) {
@@ -3740,6 +3774,27 @@ function buildKeyFacts(facts) {
 		));
 	}
 
+	const vfsRaw = ((facts.sysfsParams || {}).vfs_hooks_active || "").trim();
+	if (facts.moduleLoaded && vfsRaw !== "") {
+		const vfsActive = Number.parseInt(vfsRaw, 10);
+		const vfsLevel = vfsActive === 2 ? FACT_OK : (vfsActive === 1 ? FACT_WARN : FACT_INFO);
+		const vfsValue = vfsActive === 2
+			? t("VFS（path_lookupat + do_filp_open，vfs_hooks_active={0}）", [vfsActive])
+			: vfsActive === 1
+				? t("混合回退（vfs_hooks_active={0}/2）", [vfsActive])
+				: t("Syscall 回退（vfs_hooks_active=0）");
+		lines.push(fmtFactRow(t("拦截后端"), vfsLevel, vfsValue));
+	}
+	const missedRaw = ((facts.sysfsParams || {}).missed || "").trim();
+	if (facts.moduleLoaded && missedRaw !== "") {
+		const pmMissed = Number.parseInt(missedRaw, 10) || 0;
+		lines.push(fmtFactRow(
+			t("探针丢弃"),
+			pmMissed > 0 ? FACT_WARN : FACT_OK,
+			pmMissed > 0 ? t("{0} 次（kretprobe maxactive 曾耗尽）", [pmMissed]) : t("0 次"),
+		));
+	}
+
 	// Hook fired: shows whether any listed UID has actually triggered
 	// our hooks since boot. Empty list on a freshly-loaded module is
 	// fine; empty list 5+ minutes after load is suspicious.
@@ -3994,6 +4049,9 @@ function buildClockguardSection(snapshot) {
 		lines.push(`blocked_hits: ${(snapshot.clockguardHits || "").trim() || "0"}`);
 		lines.push(`missed: ${(snapshot.clockguardMissed || "").trim() || "0"}`);
 		lines.push(`hooked_count: ${(snapshot.clockguardHooked || "").trim() || "0"}`);
+		if ((snapshot.clockguardHookBackend || "").trim()) {
+			lines.push(`hook_backend: ${(snapshot.clockguardHookBackend || "").trim()}`);
+		}
 		lines.push(`deny_mode: ${normalizeClockguardDenyMode(snapshot.clockguardRunningDenyMode || confMode)}`);
 		if ((snapshot.clockguardRunningComms || "").trim()) {
 			lines.push(`target_comms: ${(snapshot.clockguardRunningComms || "").trim()}`);
@@ -4225,9 +4283,11 @@ function renderClockguard(snapshot) {
 		const hits = (snapshot.clockguardHits || "").trim() || "0";
 		const missed = (snapshot.clockguardMissed || "").trim() || "0";
 		const hooked = (snapshot.clockguardHooked || "").trim() || "0";
+		const backend = (snapshot.clockguardHookBackend || "").trim();
+		const backendPart = backend ? t("，后端={0}", [backend]) : "";
 		stats.textContent = actionMode === "freeze"
-			? t("clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}）", [frozenHits, frozenSlots, hooked, missed])
-			: t("clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}）", [hits, mode, hooked, missed]);
+			? t("clockguard 已加载：精确冻结 {0} 次（槽位={1}，hooked={2}，missed={3}{4}）", [frozenHits, frozenSlots, hooked, missed, backendPart])
+			: t("clockguard 已加载：已拦截 {0} 次跨进程时钟查询（策略={1}，hooked={2}，missed={3}{4}）", [hits, mode, hooked, missed, backendPart]);
 	} else if (enabled) {
 		stats.textContent = t("已启用但尚未加载：重新切换一次开关或热重载后生效");
 	} else {
@@ -4353,6 +4413,8 @@ async function refreshConfig() {
 		sysScopeText,
 		sysDenyUids,
 		sysResolvedCount,
+		sysVfsHooksActive,
+		sysPathmaskMissed,
 		procguardConfText,
 		writePolicyText,
 		procguardModuleText,
@@ -4371,6 +4433,7 @@ async function refreshConfig() {
 		clockguardFrozenSlots,
 		clockguardMissed,
 		clockguardHooked,
+		clockguardHookBackend,
 		clockguardRunningActionMode,
 		clockguardRunningDenyMode,
 		clockguardRunningComms,
@@ -4408,6 +4471,8 @@ async function refreshConfig() {
 		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/scope_mode ] && cat /sys/module/${MODULE_NAME}/parameters/scope_mode || true`),
 		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/deny_uids ] && cat /sys/module/${MODULE_NAME}/parameters/deny_uids || true`),
 		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/resolved_count ] && cat /sys/module/${MODULE_NAME}/parameters/resolved_count || true`),
+		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/vfs_hooks_active ] && cat /sys/module/${MODULE_NAME}/parameters/vfs_hooks_active || true`),
+		safeExec(`[ -f /sys/module/${MODULE_NAME}/parameters/missed ] && cat /sys/module/${MODULE_NAME}/parameters/missed || true`),
 		readFile(files.procguardConf),
 		readFile(files.writeOpPolicy),
 		safeExec(`grep '^${PROCGUARD_MODULE_NAME} ' /proc/modules || true`),
@@ -4426,6 +4491,7 @@ async function refreshConfig() {
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_slots ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/frozen_slots || true`),
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/missed ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/missed || true`),
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hooked_count ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hooked_count || true`),
+		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hook_backend ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/hook_backend || true`),
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/action_mode ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/action_mode || true`),
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/deny_mode ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/deny_mode || true`),
 		safeExec(`[ -f /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/target_comms ] && cat /sys/module/${CLOCKGUARD_MODULE_NAME}/parameters/target_comms || true`),
@@ -4521,6 +4587,8 @@ async function refreshConfig() {
 		sysScopeText,
 		sysDenyUids,
 		sysResolvedCount,
+		sysVfsHooksActive,
+		sysPathmaskMissed,
 		procguardConfText,
 		procguardModuleText,
 		procguardKoInfo,
@@ -4538,6 +4606,7 @@ async function refreshConfig() {
 		clockguardFrozenSlots,
 		clockguardMissed,
 		clockguardHooked,
+		clockguardHookBackend,
 		clockguardRunningActionMode,
 		clockguardRunningDenyMode,
 		clockguardRunningComms,

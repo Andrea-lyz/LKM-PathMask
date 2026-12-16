@@ -23,6 +23,9 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
+#include <linux/spinlock.h>
+#include <linux/fs_struct.h>
+#include <linux/workqueue.h>
 #include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/uidgid.h>
@@ -74,19 +77,19 @@ enum pathmask_scope_mode {
 };
 
 static char *target_path = "/data/local/tmp/pathmask";
-module_param(target_path, charp, 0644);
+module_param(target_path, charp, 0600);
 MODULE_PARM_DESC(target_path, "Legacy single absolute path to hide");
 
 static char target_paths[TARGET_PATHS_LEN];
-module_param_string(target_paths, target_paths, sizeof(target_paths), 0644);
+module_param_string(target_paths, target_paths, sizeof(target_paths), 0600);
 MODULE_PARM_DESC(target_paths, "Comma-separated absolute paths to hide");
 
 static bool hide_dirents = true;
-module_param(hide_dirents, bool, 0644);
+module_param(hide_dirents, bool, 0600);
 MODULE_PARM_DESC(hide_dirents, "Hide target from getdents64 directory listings");
 
 static bool hide_isolated = true;
-module_param(hide_isolated, bool, 0644);
+module_param(hide_isolated, bool, 0600);
 MODULE_PARM_DESC(hide_isolated, "Also hide from Android isolated-process UIDs (90000-98999 App Zygote, 99000-99999 plain isolated) in deny scope");
 
 /*
@@ -135,19 +138,29 @@ MODULE_PARM_DESC(hide_isolated, "Also hide from Android isolated-process UIDs (9
  * friendly hot path.
  */
 static bool enable_syscall_hooks;
-module_param(enable_syscall_hooks, bool, 0644);
+module_param(enable_syscall_hooks, bool, 0600);
 MODULE_PARM_DESC(enable_syscall_hooks,
 	"Legacy boolean: 1 = enable all 7 __arm64_sys_* fallback hooks, 0 = none. Only consulted when `syscall_hooks` is empty. Modern callers should use `syscall_hooks=` to pick a subset.");
+
+static bool vfs_lookup_hooks = true;
+module_param(vfs_lookup_hooks, bool, 0400);
+MODULE_PARM_DESC(vfs_lookup_hooks,
+	"1 = hook VFS path_lookupat/do_filp_open (default, supersedes read syscall probes), 0 = use syscall fallback probes only");
+
+static unsigned int vfs_hooks_active;
+module_param(vfs_hooks_active, uint, 0400);
+MODULE_PARM_DESC(vfs_hooks_active,
+	"Number of active VFS lookup/open kretprobes (0-2)");
 
 #define PM_SYSCALL_HOOKS_LEN 256
 static char syscall_hooks[PM_SYSCALL_HOOKS_LEN] =
 	"newfstatat,statx,faccessat2,readlinkat,openat,openat2";
-module_param_string(syscall_hooks, syscall_hooks, sizeof(syscall_hooks), 0644);
+module_param_string(syscall_hooks, syscall_hooks, sizeof(syscall_hooks), 0600);
 MODULE_PARM_DESC(syscall_hooks,
 	"Comma-separated subset of __arm64_sys_* fallback probes to register. Tokens: newfstatat,statx,faccessat,faccessat2,readlinkat,openat,openat2 (or 'all' / 'none'). Default omits faccessat because it is the only probe Holmes Abnormal Environment 04 fingerprints via access(F_OK) timing. Empty string falls back to enable_syscall_hooks.");
 
 static char scope_mode[16] = "global";
-module_param_string(scope_mode, scope_mode, sizeof(scope_mode), 0644);
+module_param_string(scope_mode, scope_mode, sizeof(scope_mode), 0600);
 MODULE_PARM_DESC(scope_mode, "Hide scope: global, deny, or allow");
 
 enum pathmask_write_op_policy {
@@ -157,19 +170,19 @@ enum pathmask_write_op_policy {
 };
 
 static char write_op_policy[16] = "passthrough";
-module_param_string(write_op_policy, write_op_policy, sizeof(write_op_policy), 0644);
+module_param_string(write_op_policy, write_op_policy, sizeof(write_op_policy), 0600);
 MODULE_PARM_DESC(write_op_policy,
 	"write-class syscall policy on hidden targets: passthrough (default, native fs semantics), eacces (syscall-level absent-emulation incl. open(O_CREAT)), enoent (legacy blanket ENOENT)");
 
 static enum pathmask_write_op_policy active_write_policy = WRITE_OP_PASSTHROUGH;
 
 static char deny_uids[UID_LIST_LEN];
-module_param_string(deny_uids, deny_uids, sizeof(deny_uids), 0644);
+module_param_string(deny_uids, deny_uids, sizeof(deny_uids), 0600);
 MODULE_PARM_DESC(deny_uids, "Comma-separated scope UIDs: hidden in deny mode, exempt in allow mode");
 
 /* Per-app updates are staged privately and published as one RCU snapshot. */
 static bool profile_mode;
-module_param(profile_mode, bool, 0444);
+module_param(profile_mode, bool, 0400);
 MODULE_PARM_DESC(profile_mode,
 		 "Load with no legacy target_paths; per-app rules arrive via app_profiles");
 
@@ -181,6 +194,12 @@ struct hidden_target {
 	dev_t dev;
 	unsigned long long ino;
 	char path[TARGET_TEXT_LEN];
+	size_t path_len;
+	size_t base_off;
+	size_t base_len;
+	dev_t parent_dev;
+	unsigned long long parent_ino;
+	bool parent_ok;
 	/*
 	 * False when the inode was not materialised at insmod time
 	 * (i_ino == 0, happens on FUSE before the daemon fills the
@@ -203,6 +222,7 @@ struct hidden_target {
 
 static struct hidden_target targets[MAX_HIDE_TARGETS];
 static unsigned int target_count;
+static bool pm_has_path_only_targets;
 
 struct pm_app_target {
 	uid_t uid;
@@ -219,6 +239,66 @@ struct pm_app_rules {
 
 static struct pm_app_rules __rcu *pm_active_apps;
 static struct pm_app_rules *pm_pending_apps;
+static u64 pm_ino_bloom[2];
+static u64 pm_app_uid_bloom[2];
+
+static inline void pm_bloom_bits(u64 val, unsigned int *b1, unsigned int *b2)
+{
+	u64 h1 = val * 0x9e3779b97f4a7c15ULL;
+	u64 h2 = (val ^ (h1 >> 31)) * 0xbf58476d1ce4e5b9ULL;
+
+	*b1 = (unsigned int)((h1 >> 57) & 127u);
+	*b2 = (unsigned int)((h2 >> 57) & 127u);
+}
+
+static inline void pm_bloom_set(u64 bloom[2], u64 val)
+{
+	unsigned int b1, b2;
+
+	pm_bloom_bits(val, &b1, &b2);
+	bloom[b1 >> 6] |= 1ULL << (b1 & 63u);
+	bloom[b2 >> 6] |= 1ULL << (b2 & 63u);
+}
+
+static inline bool pm_bloom_test(const u64 bloom[2], u64 val)
+{
+	unsigned int b1, b2;
+
+	pm_bloom_bits(val, &b1, &b2);
+	return (READ_ONCE(bloom[b1 >> 6]) & (1ULL << (b1 & 63u))) &&
+	       (READ_ONCE(bloom[b2 >> 6]) & (1ULL << (b2 & 63u)));
+}
+
+static void pm_compute_blooms(const struct pm_app_rules *apps,
+			      u64 ino_out[2], u64 uid_out[2],
+			      bool *path_only_out)
+{
+	unsigned int i;
+	bool path_only = false;
+
+	ino_out[0] = 0;
+	ino_out[1] = 0;
+	uid_out[0] = 0;
+	uid_out[1] = 0;
+
+	for (i = 0; i < target_count; i++) {
+		if (targets[i].inode_ok)
+			pm_bloom_set(ino_out, targets[i].ino);
+		else
+			path_only = true;
+	}
+	if (apps) {
+		for (i = 0; i < apps->count; i++) {
+			pm_bloom_set(uid_out, (u64)apps->entries[i].uid);
+			if (apps->entries[i].target.inode_ok)
+				pm_bloom_set(ino_out, apps->entries[i].target.ino);
+			else
+				path_only = true;
+		}
+	}
+	if (path_only_out)
+		*path_only_out = path_only;
+}
 
 /*
  * Read-only sysfs view of how many target paths the module successfully
@@ -229,7 +309,7 @@ static struct pm_app_rules *pm_pending_apps;
  * and falsely reported as "missing"). target_count itself is the source
  * of truth -- module_param_named() simply mirrors it.
  */
-module_param_named(resolved_count, target_count, uint, 0444);
+module_param_named(resolved_count, target_count, uint, 0400);
 MODULE_PARM_DESC(resolved_count,
 		 "Number of target paths successfully resolved at load time");
 
@@ -265,10 +345,13 @@ typedef int (*pm_kern_path_t)(const char *name, unsigned int flags,
 			      struct path *path);
 typedef void (*pm_path_put_t)(const struct path *path);
 typedef int (*pm_close_fd_t)(unsigned int fd);
+typedef char *(*pm_d_path_t)(const struct path *path, char *buf, int buflen);
 
 static pm_kern_path_t pm_kern_path;
 static pm_path_put_t pm_path_put;
 static pm_close_fd_t pm_close_fd;
+static pm_d_path_t pm_d_path;
+static struct task_struct *pm_resolving_task;
 
 /*
  * On Android GKI builds with CONFIG_CFI_CLANG=y the indirect call below
@@ -286,7 +369,12 @@ static pm_close_fd_t pm_close_fd;
 static int __nocfi pm_invoke_kern_path(const char *name, unsigned int flags,
 				       struct path *path)
 {
-	return pm_kern_path(name, flags, path);
+	int ret;
+
+	WRITE_ONCE(pm_resolving_task, current);
+	ret = pm_kern_path(name, flags, path);
+	WRITE_ONCE(pm_resolving_task, NULL);
+	return ret;
 }
 
 static void __nocfi pm_invoke_path_put(const struct path *path)
@@ -301,8 +389,49 @@ static int __nocfi pm_invoke_close_fd(unsigned int fd)
 	return pm_close_fd(fd);
 }
 
+static char *__nocfi pm_invoke_d_path(const struct path *path, char *buf,
+				      int buflen)
+{
+	if (!pm_d_path)
+		return ERR_PTR(-ENOSYS);
+	return pm_d_path(path, buf, buflen);
+}
+
+struct pm_deferred_path_put {
+	struct work_struct work;
+	struct path path;
+};
+
+static struct workqueue_struct *pm_put_wq;
+
+static void pm_deferred_path_put_fn(struct work_struct *work)
+{
+	struct pm_deferred_path_put *w =
+		container_of(work, struct pm_deferred_path_put, work);
+
+	pm_invoke_path_put(&w->path);
+	kfree(w);
+}
+
+static bool pm_schedule_path_put(const struct path *path)
+{
+	struct pm_deferred_path_put *w;
+
+	if (!pm_put_wq)
+		return false;
+
+	w = kmalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w)
+		return false;
+
+	w->path = *path;
+	INIT_WORK(&w->work, pm_deferred_path_put_fn);
+	queue_work(pm_put_wq, &w->work);
+	return true;
+}
+
 static char symres[16] = "auto";
-module_param_string(symres, symres, sizeof(symres), 0444);
+module_param_string(symres, symres, sizeof(symres), 0400);
 MODULE_PARM_DESC(symres,
 	"Symbol resolution mode: auto (KallRecon with kretprobe fallback), kallrecon, or probe");
 
@@ -316,7 +445,7 @@ static int pm_symres_method_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops pm_symres_method_ops = {
 	.get = pm_symres_method_get,
 };
-module_param_cb(symres_method, &pm_symres_method_ops, NULL, 0444);
+module_param_cb(symres_method, &pm_symres_method_ops, NULL, 0400);
 MODULE_PARM_DESC(symres_method,
 	"Actual symbol resolution backend used at load time");
 
@@ -328,7 +457,7 @@ static int pm_kallrecon_status_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops pm_kallrecon_status_ops = {
 	.get = pm_kallrecon_status_get,
 };
-module_param_cb(kallrecon_status, &pm_kallrecon_status_ops, NULL, 0444);
+module_param_cb(kallrecon_status, &pm_kallrecon_status_ops, NULL, 0400);
 MODULE_PARM_DESC(kallrecon_status,
 	"KallRecon initialization status at load time");
 
@@ -356,6 +485,10 @@ static int resolve_path_helpers(void)
 		pm_close_fd = (pm_close_fd_t) pm_symres_lookup(&pm_symres,
 							       "close_fd",
 							       PM_LOG_PREFIX);
+	if (!pm_d_path)
+		pm_d_path = (pm_d_path_t) pm_symres_lookup(&pm_symres,
+							   "d_path",
+							   PM_LOG_PREFIX);
 
 	pr_info(PM_LOG_PREFIX
 		"resolved VFS path helpers via %s (symres=%s, kallrecon=%s)\n",
@@ -394,72 +527,56 @@ static bool pm_ordinary_app_uid(uid_t uid)
 	return uid <= INT_MAX && app_id >= 10000u && app_id <= 19999u;
 }
 
+static inline bool pm_ids_eligible_for_apps(const struct pm_proc_ids *ids)
+{
+	return ids->uid == ids->euid && ids->uid == ids->fsuid &&
+	       pm_ordinary_app_uid(ids->uid);
+}
+
+static bool pm_find_app_first(const struct pm_app_rules *apps, uid_t uid,
+			      unsigned int *first_out)
+{
+	unsigned int low = 0, high;
+
+	if (!apps || !apps->count)
+		return false;
+
+	high = apps->count;
+	while (low < high) {
+		unsigned int mid = low + (high - low) / 2;
+
+		if (apps->entries[mid].uid < uid)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	if (low < apps->count && apps->entries[low].uid == uid) {
+		*first_out = low;
+		return true;
+	}
+	return false;
+}
+
 /* Called with rcu_read_lock() held. Entries are sorted by UID at commit. */
 static void pm_prepare_query(struct pm_query *query,
 			     const struct pm_proc_ids *ids, bool dirents)
 {
-	const struct pm_app_rules *apps = rcu_dereference(pm_active_apps);
-	unsigned int low = 0, high;
+	const struct pm_app_rules *apps;
+	unsigned int first = 0;
 
 	query->legacy = target_count && (!dirents || READ_ONCE(hide_dirents)) &&
 			pm_scope_hides_ids(ids);
 	query->apps = NULL;
 	query->uid = ids->uid;
 	query->first = 0;
-	if (!apps || ids->uid != ids->euid || ids->uid != ids->fsuid)
+	if (!pm_ids_eligible_for_apps(ids))
 		return;
 
-	high = apps->count;
-	while (low < high) {
-		unsigned int mid = low + (high - low) / 2;
-
-		if (apps->entries[mid].uid < ids->uid)
-			low = mid + 1;
-		else
-			high = mid;
-	}
-	if (low < apps->count && apps->entries[low].uid == ids->uid) {
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids->uid, &first)) {
 		query->apps = apps;
-		query->first = low;
+		query->first = first;
 	}
-}
-
-static bool pm_query_has_targets(const struct pm_query *query, bool dirents)
-{
-	const struct pm_app_rules *apps = query->apps;
-	unsigned int i;
-
-	if (query->legacy)
-		return true;
-	if (!apps)
-		return false;
-	if (!dirents)
-		return true;
-	for (i = query->first; i < apps->count && apps->entries[i].uid == query->uid; i++) {
-		if (apps->entries[i].filter_dirents)
-			return true;
-	}
-	return false;
-}
-
-static bool pm_has_targets(const struct pm_proc_ids *ids, bool dirents)
-{
-	struct pm_query query;
-	bool matched;
-
-	rcu_read_lock();
-	pm_prepare_query(&query, ids, dirents);
-	matched = pm_query_has_targets(&query, dirents);
-	rcu_read_unlock();
-	return matched;
-}
-
-static bool pm_current_has_targets(void)
-{
-	struct pm_proc_ids ids;
-
-	pm_read_proc_ids(&ids);
-	return pm_has_targets(&ids, false);
 }
 
 static bool pm_inode_matches(const struct hidden_target *target, dev_t dev, u64 ino)
@@ -493,25 +610,60 @@ static bool pm_match_inode(const struct pm_query *query, dev_t dev, u64 ino,
 static bool is_target_inode(const struct inode *inode)
 {
 	struct pm_proc_ids ids;
-	struct pm_query query;
-	bool matched;
+	const struct pm_app_rules *apps;
+	dev_t dev;
+	u64 ino;
+	unsigned int i, first = 0;
+	bool matched = false;
 
-	if (!inode || !inode->i_sb)
+	if (!inode || !inode->i_sb || !inode->i_ino)
 		return false;
+
+	ino = inode->i_ino;
+	if (!pm_bloom_test(pm_ino_bloom, ino))
+		return false;
+
+	dev = inode->i_sb->s_dev;
 	pm_read_proc_ids(&ids);
+
+	if (target_count && pm_scope_hides_ids(&ids)) {
+		for (i = 0; i < target_count; i++) {
+			if (pm_inode_matches(&targets[i], dev, ino))
+				return true;
+		}
+	}
+
+	if (!pm_ids_eligible_for_apps(&ids) ||
+	    !pm_bloom_test(pm_app_uid_bloom, (u64)ids.uid) ||
+	    rcu_access_pointer(pm_active_apps) == NULL)
+		return false;
+
 	rcu_read_lock();
-	pm_prepare_query(&query, &ids, false);
-	matched = pm_match_inode(&query, inode->i_sb->s_dev, inode->i_ino, false);
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids.uid, &first)) {
+		for (i = first; i < apps->count && apps->entries[i].uid == ids.uid; i++) {
+			if (pm_inode_matches(&apps->entries[i].target, dev, ino)) {
+				matched = true;
+				break;
+			}
+		}
+	}
 	rcu_read_unlock();
 	return matched;
 }
 
 static inline bool is_denied_uid(uid_t uid)
 {
-	unsigned int i;
+	unsigned int low = 0, high = deny_uid_count;
 
-	for (i = 0; i < deny_uid_count; i++) {
-		if (uid == deny_uid_list[i])
+	while (low < high) {
+		unsigned int mid = low + (high - low) / 2;
+
+		if (deny_uid_list[mid] < uid)
+			low = mid + 1;
+		else if (deny_uid_list[mid] > uid)
+			high = mid;
+		else
 			return true;
 	}
 
@@ -537,23 +689,42 @@ static inline bool is_android_isolated_uid(uid_t uid)
 	       app_id <= ANDROID_APP_ZYGOTE_ISOLATED_END;
 }
 
+static inline bool pm_ids_match_denied(const struct pm_proc_ids *ids)
+{
+	if (is_denied_uid(ids->uid))
+		return true;
+	if (ids->euid != ids->uid && is_denied_uid(ids->euid))
+		return true;
+	if (ids->fsuid != ids->uid && ids->fsuid != ids->euid &&
+	    is_denied_uid(ids->fsuid))
+		return true;
+	return false;
+}
+
+static inline bool pm_ids_match_isolated(const struct pm_proc_ids *ids)
+{
+	if (is_android_isolated_uid(ids->uid))
+		return true;
+	if (ids->euid != ids->uid && is_android_isolated_uid(ids->euid))
+		return true;
+	if (ids->fsuid != ids->uid && ids->fsuid != ids->euid &&
+	    is_android_isolated_uid(ids->fsuid))
+		return true;
+	return false;
+}
+
 static inline bool pm_scope_hides_ids(const struct pm_proc_ids *ids)
 {
 	if (active_scope == SCOPE_GLOBAL)
 		return true;
 
 	if (active_scope == SCOPE_ALLOW)
-		return deny_uid_count && !(is_denied_uid(ids->uid) || is_denied_uid(ids->euid) ||
-			 is_denied_uid(ids->fsuid));
+		return deny_uid_count && !pm_ids_match_denied(ids);
 
-	if (hide_isolated &&
-	    (is_android_isolated_uid(ids->uid) ||
-	     is_android_isolated_uid(ids->euid) ||
-	     is_android_isolated_uid(ids->fsuid)))
+	if (READ_ONCE(hide_isolated) && pm_ids_match_isolated(ids))
 		return true;
 
-	return is_denied_uid(ids->uid) || is_denied_uid(ids->euid) ||
-	       is_denied_uid(ids->fsuid);
+	return pm_ids_match_denied(ids);
 }
 
 static int parse_scope_mode(void)
@@ -599,15 +770,28 @@ static int parse_write_op_policy(void)
 	return -EINVAL;
 }
 
+static int pm_compare_uid(const void *a, const void *b)
+{
+	uid_t left = *(const uid_t *)a;
+	uid_t right = *(const uid_t *)b;
+
+	return (left > right) - (left < right);
+}
+
 static int add_deny_uid(uid_t uid)
 {
+	unsigned int i;
+
 	if (deny_uid_count >= MAX_DENY_UIDS) {
 		pr_warn(PM_LOG_PREFIX "too many deny UIDs, skip %u\n", uid);
 		return -ENOSPC;
 	}
 
-	if (is_denied_uid(uid))
-		return 0;
+	/* Linear scan during init before parse_deny_uids() sorts the array. */
+	for (i = 0; i < deny_uid_count; i++) {
+		if (deny_uid_list[i] == uid)
+			return 0;
+	}
 
 	deny_uid_list[deny_uid_count++] = uid;
 	pr_info(PM_LOG_PREFIX "deny_uid[%u]=%u\n", deny_uid_count - 1, uid);
@@ -644,6 +828,10 @@ static int parse_deny_uids(void)
 	}
 
 	kfree(buf);
+
+	if (deny_uid_count > 1)
+		sort(deny_uid_list, deny_uid_count, sizeof(deny_uid_list[0]),
+		     pm_compare_uid, NULL);
 
 	if (active_scope == SCOPE_DENY && !deny_uid_count)
 		pr_warn(PM_LOG_PREFIX "scope_mode=deny but deny_uids is empty\n");
@@ -715,6 +903,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 {
 	struct path path;
 	struct inode *inode;
+	struct dentry *parent;
 	int ret;
 	size_t plen;
 	unsigned int i;
@@ -724,7 +913,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	if (!pm_kern_path || !pm_path_put)
 		return -ENOENT;
 
-	ret = pm_invoke_kern_path(path_name, LOOKUP_FOLLOW, &path);
+	ret = pm_invoke_kern_path(path_name, 0, &path);
 	if (ret)
 		return ret;
 	inode = d_inode(path.dentry);
@@ -736,10 +925,35 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	target->ino = inode->i_ino;
 	target->dev = inode->i_sb->s_dev;
 	target->inode_ok = inode->i_ino != 0;
+	target->parent_dev = 0;
+	target->parent_ino = 0;
+	target->parent_ok = false;
+	spin_lock(&path.dentry->d_lock);
+	parent = path.dentry->d_parent;
+	if (parent && parent != path.dentry) {
+		struct inode *pinode = d_inode(parent);
+
+		if (pinode && pinode->i_sb && pinode->i_ino) {
+			target->parent_dev = pinode->i_sb->s_dev;
+			target->parent_ino = pinode->i_ino;
+			target->parent_ok = true;
+		}
+	}
+	spin_unlock(&path.dentry->d_lock);
+	strscpy(target->path, path_name, sizeof(target->path));
 	strscpy(target->path, path_name, sizeof(target->path));
 	plen = strlen(target->path);
 	while (plen > 1 && target->path[plen - 1] == '/')
 		target->path[--plen] = '\0';
+	target->path_len = plen;
+	{
+		size_t slash = plen;
+
+		while (slash > 0 && target->path[slash - 1] != '/')
+			slash--;
+		target->base_off = slash;
+		target->base_len = plen - slash;
+	}
 	target->under_storage = false;
 	for (i = 0; i < pm_storage_root_count; i++) {
 		size_t rlen = pm_storage_roots[i].len;
@@ -769,6 +983,8 @@ static int add_target_path(const char *path_name)
 		pr_warn(PM_LOG_PREFIX "cannot resolve legacy target %s: %d\n", path_name, ret);
 		return ret;
 	}
+	if (!targets[target_count].inode_ok)
+		WRITE_ONCE(pm_has_path_only_targets, true);
 	pr_info(PM_LOG_PREFIX "target[%u] %s ino=%llu dev=%u:%u\n", target_count,
 		path_name, targets[target_count].ino, MAJOR(targets[target_count].dev),
 		MINOR(targets[target_count].dev));
@@ -872,7 +1088,7 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 	}
 	if (!entry->target.inode_ok)
 		pr_info(PM_LOG_PREFIX
-			"app uid=%u target %s has ino=0 (FUSE/unmaterialised); hiding via path syscall hooks only\n",
+			"app uid=%u target %s has ino=0 (FUSE/unmaterialised); hiding via path-matching hooks only\n",
 			uid, entry->target.path);
 	entry->uid = uid;
 	entry->filter_dirents = *flag == '1';
@@ -884,12 +1100,39 @@ static void pm_publish_app_rules(struct pm_app_rules *next)
 {
 	struct pm_app_rules *previous = rcu_dereference_protected(pm_active_apps,
 						lockdep_is_held(&pm_app_rules_lock));
+	u64 new_ino[2], new_uid[2];
+	bool new_path_only = false;
+	bool old_path_only = READ_ONCE(pm_has_path_only_targets);
+	bool need_sync = (previous != NULL);
+
+	pm_compute_blooms(next, new_ino, new_uid, &new_path_only);
+
+	if ((pm_ino_bloom[0] & ~new_ino[0]) || (pm_ino_bloom[1] & ~new_ino[1]) ||
+	    (pm_app_uid_bloom[0] & ~new_uid[0]) ||
+	    (pm_app_uid_bloom[1] & ~new_uid[1]) ||
+	    (old_path_only && !new_path_only))
+		need_sync = true;
+
+	/* Widen before publishing so concurrent readers never hit false negatives. */
+	WRITE_ONCE(pm_ino_bloom[0], pm_ino_bloom[0] | new_ino[0]);
+	WRITE_ONCE(pm_ino_bloom[1], pm_ino_bloom[1] | new_ino[1]);
+	WRITE_ONCE(pm_app_uid_bloom[0], pm_app_uid_bloom[0] | new_uid[0]);
+	WRITE_ONCE(pm_app_uid_bloom[1], pm_app_uid_bloom[1] | new_uid[1]);
+	if (new_path_only)
+		WRITE_ONCE(pm_has_path_only_targets, true);
+	smp_wmb();
 
 	rcu_assign_pointer(pm_active_apps, next);
-	if (previous) {
+	if (need_sync) {
 		synchronize_rcu();
-		kvfree(previous);
+		WRITE_ONCE(pm_ino_bloom[0], new_ino[0]);
+		WRITE_ONCE(pm_ino_bloom[1], new_ino[1]);
+		WRITE_ONCE(pm_app_uid_bloom[0], new_uid[0]);
+		WRITE_ONCE(pm_app_uid_bloom[1], new_uid[1]);
+		WRITE_ONCE(pm_has_path_only_targets, new_path_only);
 	}
+	if (previous)
+		kvfree(previous);
 }
 
 static int pm_app_profiles_set(const char *val, const struct kernel_param *kp)
@@ -1069,10 +1312,14 @@ static int perm_inode_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct inode_perm_data *d = (struct inode_perm_data *)ri->data;
 	struct inode *inode = (struct inode *)regs->regs[PM_PERM_INODE_REG];
 
-	if (atomic_cmpxchg(&pm_perm_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&pm_perm_seen)) &&
+	    atomic_cmpxchg(&pm_perm_seen, 0, 1) == 0)
 		pr_info(PM_LOG_PREFIX "inode_permission hook fired (first time)\n");
 
-	d->matched = is_target_inode(inode);
+	if (!is_target_inode(inode))
+		return 1;
+
+	d->matched = 1;
 	return 0;
 }
 
@@ -1100,13 +1347,17 @@ static int getattr_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct path *path = (struct path *)regs->regs[0];
 	struct inode *inode = NULL;
 
-	if (atomic_cmpxchg(&pm_getattr_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&pm_getattr_seen)) &&
+	    atomic_cmpxchg(&pm_getattr_seen, 0, 1) == 0)
 		pr_info(PM_LOG_PREFIX "vfs_getattr hook fired (first time)\n");
 
 	if (path && path->dentry)
 		inode = d_inode(path->dentry);
 
-	d->matched = is_target_inode(inode);
+	if (!is_target_inode(inode))
+		return 1;
+
+	d->matched = 1;
 	return 0;
 }
 
@@ -1177,7 +1428,7 @@ static bool pm_target_prefix_match(const char *p,
 		return false;
 	}
 
-	plen = strlen(t->path);
+	plen = t->path_len;
 	if (!plen)
 		return false;
 	if (strncmp(p, t->path, plen) == 0) {
@@ -1189,87 +1440,139 @@ static bool pm_target_prefix_match(const char *p,
 	return false;
 }
 
-static bool sys_path_matches_target(const char *p)
+static bool pm_proc_path_scope(struct pm_proc_ids *ids, bool *legacy_out,
+			       bool *apps_out)
 {
 	const struct pm_app_rules *apps;
-	struct pm_proc_ids ids;
-	struct pm_query query;
-	unsigned int i;
+	unsigned int first = 0;
+	bool legacy, eligible, has_apps = false;
+
+	pm_read_proc_ids(ids);
+	legacy = target_count && pm_scope_hides_ids(ids);
+	eligible = pm_ids_eligible_for_apps(ids) &&
+		   pm_bloom_test(pm_app_uid_bloom, (u64)ids->uid) &&
+		   rcu_access_pointer(pm_active_apps) != NULL;
+
+	if (legacy) {
+		*legacy_out = true;
+		*apps_out = eligible;
+		return true;
+	}
+
+	*legacy_out = false;
+	if (!eligible) {
+		*apps_out = false;
+		return false;
+	}
+
+	rcu_read_lock();
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids->uid, &first))
+		has_apps = true;
+	rcu_read_unlock();
+
+	*apps_out = has_apps;
+	return has_apps;
+}
+
+static bool sys_path_matches_target_scoped(const char *p,
+					   const struct pm_proc_ids *ids,
+					   bool legacy, bool check_apps)
+{
+	const struct pm_app_rules *apps;
+	unsigned int i, first = 0;
 	bool matched = false;
 
 	if (!p || p[0] != '/')
 		return false;
-	pm_read_proc_ids(&ids);
-	rcu_read_lock();
-	pm_prepare_query(&query, &ids, false);
-	if (query.legacy) {
+
+	if (legacy) {
 		for (i = 0; i < target_count; i++) {
-			if (pm_target_prefix_match(p, &targets[i])) {
-				matched = true;
-				goto out;
-			}
+			if (pm_target_prefix_match(p, &targets[i]))
+				return true;
 		}
 	}
-	apps = query.apps;
-	if (apps) {
-		for (i = query.first; i < apps->count && apps->entries[i].uid == query.uid; i++) {
+
+	if (!check_apps)
+		return false;
+
+	rcu_read_lock();
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids->uid, &first)) {
+		for (i = first; i < apps->count && apps->entries[i].uid == ids->uid; i++) {
 			if (pm_target_prefix_match(p, &apps->entries[i].target)) {
 				matched = true;
 				break;
 			}
 		}
 	}
-
-out:
 	rcu_read_unlock();
 	return matched;
 }
 
 /*
- * Shared core: read filename from regs[1], match against targets, return
- * true if this syscall should be turned into -ENOENT. Called by the two
- * thin entry handlers below. We avoid container_of(ri->rp, ...) because
- * `kretprobe_instance` has no portable `rp` field across the 5.10 / 5.15+
- * KMI lines (5.15 introduced an `rph` indirection and `get_kretprobe()`,
- * neither exists on 5.10), so each syscall kind gets its own thin entry
- * handler that just sets `needs_close` correctly.
+ * Shared core: read filename from user_regs->regs[regno], match against
+ * targets, return true if this syscall should be blocked. Called by both
+ * read-side and write-side syscall entry handlers. We avoid
+ * container_of(ri->rp, ...) because `kretprobe_instance` has no portable
+ * `rp` field across the 5.10 / 5.15+ KMI lines (5.15 introduced an `rph`
+ * indirection and `get_kretprobe()`, neither exists on 5.10), so each
+ * syscall kind gets its own thin entry handler that just sets
+ * `needs_close` correctly.
  */
-static bool sys_path_match_user_filename(struct pt_regs *regs)
+static bool sys_path_match_user_reg_scoped(struct pt_regs *user_regs,
+					   unsigned int regno,
+					   const struct pm_proc_ids *ids,
+					   bool legacy, bool check_apps)
 {
-	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
 	char buf[TARGET_TEXT_LEN];
 	long len;
 
-	if (!user_regs || !pm_current_has_targets())
+	if (!user_regs)
 		return false;
 
-	/*
-	 * All hooked syscalls share the same prefix:
-	 *   sys_xxxat(int dfd, const char __user *filename, ...)
-	 * so the user filename pointer always lands in user_regs->regs[1].
-	 */
-	len = strncpy_from_user(buf, (const char __user *)user_regs->regs[1],
+	len = strncpy_from_user(buf,
+				(const char __user *)user_regs->regs[regno],
 				sizeof(buf));
 	if (len <= 0 || len >= sizeof(buf))
 		return false;
 	buf[sizeof(buf) - 1] = '\0';
 
-	return sys_path_matches_target(buf);
+	return sys_path_matches_target_scoped(buf, ids, legacy, check_apps);
+}
+
+static bool sys_path_match_user_reg(struct pt_regs *regs, unsigned int regno)
+{
+	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
+	struct pm_proc_ids ids;
+	bool legacy = false, check_apps = false;
+
+	if (!user_regs)
+		return false;
+	if (!pm_proc_path_scope(&ids, &legacy, &check_apps))
+		return false;
+
+	return sys_path_match_user_reg_scoped(user_regs, regno, &ids,
+					      legacy, check_apps);
 }
 
 static int sys_path_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct syscall_match_data *d = (struct syscall_match_data *)ri->data;
 
-	d->matched = false;
-	d->needs_close = false;
-	d->err = -ENOENT;
-
-	if (!sys_path_match_user_filename(regs))
-		return 0;
+	/*
+	 * All hooked read-side syscalls share the same prefix:
+	 *   sys_xxxat(int dfd, const char __user *filename, ...)
+	 * so the user filename pointer always lands in user_regs->regs[1].
+	 */
+	if (!sys_path_match_user_reg(regs, 1))
+		return 1;
 
 	d->matched = true;
-	if (atomic_cmpxchg(&pm_syscall_seen, 0, 1) == 0)
+	d->needs_close = false;
+	d->err = -ENOENT;
+	if (unlikely(!atomic_read(&pm_syscall_seen)) &&
+	    atomic_cmpxchg(&pm_syscall_seen, 0, 1) == 0)
 		pr_info(PM_LOG_PREFIX
 			"syscall path hook fired (first time)\n");
 	return 0;
@@ -1279,24 +1582,18 @@ static int sys_openat_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct syscall_match_data *d = (struct syscall_match_data *)ri->data;
 
-	d->matched = false;
-	d->needs_close = false;
-	d->err = -ENOENT;
-
 	/*
 	 * For openat we can only fake -ENOENT if we also have a way to
 	 * release the fd the syscall body just allocated. Without close_fd
 	 * we'd leak; bail out and let the open succeed rather than corrupt
 	 * the fd table.
 	 */
-	if (!pm_close_fd)
-		return 0;
-
-	if (!sys_path_match_user_filename(regs))
-		return 0;
+	if (!pm_close_fd || !sys_path_match_user_reg(regs, 1))
+		return 1;
 
 	d->matched = true;
 	d->needs_close = true;
+	d->err = -ENOENT;
 
 	/*
 	 * Under write_op_policy=eacces an open with O_CREAT must present
@@ -1309,7 +1606,8 @@ static int sys_openat_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	    (((struct pt_regs *)regs->regs[0])->regs[2] & O_CREAT))
 		d->err = -EACCES;
 
-	if (atomic_cmpxchg(&pm_syscall_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&pm_syscall_seen)) &&
+	    atomic_cmpxchg(&pm_syscall_seen, 0, 1) == 0)
 		pr_info(PM_LOG_PREFIX
 			"syscall path hook fired (first time)\n");
 	return 0;
@@ -1326,18 +1624,12 @@ static int sys_openat2_entry(struct kretprobe_instance *ri,
 	struct syscall_match_data *d = (struct syscall_match_data *)ri->data;
 	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
 
-	d->matched = false;
-	d->needs_close = false;
-	d->err = -ENOENT;
-
-	if (!pm_close_fd)
-		return 0;
-
-	if (!sys_path_match_user_filename(regs))
-		return 0;
+	if (!pm_close_fd || !sys_path_match_user_reg(regs, 1))
+		return 1;
 
 	d->matched = true;
 	d->needs_close = true;
+	d->err = -ENOENT;
 
 	if (active_write_policy == WRITE_OP_EACCES && user_regs) {
 		u64 how_flags = 0;
@@ -1573,28 +1865,10 @@ struct write_syscall_data {
 
 static atomic_t pm_write_seen = ATOMIC_INIT(0);
 
-static bool sys_path_match_user_reg(struct pt_regs *regs, unsigned int regno)
-{
-	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
-	char buf[TARGET_TEXT_LEN];
-	long len;
-
-	if (!user_regs || !pm_current_has_targets())
-		return false;
-
-	len = strncpy_from_user(buf,
-				(const char __user *)user_regs->regs[regno],
-				sizeof(buf));
-	if (len <= 0 || len >= sizeof(buf))
-		return false;
-	buf[sizeof(buf) - 1] = '\0';
-
-	return sys_path_matches_target(buf);
-}
-
 static void write_match_log_once(void)
 {
-	if (atomic_cmpxchg(&pm_write_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&pm_write_seen)) &&
+	    atomic_cmpxchg(&pm_write_seen, 0, 1) == 0)
 		pr_info(PM_LOG_PREFIX
 			"write-class syscall hook fired (first time)\n");
 }
@@ -1604,10 +1878,12 @@ static int sys_mkdirat_entry(struct kretprobe_instance *ri,
 {
 	struct write_syscall_data *d = (struct write_syscall_data *)ri->data;
 
-	d->matched = sys_path_match_user_reg(regs, 1);
+	if (!sys_path_match_user_reg(regs, 1))
+		return 1;
+
+	d->matched = true;
 	d->err = -EACCES;
-	if (d->matched)
-		write_match_log_once();
+	write_match_log_once();
 	return 0;
 }
 
@@ -1616,10 +1892,12 @@ static int sys_unlinkat_entry(struct kretprobe_instance *ri,
 {
 	struct write_syscall_data *d = (struct write_syscall_data *)ri->data;
 
-	d->matched = sys_path_match_user_reg(regs, 1);
+	if (!sys_path_match_user_reg(regs, 1))
+		return 1;
+
+	d->matched = true;
 	d->err = -ENOENT;
-	if (d->matched)
-		write_match_log_once();
+	write_match_log_once();
 	return 0;
 }
 
@@ -1632,20 +1910,25 @@ static int sys_two_path_entry(struct kretprobe_instance *ri,
 			      struct pt_regs *regs)
 {
 	struct write_syscall_data *d = (struct write_syscall_data *)ri->data;
+	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
+	struct pm_proc_ids ids;
+	bool legacy = false, check_apps = false;
 
-	d->matched = false;
-	d->err = 0;
+	if (!user_regs || !pm_proc_path_scope(&ids, &legacy, &check_apps))
+		return 1;
 
-	if (sys_path_match_user_reg(regs, 1)) {
+	if (sys_path_match_user_reg_scoped(user_regs, 1, &ids, legacy, check_apps)) {
 		d->matched = true;
 		d->err = -ENOENT;
-	} else if (sys_path_match_user_reg(regs, 3)) {
+	} else if (sys_path_match_user_reg_scoped(user_regs, 3, &ids, legacy,
+						  check_apps)) {
 		d->matched = true;
 		d->err = -EACCES;
+	} else {
+		return 1;
 	}
 
-	if (d->matched)
-		write_match_log_once();
+	write_match_log_once();
 	return 0;
 }
 
@@ -1658,10 +1941,12 @@ static int sys_symlinkat_entry(struct kretprobe_instance *ri,
 {
 	struct write_syscall_data *d = (struct write_syscall_data *)ri->data;
 
-	d->matched = sys_path_match_user_reg(regs, 2);
+	if (!sys_path_match_user_reg(regs, 2))
+		return 1;
+
+	d->matched = true;
 	d->err = -EACCES;
-	if (d->matched)
-		write_match_log_once();
+	write_match_log_once();
 	return 0;
 }
 
@@ -1760,22 +2045,103 @@ static bool pm_get_directory(unsigned int fd, dev_t *dev, u64 *ino)
 	return known;
 }
 
+static bool pm_target_matches_parent_dir(const struct hidden_target *target,
+					 dev_t dir_dev, u64 dir_ino)
+{
+	if (!target->inode_ok)
+		return false;
+	if (!target->parent_ok)
+		return target->dev == dir_dev;
+	return target->parent_dev == dir_dev && target->parent_ino == dir_ino;
+}
+
+static bool pm_dir_has_hidden_children(const struct pm_proc_ids *ids,
+					bool legacy, bool check_apps,
+					dev_t dir_dev, u64 dir_ino)
+{
+	const struct pm_app_rules *apps;
+	unsigned int i, first = 0;
+	bool matched = false;
+
+	if (legacy) {
+		for (i = 0; i < target_count; i++) {
+			if (pm_target_matches_parent_dir(&targets[i], dir_dev,
+							 dir_ino))
+				return true;
+		}
+	}
+
+	if (!check_apps)
+		return false;
+
+	rcu_read_lock();
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids->uid, &first)) {
+		for (i = first; i < apps->count && apps->entries[i].uid == ids->uid; i++) {
+			const struct pm_app_target *entry = &apps->entries[i];
+
+			if (entry->filter_dirents &&
+			    pm_target_matches_parent_dir(&entry->target,
+							 dir_dev, dir_ino)) {
+				matched = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return matched;
+}
+
 static int getdents_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct getdents_cb_data *d = (struct getdents_cb_data *)ri->data;
 	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
+	bool legacy, check_apps;
 
-	d->dirent = NULL;
 	if (!user_regs)
-		return 0;
+		return 1;
+
 	pm_read_proc_ids(&d->ids);
-	if (!pm_has_targets(&d->ids, true))
-		return 0;
+	legacy = target_count && READ_ONCE(hide_dirents) &&
+		 pm_scope_hides_ids(&d->ids);
+	check_apps = pm_ids_eligible_for_apps(&d->ids) &&
+		     pm_bloom_test(pm_app_uid_bloom, (u64)d->ids.uid) &&
+		     rcu_access_pointer(pm_active_apps) != NULL;
+
+	if (!legacy) {
+		const struct pm_app_rules *apps;
+		unsigned int i, first = 0;
+		bool has_dirent_app = false;
+
+		if (!check_apps)
+			return 1;
+
+		rcu_read_lock();
+		apps = rcu_dereference(pm_active_apps);
+		if (pm_find_app_first(apps, d->ids.uid, &first)) {
+			for (i = first; i < apps->count && apps->entries[i].uid == d->ids.uid; i++) {
+				if (apps->entries[i].filter_dirents) {
+					has_dirent_app = true;
+					break;
+				}
+			}
+		}
+		rcu_read_unlock();
+		if (!has_dirent_app)
+			return 1;
+	}
 
 	d->fd = (unsigned int)user_regs->regs[0];
+	d->dirent = (struct linux_dirent64 __user *)user_regs->regs[1];
 	d->len = min((unsigned int)user_regs->regs[2], GETDENTS_BUF_LIMIT);
-	if (d->len && pm_get_directory(d->fd, &d->dir_dev, &d->dir_ino))
-		d->dirent = (struct linux_dirent64 __user *)user_regs->regs[1];
+	if (!d->len || !d->dirent ||
+	    !pm_get_directory(d->fd, &d->dir_dev, &d->dir_ino))
+		return 1;
+
+	if (!pm_dir_has_hidden_children(&d->ids, legacy, check_apps,
+					d->dir_dev, d->dir_ino))
+		return 1;
+
 	return 0;
 }
 
@@ -1869,6 +2235,479 @@ static int pm_register_getdents_hook(void)
 	return ret;
 }
 
+static bool path_lookupat_registered;
+static bool do_filp_open_registered;
+static struct kretprobe kp_path_lookupat;
+static struct kretprobe kp_do_filp_open;
+static atomic_t pm_vfs_lookup_seen = ATOMIC_INIT(0);
+static atomic_t pm_vfs_open_seen = ATOMIC_INIT(0);
+
+struct pm_lookup_data {
+	struct path *path;
+	struct pm_proc_ids ids;
+	bool legacy;
+	bool check_apps;
+};
+
+struct pm_open_data {
+	int dfd;
+	struct filename *pathname;
+	bool is_creat;
+	struct pm_proc_ids ids;
+	bool legacy;
+	bool check_apps;
+};
+
+static inline bool pm_is_pure_kthread(void)
+{
+	return (current->flags & PF_KTHREAD) && !(current->flags & PF_IO_WORKER);
+}
+
+static bool pm_dev_has_targets(bool legacy, const struct pm_app_rules *apps,
+			       uid_t uid, unsigned int first, dev_t dev)
+{
+	unsigned int i;
+
+	if (legacy) {
+		for (i = 0; i < target_count; i++) {
+			if (targets[i].inode_ok && targets[i].dev == dev)
+				return true;
+		}
+	}
+	if (apps) {
+		for (i = first; i < apps->count && apps->entries[i].uid == uid; i++) {
+			const struct hidden_target *t = &apps->entries[i].target;
+
+			if (t->inode_ok && t->dev == dev)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool pm_dentry_is_hidden(struct dentry *dentry,
+				const struct pm_proc_ids *ids,
+				bool legacy, bool check_apps)
+{
+	const struct pm_app_rules *apps = NULL;
+	struct super_block *sb;
+	struct dentry *cur;
+	dev_t dev;
+	unsigned int first = 0;
+	unsigned int depth;
+	bool matched = false;
+
+	if (!dentry)
+		return false;
+	sb = READ_ONCE(dentry->d_sb);
+	if (!sb)
+		return false;
+	dev = sb->s_dev;
+
+	rcu_read_lock();
+	if (check_apps) {
+		apps = rcu_dereference(pm_active_apps);
+		if (!pm_find_app_first(apps, ids->uid, &first))
+			apps = NULL;
+	}
+	if (!pm_dev_has_targets(legacy, apps, ids->uid, first, dev))
+		goto out_unlock;
+
+	cur = dentry;
+	for (depth = 0; depth < 64 && cur; depth++) {
+		struct inode *inode = d_inode(cur);
+		struct dentry *parent;
+
+		if (inode && inode->i_ino) {
+			unsigned int i;
+			u64 ino = inode->i_ino;
+
+			if (legacy) {
+				for (i = 0; i < target_count; i++) {
+					if (pm_inode_matches(&targets[i], dev,
+							     ino)) {
+						matched = true;
+						goto out_unlock;
+					}
+				}
+			}
+			if (apps) {
+				for (i = first;
+				     i < apps->count &&
+				     apps->entries[i].uid == ids->uid;
+				     i++) {
+					if (pm_inode_matches(
+						    &apps->entries[i].target,
+						    dev, ino)) {
+						matched = true;
+						goto out_unlock;
+					}
+				}
+			}
+		}
+
+		parent = READ_ONCE(cur->d_parent);
+		if (!parent || parent == cur)
+			break;
+		cur = parent;
+	}
+
+out_unlock:
+	rcu_read_unlock();
+	return matched;
+}
+
+static noinline bool pm_path_matches_d_path(const struct path *path,
+					    const struct pm_proc_ids *ids,
+					    bool legacy, bool check_apps)
+{
+	char buf[TARGET_TEXT_LEN * 2];
+	char *p;
+
+	if (!pm_d_path)
+		return false;
+	p = pm_invoke_d_path(path, buf, sizeof(buf));
+	if (IS_ERR_OR_NULL(p))
+		return false;
+	return sys_path_matches_target_scoped(p, ids, legacy, check_apps);
+}
+
+static bool pm_path_is_hidden(const struct path *path,
+			      const struct pm_proc_ids *ids,
+			      bool legacy, bool check_apps)
+{
+	if (!path || !path->dentry)
+		return false;
+	if (pm_dentry_is_hidden(path->dentry, ids, legacy, check_apps))
+		return true;
+	if (READ_ONCE(pm_has_path_only_targets))
+		return pm_path_matches_d_path(path, ids, legacy, check_apps);
+	return false;
+}
+
+static bool pm_get_dfd_dir(int dfd, dev_t *dev, u64 *ino)
+{
+	if (dfd == AT_FDCWD) {
+		struct fs_struct *fs = current->fs;
+		struct dentry *dentry;
+		struct inode *inode;
+		struct super_block *sb;
+		unsigned long ino_val;
+		bool known = false;
+
+		if (!fs)
+			return false;
+		rcu_read_lock();
+		dentry = READ_ONCE(fs->pwd.dentry);
+		if (dentry) {
+			inode = d_inode_rcu(dentry);
+			if (inode) {
+				sb = READ_ONCE(inode->i_sb);
+				ino_val = READ_ONCE(inode->i_ino);
+				if (sb && ino_val) {
+					*dev = sb->s_dev;
+					*ino = ino_val;
+					known = true;
+				}
+			}
+		}
+		rcu_read_unlock();
+		return known;
+	}
+
+	if (dfd < 0)
+		return false;
+	return pm_get_directory((unsigned int)dfd, dev, ino);
+}
+
+static bool pm_relpath_matches_target(const char *rel, dev_t dir_dev,
+				      u64 dir_ino,
+				      const struct hidden_target *t)
+{
+	const char *base;
+	char next;
+
+	if (!t->parent_ok || !t->base_len)
+		return false;
+	if (t->parent_dev != dir_dev || t->parent_ino != dir_ino)
+		return false;
+
+	base = t->path + t->base_off;
+	if (strncmp(rel, base, t->base_len) != 0)
+		return false;
+	next = rel[t->base_len];
+	return !next || next == '/';
+}
+
+static bool pm_open_err_matches_target(int dfd, const char *name,
+				       const struct pm_proc_ids *ids,
+				       bool legacy, bool check_apps)
+{
+	const struct pm_app_rules *apps;
+	dev_t dir_dev = 0;
+	u64 dir_ino = 0;
+	unsigned int i, first = 0;
+	bool matched = false;
+
+	if (!name || !name[0])
+		return false;
+
+	if (name[0] == '/')
+		return sys_path_matches_target_scoped(name, ids, legacy,
+						      check_apps);
+
+	while (name[0] == '.' && name[1] == '/') {
+		name += 2;
+		while (name[0] == '/')
+			name++;
+	}
+	if (!name[0])
+		return false;
+
+	if (!pm_get_dfd_dir(dfd, &dir_dev, &dir_ino))
+		return false;
+
+	if (legacy) {
+		for (i = 0; i < target_count; i++) {
+			if (pm_relpath_matches_target(name, dir_dev, dir_ino,
+						      &targets[i]))
+				return true;
+		}
+	}
+
+	if (!check_apps)
+		return false;
+
+	rcu_read_lock();
+	apps = rcu_dereference(pm_active_apps);
+	if (pm_find_app_first(apps, ids->uid, &first)) {
+		for (i = first; i < apps->count && apps->entries[i].uid == ids->uid; i++) {
+			if (pm_relpath_matches_target(name, dir_dev, dir_ino,
+						      &apps->entries[i].target)) {
+				matched = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return matched;
+}
+
+static int path_lookupat_entry(struct kretprobe_instance *ri,
+			       struct pt_regs *regs)
+{
+	struct pm_lookup_data *d = (struct pm_lookup_data *)ri->data;
+
+	if (unlikely(current == READ_ONCE(pm_resolving_task)) ||
+	    pm_is_pure_kthread() || !regs->regs[2])
+		return 1;
+
+	if (!pm_proc_path_scope(&d->ids, &d->legacy, &d->check_apps))
+		return 1;
+
+	d->path = (struct path *)regs->regs[2];
+	return 0;
+}
+
+static int path_lookupat_exit(struct kretprobe_instance *ri,
+			      struct pt_regs *regs)
+{
+	struct pm_lookup_data *d = (struct pm_lookup_data *)ri->data;
+
+	if ((long)regs_return_value(regs) != 0 || !d->path || !d->path->dentry)
+		return 0;
+
+	if (!pm_path_is_hidden(d->path, &d->ids, d->legacy, d->check_apps))
+		return 0;
+
+	if (pm_is_write_class_syscall() &&
+	    active_write_policy == WRITE_OP_PASSTHROUGH)
+		return 0;
+
+	if (unlikely(!atomic_read(&pm_vfs_lookup_seen)) &&
+	    atomic_cmpxchg(&pm_vfs_lookup_seen, 0, 1) == 0)
+		pr_info(PM_LOG_PREFIX "path_lookupat hook fired (first time)\n");
+
+	if (pm_schedule_path_put(d->path)) {
+		d->path->mnt = NULL;
+		d->path->dentry = NULL;
+		regs_set_return_value(regs, -ENOENT);
+	}
+	return 0;
+}
+
+static int do_filp_open_entry(struct kretprobe_instance *ri,
+			      struct pt_regs *regs)
+{
+	struct pm_open_data *d = (struct pm_open_data *)ri->data;
+
+	if (unlikely(current == READ_ONCE(pm_resolving_task)) ||
+	    pm_is_pure_kthread())
+		return 1;
+
+	if (!pm_proc_path_scope(&d->ids, &d->legacy, &d->check_apps))
+		return 1;
+
+	d->dfd = (int)regs->regs[0];
+	d->pathname = (struct filename *)regs->regs[1];
+	/* op->open_flag is the first int of struct open_flags. */
+	d->is_creat = regs->regs[2] &&
+		      ((*(const int *)regs->regs[2]) & O_CREAT);
+	return 0;
+}
+
+static int do_filp_open_exit(struct kretprobe_instance *ri,
+			     struct pt_regs *regs)
+{
+	struct pm_open_data *d = (struct pm_open_data *)ri->data;
+	struct file *filp = (struct file *)(unsigned long)regs_return_value(regs);
+	long hide_err;
+
+	hide_err = (active_write_policy == WRITE_OP_EACCES && d->is_creat)
+		   ? -EACCES
+		   : -ENOENT;
+
+	if (!IS_ERR_OR_NULL(filp)) {
+		if (!pm_path_is_hidden(&filp->f_path, &d->ids, d->legacy,
+				       d->check_apps))
+			return 0;
+
+		if (unlikely(!atomic_read(&pm_vfs_open_seen)) &&
+		    atomic_cmpxchg(&pm_vfs_open_seen, 0, 1) == 0)
+			pr_info(PM_LOG_PREFIX
+				"do_filp_open hook fired (first time)\n");
+
+		fput(filp);
+		regs_set_return_value(regs, (unsigned long)ERR_PTR(hide_err));
+		return 0;
+	}
+
+	if (IS_ERR(filp)) {
+		long ferr = PTR_ERR(filp);
+
+		if ((ferr == -EACCES || ferr == -EISDIR || ferr == -EEXIST ||
+		     ferr == -ENOTDIR || ferr == -EROFS || ferr == -EPERM ||
+		     ferr == -ELOOP) &&
+		    d->pathname && !IS_ERR(d->pathname) && d->pathname->name &&
+		    pm_open_err_matches_target(d->dfd, d->pathname->name,
+					       &d->ids, d->legacy,
+					       d->check_apps)) {
+			if (unlikely(!atomic_read(&pm_vfs_open_seen)) &&
+			    atomic_cmpxchg(&pm_vfs_open_seen, 0, 1) == 0)
+				pr_info(PM_LOG_PREFIX
+					"do_filp_open hook fired (first time)\n");
+
+			regs_set_return_value(regs,
+					      (unsigned long)ERR_PTR(hide_err));
+		}
+	}
+
+	return 0;
+}
+
+static int register_one_vfs_probe(struct kretprobe *rp, const char *sym,
+				  kretprobe_handler_t entry,
+				  kretprobe_handler_t exit_fn,
+				  size_t data_size)
+{
+	unsigned long addr;
+	int ret;
+
+	memset(rp, 0, sizeof(*rp));
+	addr = pm_symres_lookup(&pm_symres, sym, PM_LOG_PREFIX);
+	if (addr)
+		rp->kp.addr = (kprobe_opcode_t *)addr;
+	else
+		rp->kp.symbol_name = sym;
+	rp->entry_handler = entry;
+	rp->handler = exit_fn;
+	rp->data_size = data_size;
+	rp->maxactive = 128;
+
+	ret = register_kretprobe(rp);
+	if (ret)
+		pr_warn(PM_LOG_PREFIX "register_kretprobe(%s) failed: %d\n",
+			sym, ret);
+	else
+		pr_info(PM_LOG_PREFIX "hooked %s (VFS)\n", sym);
+	return ret;
+}
+
+static void register_vfs_lookup_hooks(void)
+{
+	vfs_hooks_active = 0;
+
+	pm_put_wq = alloc_workqueue("pm_put", WQ_UNBOUND, 0);
+	if (!pm_put_wq) {
+		pr_warn(PM_LOG_PREFIX
+			"alloc_workqueue(pm_put) failed; skipping path_lookupat\n");
+	} else if (!register_one_vfs_probe(&kp_path_lookupat, "path_lookupat",
+					   path_lookupat_entry,
+					   path_lookupat_exit,
+					   sizeof(struct pm_lookup_data))) {
+		path_lookupat_registered = true;
+		vfs_hooks_active++;
+	} else {
+		destroy_workqueue(pm_put_wq);
+		pm_put_wq = NULL;
+	}
+
+	if (!register_one_vfs_probe(&kp_do_filp_open, "do_filp_open",
+				    do_filp_open_entry, do_filp_open_exit,
+				    sizeof(struct pm_open_data))) {
+		do_filp_open_registered = true;
+		vfs_hooks_active++;
+	}
+}
+
+static void unregister_vfs_lookup_hooks(void)
+{
+	if (path_lookupat_registered) {
+		unregister_kretprobe(&kp_path_lookupat);
+		path_lookupat_registered = false;
+	}
+	if (do_filp_open_registered) {
+		unregister_kretprobe(&kp_do_filp_open);
+		do_filp_open_registered = false;
+	}
+	vfs_hooks_active = 0;
+}
+
+static unsigned long pm_missed_total(void)
+{
+	unsigned int i;
+	unsigned long total = kp_inode_perm.nmissed + kp_inode_getattr.nmissed;
+
+	if (path_lookupat_registered)
+		total += kp_path_lookupat.nmissed;
+	if (do_filp_open_registered)
+		total += kp_do_filp_open.nmissed;
+	if (getdents_registered)
+		total += kp_getdents.nmissed;
+	for (i = 0; i < ARRAY_SIZE(pm_syscall_probes); i++) {
+		if (pm_syscall_probes[i].registered)
+			total += pm_syscall_probes[i].rp.nmissed;
+	}
+	for (i = 0; i < ARRAY_SIZE(pm_write_probes); i++) {
+		if (pm_write_probes[i].registered)
+			total += pm_write_probes[i].rp.nmissed;
+	}
+	return total;
+}
+
+static int pm_missed_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	return sprintf(buf, "%lu\n", pm_missed_total());
+}
+
+static const struct kernel_param_ops pm_missed_ops = {
+	.get = pm_missed_get,
+};
+module_param_cb(missed, &pm_missed_ops, NULL, 0400);
+MODULE_PARM_DESC(missed,
+	"Sum of kretprobe nmissed across registered PathMask probes");
+
 static int __init pathmask_init(void)
 {
 	/*
@@ -1923,6 +2762,18 @@ static int __init pathmask_init(void)
 			"no legacy targets; waiting for per-app rules\n");
 	}
 
+	{
+		u64 init_ino[2], init_uid[2];
+		bool init_path_only = false;
+
+		pm_compute_blooms(NULL, init_ino, init_uid, &init_path_only);
+		WRITE_ONCE(pm_ino_bloom[0], init_ino[0]);
+		WRITE_ONCE(pm_ino_bloom[1], init_ino[1]);
+		WRITE_ONCE(pm_app_uid_bloom[0], init_uid[0]);
+		WRITE_ONCE(pm_app_uid_bloom[1], init_uid[1]);
+		WRITE_ONCE(pm_has_path_only_targets, init_path_only);
+	}
+
 	kp_inode_perm.kp.symbol_name = "inode_permission";
 	kp_inode_perm.entry_handler = perm_inode_entry;
 	kp_inode_perm.handler = perm_exit;
@@ -1952,11 +2803,48 @@ static int __init pathmask_init(void)
 	}
 	pr_info(PM_LOG_PREFIX "hooked vfs_getattr\n");
 
+	if (vfs_lookup_hooks)
+		register_vfs_lookup_hooks();
+
 	{
 		unsigned int wanted = parse_syscall_hooks();
+		unsigned int skipped = 0;
+		unsigned int i;
 
-		if (wanted) {
-	register_syscall_hooks();
+		if (path_lookupat_registered) {
+			for (i = 0; i < ARRAY_SIZE(pm_syscall_probes); i++) {
+				if (pm_syscall_probes[i].enabled &&
+				    strcmp(pm_syscall_probes[i].short_name, "openat") &&
+				    strcmp(pm_syscall_probes[i].short_name, "openat2")) {
+					pm_syscall_probes[i].enabled = false;
+					skipped++;
+				}
+			}
+		}
+		if (do_filp_open_registered) {
+			for (i = 0; i < ARRAY_SIZE(pm_syscall_probes); i++) {
+				if (pm_syscall_probes[i].enabled &&
+				    (!strcmp(pm_syscall_probes[i].short_name, "openat") ||
+				     !strcmp(pm_syscall_probes[i].short_name, "openat2"))) {
+					pm_syscall_probes[i].enabled = false;
+					skipped++;
+				}
+			}
+		}
+
+		if (wanted > skipped) {
+			register_syscall_hooks();
+			pr_info(PM_LOG_PREFIX
+				"syscall fallback: %u of %u probe(s) active (%u superseded by VFS hooks)\n",
+				wanted - skipped,
+				(unsigned int)ARRAY_SIZE(pm_syscall_probes),
+				skipped);
+		} else {
+			pr_info(PM_LOG_PREFIX
+				"syscall fallback: 0 active (%u requested, %u superseded by VFS hooks)\n",
+				wanted, skipped);
+		}
+	}
 
 	if (active_write_policy == WRITE_OP_EACCES)
 		register_write_hooks();
@@ -1964,16 +2852,6 @@ static int __init pathmask_init(void)
 		pr_info(PM_LOG_PREFIX
 			"write-class syscall hooks disabled (write_op_policy=%s)\n",
 			write_op_policy);
-			pr_info(PM_LOG_PREFIX
-				"syscall fallback: %u of %u probe(s) requested\n",
-				wanted,
-				(unsigned int)ARRAY_SIZE(pm_syscall_probes));
-		} else {
-			pr_info(PM_LOG_PREFIX
-				"syscall fallback: 0 probes (enable_syscall_hooks=%d, syscall_hooks=\"%s\") -- skipping __arm64_sys_* probes\n",
-				enable_syscall_hooks, syscall_hooks);
-		}
-	}
 
 	if (hide_dirents || profile_mode) {
 		ret = pm_register_getdents_hook();
@@ -1987,10 +2865,10 @@ static int __init pathmask_init(void)
 	}
 
 	pr_info(PM_LOG_PREFIX
-		"loaded -- %u target(s) hidden, scope=%s, scope_uid_count=%u hide_isolated=%d enable_syscall_hooks=%d syscall_hooks=\"%s\" write_op_policy=%s symres=%s(%s)\n",
+		"loaded -- %u target(s) hidden, scope=%s, scope_uid_count=%u hide_isolated=%d vfs_hooks=%u enable_syscall_hooks=%d syscall_hooks=\"%s\" write_op_policy=%s symres=%s(%s)\n",
 		target_count, scope_mode, deny_uid_count, hide_isolated,
-		enable_syscall_hooks, syscall_hooks, write_op_policy,
-		symres, pm_symres_method_str(&pm_symres));
+		vfs_hooks_active, enable_syscall_hooks, syscall_hooks,
+		write_op_policy, symres, pm_symres_method_str(&pm_symres));
 	mutex_lock(&pm_app_rules_lock);
 	pm_app_rules_ready = true;
 	mutex_unlock(&pm_app_rules_lock);
@@ -1999,6 +2877,8 @@ static int __init pathmask_init(void)
 
 static void __exit pathmask_exit(void)
 {
+	unsigned long total_missed = pm_missed_total();
+
 	mutex_lock(&pm_app_rules_lock);
 	pm_app_rules_ready = false;
 	kvfree(pm_pending_apps);
@@ -2006,6 +2886,7 @@ static void __exit pathmask_exit(void)
 	pm_publish_app_rules(NULL);
 	mutex_unlock(&pm_app_rules_lock);
 
+	unregister_vfs_lookup_hooks();
 	unregister_kretprobe(&kp_inode_perm);
 	unregister_kretprobe(&kp_inode_getattr);
 	unregister_syscall_hooks();
@@ -2013,9 +2894,13 @@ static void __exit pathmask_exit(void)
 	if (getdents_registered) {
 		unregister_kretprobe(&kp_getdents);
 	}
+	if (pm_put_wq) {
+		destroy_workqueue(pm_put_wq);
+		pm_put_wq = NULL;
+	}
 
-	pr_info(PM_LOG_PREFIX "unloaded -- %u target(s) visible again\n",
-		target_count);
+	pr_info(PM_LOG_PREFIX "unloaded -- %u target(s) visible again (missed=%lu)\n",
+		target_count, total_missed);
 }
 
 module_init(pathmask_init);

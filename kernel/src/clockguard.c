@@ -39,6 +39,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/spinlock.h>
+#include <linux/posix-timers.h>
 #include <asm/ptrace.h>
 
 #include "symres.h"
@@ -60,6 +61,7 @@
 #define CG_PID_LIST_LEN 2048
 #define CG_FREEZE_SLOTS 128
 #define CG_INVALID_CLOCKID ((u64)0x7fffffffU)
+#define CG_INVALID_CPUCLOCK ((u64)3U)
 
 #define CG_DEFAULT_TARGET_COMMS \
 	"keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
@@ -140,6 +142,7 @@ struct cg_probe_data {
 	long override_errno;
 	pid_t target_pid;
 	u64 start_time;
+	struct timespec64 *k_tp;
 	void __user *user_tp;
 };
 
@@ -190,6 +193,44 @@ static atomic64_t cg_frozen_hits = ATOMIC64_INIT(0);
 static atomic_t cg_seen = ATOMIC_INIT(0);
 static atomic_t cg_freeze_seen = ATOMIC_INIT(0);
 static unsigned int cg_hooked_count;
+static bool use_posix_cpu_hooks = true;
+module_param(use_posix_cpu_hooks, bool, 0400);
+MODULE_PARM_DESC(use_posix_cpu_hooks,
+		 "1 = hook internal posix_cpu_* handlers (default, zero non-CPU clock overhead), 0 = legacy syscall hooks");
+static bool cg_using_posix_hooks;
+
+struct cg_posix_probe {
+	const char *symbol;
+	kretprobe_handler_t entry;
+	bool required;
+	bool registered;
+	struct kretprobe rp;
+};
+
+static int cg_posix_get_entry(struct kretprobe_instance *ri,
+			      struct pt_regs *regs);
+static int cg_posix_getres_entry(struct kretprobe_instance *ri,
+				 struct pt_regs *regs);
+static int cg_posix_timer_create_entry(struct kretprobe_instance *ri,
+				       struct pt_regs *regs);
+
+static struct cg_posix_probe cg_posix_probes[] = {
+	{
+		.symbol = "posix_cpu_clock_get",
+		.entry = cg_posix_get_entry,
+		.required = true,
+	},
+	{
+		.symbol = "posix_cpu_clock_getres",
+		.entry = cg_posix_getres_entry,
+		.required = true,
+	},
+	{
+		.symbol = "posix_cpu_timer_create",
+		.entry = cg_posix_timer_create_entry,
+		.required = false,
+	},
+};
 
 static struct cg_syscall_probe cg_probes[] = {
 	{
@@ -901,17 +942,25 @@ module_param_cb(frozen_slots, &cg_frozen_slots_ops, NULL, 0400);
 MODULE_PARM_DESC(frozen_slots,
 		 "Number of active target snapshot slots in freeze cache");
 
-static int cg_missed_get(char *buf, const struct kernel_param *kp)
+static unsigned long cg_missed_total(void)
 {
 	unsigned int i;
 	unsigned long total = 0;
 
+	for (i = 0; i < ARRAY_SIZE(cg_posix_probes); i++) {
+		if (cg_posix_probes[i].registered)
+			total += cg_posix_probes[i].rp.nmissed;
+	}
 	for (i = 0; i < ARRAY_SIZE(cg_probes); i++) {
 		if (cg_probes[i].registered)
 			total += cg_probes[i].rp.nmissed;
 	}
+	return total;
+}
 
-	return sprintf(buf, "%lu\n", total);
+static int cg_missed_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%lu\n", cg_missed_total());
 }
 
 static const struct kernel_param_ops cg_missed_ops = {
@@ -920,6 +969,25 @@ static const struct kernel_param_ops cg_missed_ops = {
 module_param_cb(missed, &cg_missed_ops, NULL, 0400);
 MODULE_PARM_DESC(missed,
 		 "Sum of kretprobe nmissed across registered ClockGuard probes");
+
+static const char *cg_hook_backend_str(void)
+{
+	if (cg_using_posix_hooks)
+		return "posix_cpu";
+	return cg_hooked_count ? "syscall" : "none";
+}
+
+static int cg_hook_backend_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%s\n", cg_hook_backend_str());
+}
+
+static const struct kernel_param_ops cg_hook_backend_ops = {
+	.get = cg_hook_backend_get,
+};
+module_param_cb(hook_backend, &cg_hook_backend_ops, NULL, 0400);
+MODULE_PARM_DESC(hook_backend,
+		 "Active ClockGuard hook backend: posix_cpu, syscall, or none");
 
 static int cg_hooked_count_get(char *buf, const struct kernel_param *kp)
 {
@@ -964,15 +1032,20 @@ static bool cg_caller_restricted(void)
 	bool hit;
 
 	if (scope == CG_SCOPE_APPS) {
-		return cg_uid_is_app_or_isolated(u) ||
-		       cg_uid_is_app_or_isolated(e) ||
-		       cg_uid_is_app_or_isolated(f);
+		if (cg_uid_is_app_or_isolated(u))
+			return true;
+		if (e != u && cg_uid_is_app_or_isolated(e))
+			return true;
+		if (f != u && f != e && cg_uid_is_app_or_isolated(f))
+			return true;
+		return false;
 	}
 
 	rcu_read_lock();
 	tbl = rcu_dereference(cg_deny_table);
-	hit = cg_uid_in_table(tbl, u) || cg_uid_in_table(tbl, e) ||
-	      cg_uid_in_table(tbl, f);
+	hit = cg_uid_in_table(tbl, u) ||
+	      (e != u && cg_uid_in_table(tbl, e)) ||
+	      (f != u && f != e && cg_uid_in_table(tbl, f));
 	rcu_read_unlock();
 
 	return hit;
@@ -1079,28 +1152,23 @@ static int cg_ts_cmp(s64 s1, s64 n1, s64 s2, s64 n2)
 	return 0;
 }
 
-static int cg_clock_entry_common(struct kretprobe_instance *ri,
-				 struct pt_regs *regs,
-				 enum cg_probe_kind kind)
+static int cg_classify_cpu_clock(u32 raw, enum cg_probe_kind kind,
+				 struct cg_probe_data *d,
+				 struct timespec64 *k_tp,
+				 void __user *user_tp,
+				 bool *neutralize_out)
 {
-	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
-	struct pt_regs *user_regs;
 	struct task_struct *task;
-	u32 raw;
-	s32 clk;
+	s32 clk = (s32)raw;
 	pid_t target;
 	bool perthread;
 	bool same_tg;
 
+	*neutralize_out = false;
+
 	if (!READ_ONCE(block_cross_proc))
 		return 1;
 
-	user_regs = (struct pt_regs *)regs->regs[0];
-	if (!user_regs)
-		return 1;
-
-	raw = (u32)user_regs->regs[0];
-	clk = (s32)raw;
 	if (clk >= 0 || (raw & 3u) == 3u)
 		return 1;
 
@@ -1119,7 +1187,7 @@ static int cg_clock_entry_common(struct kretprobe_instance *ri,
 		return 1;
 
 	if (!perthread) {
-		if (target == cg_current_tgid())
+		if (target == cg_current_tgid() || target == cg_current_pid())
 			return 1;
 	} else {
 		if (target == cg_current_pid())
@@ -1155,7 +1223,8 @@ static int cg_clock_entry_common(struct kretprobe_instance *ri,
 		d->which = (u8)(raw & 3u);
 		d->target_pid = target;
 		d->start_time = start_time;
-		d->user_tp = (void __user *)user_regs->regs[1];
+		d->k_tp = k_tp;
+		d->user_tp = user_tp;
 		return 0;
 	}
 
@@ -1168,15 +1237,12 @@ static int cg_clock_entry_common(struct kretprobe_instance *ri,
 			return 1;
 	}
 
-	if (atomic_cmpxchg(&cg_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&cg_seen)) &&
+	    atomic_cmpxchg(&cg_seen, 0, 1) == 0)
 		pr_info(CG_LOG_PREFIX
 			"blocked cross-process CPU clock (first time)\n");
 
-	/*
-	 * Neutralize clk_id before the syscall body runs so clockid_to_kclock()
-	 * fails early without ever writing to the user-space timespec buffer.
-	 */
-	user_regs->regs[0] = CG_INVALID_CLOCKID;
+	*neutralize_out = true;
 	atomic64_inc(&cg_blocked_hits);
 
 	if (READ_ONCE(cg_deny_mode) == CG_DENY_EPERM) {
@@ -1186,6 +1252,73 @@ static int cg_clock_entry_common(struct kretprobe_instance *ri,
 	}
 
 	return 1;
+}
+
+static int cg_posix_get_entry(struct kretprobe_instance *ri,
+			      struct pt_regs *regs)
+{
+	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
+	bool neutralize = false;
+	int rc;
+
+	rc = cg_classify_cpu_clock((u32)regs->regs[0], CG_PROBE_GETTIME64, d,
+				   (struct timespec64 *)regs->regs[1], NULL,
+				   &neutralize);
+	if (neutralize)
+		regs->regs[0] = CG_INVALID_CPUCLOCK;
+	return rc;
+}
+
+static int cg_posix_getres_entry(struct kretprobe_instance *ri,
+				 struct pt_regs *regs)
+{
+	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
+	bool neutralize = false;
+	int rc;
+
+	rc = cg_classify_cpu_clock((u32)regs->regs[0], CG_PROBE_OTHER, d,
+				   NULL, NULL, &neutralize);
+	if (neutralize)
+		regs->regs[0] = CG_INVALID_CPUCLOCK;
+	return rc;
+}
+
+static int cg_posix_timer_create_entry(struct kretprobe_instance *ri,
+				       struct pt_regs *regs)
+{
+	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
+	struct k_itimer *new_timer = (struct k_itimer *)regs->regs[0];
+	bool neutralize = false;
+	int rc;
+
+	if (!new_timer)
+		return 1;
+
+	rc = cg_classify_cpu_clock((u32)new_timer->it_clock, CG_PROBE_OTHER, d,
+				   NULL, NULL, &neutralize);
+	if (neutralize)
+		new_timer->it_clock = (clockid_t)CG_INVALID_CPUCLOCK;
+	return rc;
+}
+
+static int cg_clock_entry_common(struct kretprobe_instance *ri,
+				 struct pt_regs *regs,
+				 enum cg_probe_kind kind)
+{
+	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
+	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
+	bool neutralize = false;
+	int rc;
+
+	if (!user_regs)
+		return 1;
+
+	rc = cg_classify_cpu_clock((u32)user_regs->regs[0], kind, d, NULL,
+				   (void __user *)user_regs->regs[1],
+				   &neutralize);
+	if (neutralize)
+		user_regs->regs[0] = CG_INVALID_CLOCKID;
+	return rc;
 }
 
 static int cg_clock_entry_64(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1331,15 +1464,23 @@ static int cg_clock_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 	}
 
-	if (regs_return_value(regs) != 0 || !d->user_tp)
+	if (regs_return_value(regs) != 0)
 		return 0;
 
 	w = d->which;
 	if (w > 2)
 		return 0;
 
-	if (!cg_read_user_ts(d->user_tp, d->compat32, &cur_sec, &cur_nsec))
+	if (d->k_tp) {
+		cur_sec = d->k_tp->tv_sec;
+		cur_nsec = d->k_tp->tv_nsec;
+	} else if (d->user_tp) {
+		if (!cg_read_user_ts(d->user_tp, d->compat32,
+				     &cur_sec, &cur_nsec))
+			return 0;
+	} else {
 		return 0;
+	}
 
 	raw_spin_lock_irqsave(&cg_freeze_lock, flags);
 	slot = cg_get_freeze_slot_locked(d->target_pid, d->perthread,
@@ -1405,14 +1546,22 @@ static int cg_clock_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	raw_spin_unlock_irqrestore(&cg_freeze_lock, flags);
 
-	if (atomic_cmpxchg(&cg_freeze_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&cg_freeze_seen)) &&
+	    atomic_cmpxchg(&cg_freeze_seen, 0, 1) == 0)
 		pr_info(CG_LOG_PREFIX
 			"froze targeted cross-process CPU clock (first time)\n");
 
 	atomic64_inc(&cg_frozen_hits);
 
-	if (need_write)
-		cg_write_user_ts(d->user_tp, d->compat32, out_sec, out_nsec);
+	if (need_write) {
+		if (d->k_tp) {
+			d->k_tp->tv_sec = out_sec;
+			d->k_tp->tv_nsec = out_nsec;
+		} else {
+			cg_write_user_ts(d->user_tp, d->compat32,
+					 out_sec, out_nsec);
+		}
+	}
 
 	return 0;
 }
@@ -1421,13 +1570,63 @@ static void cg_unregister_probes(void)
 {
 	unsigned int i;
 
+	for (i = 0; i < ARRAY_SIZE(cg_posix_probes); i++) {
+		if (cg_posix_probes[i].registered) {
+			unregister_kretprobe(&cg_posix_probes[i].rp);
+			cg_posix_probes[i].registered = false;
+		}
+	}
 	for (i = 0; i < ARRAY_SIZE(cg_probes); i++) {
 		if (cg_probes[i].registered) {
 			unregister_kretprobe(&cg_probes[i].rp);
 			cg_probes[i].registered = false;
 		}
 	}
+	cg_using_posix_hooks = false;
 	cg_hooked_count = 0;
+}
+
+static int cg_register_posix_probes(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cg_posix_probes); i++) {
+		struct cg_posix_probe *p = &cg_posix_probes[i];
+		unsigned long addr;
+		int ret;
+
+		memset(&p->rp, 0, sizeof(p->rp));
+		addr = pm_symres_lookup(&cg_symres, p->symbol, CG_LOG_PREFIX);
+		if (addr)
+			p->rp.kp.addr = (kprobe_opcode_t *)addr;
+		else
+			p->rp.kp.symbol_name = p->symbol;
+		p->rp.entry_handler = p->entry;
+		p->rp.handler = cg_clock_exit;
+		p->rp.data_size = sizeof(struct cg_probe_data);
+		p->rp.maxactive = 128;
+
+		ret = register_kretprobe(&p->rp);
+		if (ret) {
+			if (p->required) {
+				pr_warn(CG_LOG_PREFIX
+					"register_kretprobe(%s) failed: %d; falling back to syscall hooks\n",
+					p->symbol, ret);
+				cg_unregister_probes();
+				return ret;
+			}
+			pr_info(CG_LOG_PREFIX "skip optional %s: %d\n",
+				p->symbol, ret);
+			continue;
+		}
+
+		p->registered = true;
+		cg_hooked_count++;
+		pr_info(CG_LOG_PREFIX "hooked %s (posix_cpu)\n", p->symbol);
+	}
+
+	cg_using_posix_hooks = true;
+	return 0;
 }
 
 static void cg_free_rcu_tables(void)
@@ -1482,6 +1681,9 @@ static int __init clockguard_init(void)
 	}
 	cg_resolve_pid_helpers();
 
+	if (use_posix_cpu_hooks && cg_register_posix_probes() == 0)
+		goto loaded;
+
 	for (i = 0; i < ARRAY_SIZE(cg_probes); i++) {
 		struct cg_syscall_probe *p = &cg_probes[i];
 
@@ -1517,8 +1719,10 @@ static int __init clockguard_init(void)
 		pr_info(CG_LOG_PREFIX "hooked %s\n", p->symbol);
 	}
 
+loaded:
 	pr_info(CG_LOG_PREFIX
-		"loaded: hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d symres=%s(%s)\n",
+		"loaded: backend=%s hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d symres=%s(%s)\n",
+		cg_hook_backend_str(),
 		cg_hooked_count,
 		READ_ONCE(cg_action_mode) == CG_ACT_MODE_BLOCK ? "block" : "freeze",
 		READ_ONCE(cg_deny_mode) == CG_DENY_EINVAL ? "einval" : "eperm",
@@ -1532,13 +1736,7 @@ static int __init clockguard_init(void)
 
 static void __exit clockguard_exit(void)
 {
-	unsigned int i;
-	unsigned long total_missed = 0;
-
-	for (i = 0; i < ARRAY_SIZE(cg_probes); i++) {
-		if (cg_probes[i].registered)
-			total_missed += cg_probes[i].rp.nmissed;
-	}
+	unsigned long total_missed = cg_missed_total();
 
 	cg_unregister_probes();
 	cg_free_rcu_tables();

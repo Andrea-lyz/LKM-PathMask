@@ -2149,6 +2149,73 @@ test("loaded module reports symres fallback status in key facts", async () => {
 	}
 });
 
+test("diagnostics and stats expose vfs_hooks_active, pathmask missed, and clockguard hook_backend", async () => {
+	const page = await bootReady(await bootPage({
+		stub: {
+			respond(command) {
+				if (command.includes("--- basic ---")) {
+					return {
+						stdout: [
+							"--- basic ---",
+							"Mon Oct  5 12:00:00 UTC 2026",
+							"Linux localhost 6.6.118-android15-8 #1 SMP PREEMPT aarch64",
+							"15",
+							"OnePlus",
+							"PJZ110",
+							"--- modules ---",
+							"pathmask 200704 0 - Live 0xffffffffc0800000 (O)",
+							"clockguard 163840 0 - Live 0xffffffffc0900000 (O)",
+							"--- module files ---",
+							"-rw------- 1 root root 184320 2026-10-01 12:00 pathmask.ko",
+							"--- sysfs parameters ---",
+							"target_paths=/dev/cpuset/scene-daemon",
+							"resolved_count=1",
+							"scope_mode=deny",
+							"deny_uids=10123",
+							"enable_syscall_hooks=Y",
+							"syscall_hooks=newfstatat,statx,faccessat2,readlinkat,openat,openat2",
+							"write_op_policy=passthrough",
+							"vfs_hooks_active=2",
+							"missed=3",
+							"--- procguard parameters ---",
+							"--- clockguard parameters ---",
+							"hook_backend=posix_cpu",
+							"--- load failure guard ---",
+							"load_fail_count=0",
+						].join("\n"),
+					};
+				}
+				if (command.includes("grep '^clockguard '")) return { stdout: "clockguard 163840 0 - Live" };
+				if (command.includes("/sys/module/clockguard/parameters/hooked_count")) return { stdout: "3" };
+				if (command.includes("/sys/module/clockguard/parameters/hook_backend")) return { stdout: "posix_cpu" };
+				if (command.includes("/sys/module/clockguard/parameters/action_mode")) return { stdout: "freeze" };
+				if (command.includes("/sys/module/clockguard/parameters/frozen_hits")) return { stdout: "11" };
+				if (command.includes("/sys/module/clockguard/parameters/frozen_slots")) return { stdout: "1" };
+				if (command.includes("/sys/module/clockguard/parameters/missed")) return { stdout: "0" };
+				if (command.includes("/sys/module/pathmask/parameters/missed")) return { stdout: "3" };
+			},
+		},
+	}));
+	try {
+		assert(page.$("#clockguardStats").textContent.includes("后端=posix_cpu"),
+			"clockguard stats includes hook_backend");
+		const healthTitles = [...page.$$("#healthList .healthItem, #healthList li")].map((el) => el.textContent);
+		assert(healthTitles.some((txt) => txt.includes("拦截后端") && txt.includes("vfs_hooks_active=2") && txt.includes("missed=3")),
+			"health list includes interception backend status");
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "backend diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(report.includes("拦截后端") && report.includes("VFS（path_lookupat + do_filp_open，vfs_hooks_active=2）"),
+			"report includes VFS backend row");
+		assert(report.includes("探针丢弃") && report.includes("3 次（kretprobe maxactive 曾耗尽）"),
+			"report flags nonzero pathmask missed count");
+		assert(report.includes("hook_backend: posix_cpu"), "clockguard section includes hook_backend");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
 test("diagnostic filters unrelated F2FS/dlkm lines and avoids abogki vendor mislabeling", async () => {
 	const page = await bootReady(await bootPage({
 		stub: {
