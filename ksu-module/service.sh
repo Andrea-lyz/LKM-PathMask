@@ -892,15 +892,20 @@ profile_cleanup() {
 	[ -n "$PROFILE_WORK" ] || return 0
 	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/raw-rules" \
 		"$PROFILE_WORK/rules" "$PROFILE_WORK/groups-seen" "$PROFILE_WORK/groups-ok" \
-		"$PROFILE_WORK"/user-*
+		"$PROFILE_WORK"/user-* 2>/dev/null || true
 	rmdir "$PROFILE_WORK" 2>/dev/null || true
+	PROFILE_WORK=""
 }
 
 profile_compile() {
+	profile_cleanup
 	APP_PROFILE_ERROR="cannot create a private profile workspace"
 	mkdir -p "$PERSIST_DIR" || return 1
 	PROFILE_WORK=$(umask 077; mktemp -d "$PERSIST_DIR/.profile-build.XXXXXX") || return 1
 	trap profile_cleanup EXIT
+	trap 'profile_cleanup; exit 129' HUP
+	trap 'profile_cleanup; exit 130' INT
+	trap 'profile_cleanup; exit 143' TERM
 	pm_compile_app_profiles "$1" "$PROFILE_WORK" "$2"
 }
 
@@ -1691,12 +1696,19 @@ if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" != "1" ]; then
 	rm -f "$SCENE_WATCH_STOP_PATH" 2>/dev/null || true
 fi
 # A boot run (no WebUI request, not the watcher) cannot overlap a reload
-# transaction, so any reload lock here survived a reboot. Its recorded pid
-# may now belong to an unrelated process, so drop it unconditionally.
+# transaction, so any reload lock or staging dir here survived a reboot or
+# crashed run. Its recorded pid may now belong to an unrelated process, so drop
+# them unconditionally.
 if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" != "1" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] &&
-   [ -z "$RULE_MODE_REQUEST$PROFILE_REQUEST" ] && [ -d "$RELOAD_LOCK_DIR" ] && [ ! -L "$RELOAD_LOCK_DIR" ]; then
-	rm -f "$RELOAD_LOCK_DIR/pid" 2>/dev/null || true
-	rmdir "$RELOAD_LOCK_DIR" 2>/dev/null || true
+   [ -z "$RULE_MODE_REQUEST$PROFILE_REQUEST" ]; then
+	if [ -d "$RELOAD_LOCK_DIR" ] && [ ! -L "$RELOAD_LOCK_DIR" ]; then
+		rm -f "$RELOAD_LOCK_DIR/pid" 2>/dev/null || true
+		rmdir "$RELOAD_LOCK_DIR" 2>/dev/null || true
+	fi
+	for STALE_WORK in "$PERSIST_DIR"/.profile-build.* "$PERSIST_DIR"/.profile-write.*; do
+		[ -d "$STALE_WORK" ] && [ ! -L "$STALE_WORK" ] || continue
+		rm -rf "$STALE_WORK" 2>/dev/null || true
+	done
 fi
 write_boot_state "init" "" ""
 

@@ -716,6 +716,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	struct path path;
 	struct inode *inode;
 	int ret;
+	size_t plen;
 	unsigned int i;
 
 	if (strlen(path_name) >= sizeof(target->path))
@@ -736,6 +737,9 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	target->dev = inode->i_sb->s_dev;
 	target->inode_ok = inode->i_ino != 0;
 	strscpy(target->path, path_name, sizeof(target->path));
+	plen = strlen(target->path);
+	while (plen > 1 && target->path[plen - 1] == '/')
+		target->path[--plen] = '\0';
 	target->under_storage = false;
 	for (i = 0; i < pm_storage_root_count; i++) {
 		size_t rlen = pm_storage_roots[i].len;
@@ -744,7 +748,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 		    (!target->path[rlen] || target->path[rlen] == '/')) {
 			target->under_storage = true;
 			target->storage_suffix_off = rlen;
-			target->storage_suffix_len = strlen(target->path) - rlen;
+			target->storage_suffix_len = plen - rlen;
 			break;
 		}
 	}
@@ -837,14 +841,21 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 	char *uid_text = strsep(&args, " ");
 	char *flag = strsep(&args, " ");
 	struct pm_app_target *entry;
+	size_t arg_len;
 	unsigned int uid, i;
 	int ret;
 
 	if (!uid_text || kstrtouint(uid_text, 10, &uid) || !pm_ordinary_app_uid(uid) ||
 	    !flag || (strcmp(flag, "0") && strcmp(flag, "1")) || !pm_valid_rule_path(args))
 		return -EINVAL;
-	if (*flag == '1' && !getdents_registered)
+	arg_len = strlen(args);
+	while (arg_len > 1 && args[arg_len - 1] == '/')
+		args[--arg_len] = '\0';
+	if (*flag == '1' && !getdents_registered) {
+		pr_warn(PM_LOG_PREFIX "app uid=%u target %s requires getdents64 hook (unavailable)\n",
+			uid, args);
 		return -EOPNOTSUPP;
+	}
 	if (apps->count == MAX_APP_TARGETS)
 		return -ENOSPC;
 	for (i = 0; i < apps->count; i++) {
@@ -854,10 +865,15 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 
 	entry = &apps->entries[apps->count];
 	ret = pm_resolve_target(&entry->target, args);
-	if (ret)
+	if (ret) {
+		pr_warn(PM_LOG_PREFIX "app uid=%u cannot resolve %s: %d\n",
+			uid, args, ret);
 		return ret;
+	}
 	if (!entry->target.inode_ok)
-		return -EOPNOTSUPP;
+		pr_info(PM_LOG_PREFIX
+			"app uid=%u target %s has ino=0 (FUSE/unmaterialised); hiding via path syscall hooks only\n",
+			uid, entry->target.path);
 	entry->uid = uid;
 	entry->filter_dirents = *flag == '1';
 	apps->count++;
