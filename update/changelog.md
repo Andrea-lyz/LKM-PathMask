@@ -1,3 +1,31 @@
+# PathMask 2.9.1
+
+## 简体中文
+
+- **VFS 内部路径拦截与热路径加固（#28）**：读/打开路径拦截迁移到内核内部 VFS 边界（`path_lookupat` + `do_filp_open`），生效时自动替代 7 个传统 `__arm64_sys_*` 读/打开探针（`vfs_hooks_active=2`），符号不可解析时自动回退；结合 128 位 RCU 安全 Bloom 过滤器、排序 UID 二分查找、父目录 `getdents64` 过滤、entry 未命中跳过 return trampoline，以及 `0600`/`0400` sysfs 权限与 `vfs_hooks_active`/`missed` 诊断指标。
+- **ClockGuard 内部 `posix_cpu_*` 拦截后端（#28）**：新增直接挂钩 `posix_cpu_clock_get`、`posix_cpu_clock_getres` 与 `posix_cpu_timer_create`（不可用时回退 syscall 探针），在内核态直接读写 `timespec64` 并消除 `CLOCK_MONOTONIC` / `CLOCK_REALTIME` 热路径开销；新增只读 sysfs 参数 `hook_backend`（`posix_cpu` / `syscall` / `none`）并在 WebUI 主页与诊断报告展示。
+- **修复 Android 16 FUSE / `Android/data` 逐应用规则提交返回 `EOPNOTSUPP`（#29 / #30）**：允许尚未物化 inode（`i_ino == 0`、`inode_ok = false`）的逐应用目标降级走路径匹配钩子（与旧版共享路径一致），同步维护 `pm_has_path_only_targets` 的 RCU 宽进严出标记使其同时覆盖 VFS 后端与 syscall 回退路径；统一规范化非根目录尾部 `/`，在内核拒收报错中附带具体路径，并在 WebUI 提交失败时自动回滚恢复磁盘配置。
+- **修复临时目录残留与 WebUI 诊断误判（#29 / #30）**：修复 `service.sh` 编译重试时残留 `.profile-build.*` 目录并补充 `HUP`/`INT`/`TERM` 清理 trap 与开机清扫残留目录；收紧 `summarizeDmesg()` 以排除无关 F2FS / `ext4` / `/system_dlkm/` / 其他模块日志误判，并将 `abogki` 内核提示修正为通用的 `OEM GKI (OGKI)`。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.1 / versionCode 61。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（58/58）、i18n 翻译覆盖（739 条）、Shell/PowerShell 打包与逐应用规则回归测试；合并前各 KMI 内核代码已在 PR #28 的 7 路 DDK + QEMU 冒烟测试（`android13-5.10` 至 `android16-6.12` 72/72、`android12-5.10` 65/65）及 OnePlus 13 真机上验证，并由 CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 安装与设备 KMI 匹配的 KernelSU ZIP；与 2.9.0 配置完全兼容，无需额外迁移。
+
+## English
+
+- **Internal VFS path interception and hot-path hardening (#28)**: moved read/open path interception onto internal VFS boundaries (`path_lookupat` + `do_filp_open`), automatically superseding the 7 legacy `__arm64_sys_*` read/open probes when active (`vfs_hooks_active=2`) with automatic fallback; added RCU-safe 128-bit Bloom filters, binary search over sorted UIDs, parent-directory `getdents64` filtering, return-trampoline skips on entry misses, `0600`/`0400` sysfs permissions, and `vfs_hooks_active`/`missed` diagnostics.
+- **ClockGuard internal `posix_cpu_*` backend (#28)**: hooks `posix_cpu_clock_get`, `posix_cpu_clock_getres`, and `posix_cpu_timer_create` directly (with syscall fallback) to eliminate overhead on `CLOCK_MONOTONIC`/`CLOCK_REALTIME` hot paths, and exposes read-only `hook_backend` (`posix_cpu`/`syscall`/`none`) in WebUI stats and diagnostics.
+- **Fixed `-EOPNOTSUPP` on Android 16 FUSE / `Android/data` per-app rules (#29 / #30)**: `pm_add_app_target()` now allows unmaterialised FUSE inodes (`i_ino == 0`) to fall back to path-matching hooks just like legacy `target_paths`, updating `pm_has_path_only_targets` across RCU publications so both VFS and syscall backends cover them; normalized trailing slashes across kernel, `app-profiles.sh`, and WebUI, added the rejected path to failure messages, and rolled back runtime rules on failed staged applies.
+- **Fixed `.profile-build.*` temp directory leaks and dmesg diagnostic false positives (#29 / #30)**: cleaned up prior `.profile-build.*` workspaces across compile retries, added `HUP`/`INT`/`TERM` traps and boot-time stale staging sweeps, filtered unrelated F2FS/`ext4`/`/system_dlkm/`/other-module lines out of CRC/loader error counts, and changed the `abogki` hint label to generic `OEM GKI (OGKI)`.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.1 / versionCode 61.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (58/58), i18n coverage (739 entries), packaging scripts, and per-app profile tests; pre-merge kernel builds and QEMU smoke suites (`android13-5.10`–`android16-6.12` 72/72, `android12-5.10` 65/65) plus live OnePlus 13 verification passed for the VFS/ClockGuard backend changes, and CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Install the KernelSU ZIP matching your device KMI; configurations from 2.9.0 require no migration.
+
 # PathMask 2.9.0
 
 ## 简体中文

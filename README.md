@@ -6,10 +6,11 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.0** (versionCode **60**). This release introduces per-app
-hide rules with a V2 WebUI, decoupled modes with automatic v2.8.x migration, the
-dual-mode ClockGuard CPU clock guard, and two-tier symbol resolution
-(`KallRecon 60df897e` with automatic `register_kretprobe` fallback).
+Current release: **v2.9.1** (versionCode **61**). This release moves path/clock
+interception off syscall stubs onto internal VFS (`path_lookupat` + `do_filp_open`)
+and `posix_cpu_*` hooks with hot-path hardening (#28), fixes FUSE `i_ino == 0`
+per-app rule rejections (`-EOPNOTSUPP`, #29 / #30), cleans up `.profile-build.*`
+temp directories, and refines WebUI diagnostics.
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
