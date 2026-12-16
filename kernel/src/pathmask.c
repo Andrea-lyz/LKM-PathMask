@@ -2364,21 +2364,27 @@ static bool pm_get_dfd_dir(int dfd, dev_t *dev, u64 *ino)
 		struct fs_struct *fs = current->fs;
 		struct dentry *dentry;
 		struct inode *inode;
+		struct super_block *sb;
+		unsigned long ino_val;
 		bool known = false;
 
 		if (!fs)
 			return false;
-		spin_lock(&fs->lock);
-		dentry = fs->pwd.dentry;
+		rcu_read_lock();
+		dentry = READ_ONCE(fs->pwd.dentry);
 		if (dentry) {
-			inode = d_inode(dentry);
-			if (inode && inode->i_sb && inode->i_ino) {
-				*dev = inode->i_sb->s_dev;
-				*ino = inode->i_ino;
-				known = true;
+			inode = d_inode_rcu(dentry);
+			if (inode) {
+				sb = READ_ONCE(inode->i_sb);
+				ino_val = READ_ONCE(inode->i_ino);
+				if (sb && ino_val) {
+					*dev = sb->s_dev;
+					*ino = ino_val;
+					known = true;
+				}
 			}
 		}
-		spin_unlock(&fs->lock);
+		rcu_read_unlock();
 		return known;
 	}
 
