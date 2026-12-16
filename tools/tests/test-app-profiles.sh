@@ -753,3 +753,50 @@ sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/cg-apply"
 grep -Fxq 'PATHMASK_CLOCKGUARD_OK disabled' "$BOOT/cg-apply"
 ! grep -q '^clockguard ' "$BOOT/modules"
 printf '  ok clockguard companion loads with action_mode/deny_mode/target_comms and toggles via --apply-clockguard\n'
+
+# Trailing slash normalization, deduplication, and descriptive kernel rejection errors.
+SLASH_WORK=$(mktemp -d "$WORK/slash.XXXXXX")
+SLASH_DIR="$SLASH_WORK/Android/data/com.byyoung.setting"
+mkdir -p "$SLASH_DIR/sub"
+cat > "$SLASH_WORK/slash.conf" <<EOF
+uid 10123 1 1
+path $SLASH_DIR/
+path $SLASH_DIR
+path dir:$SLASH_DIR/sub/
+EOF
+pm_compile_app_profiles "$SLASH_WORK/slash.conf" "$SLASH_WORK" 1
+[ "$APP_PROFILE_COUNT" -eq 1 ]
+grep -Fxq "10123 1 $SLASH_DIR" "$SLASH_WORK/rules"
+APP_PROFILE_PARAM="$WORK/kernel-receipt-path"
+: > "$APP_PROFILE_PARAM"
+pm_write_app_profile() {
+	case "$1" in
+		'add '*) return 1 ;;
+	esac
+	return 0
+}
+if pm_apply_app_profiles 456; then exit 1; fi
+case "$APP_PROFILE_ERROR" in
+	*"$SLASH_DIR"*) ;;
+	*) printf 'expected rejected path in APP_PROFILE_ERROR, got: %s\n' "$APP_PROFILE_ERROR" >&2; exit 1 ;;
+esac
+printf '  ok trailing slashes normalize cleanly and rejected paths are named\n'
+
+# Stale .profile-build.* / .profile-write.* sweep on boot and cleanup across retries.
+printf '%s\n' deny > "$CONF/rule_mode.conf"
+printf '%s\n' 0 > "$CONF/clockguard.conf"
+printf '%s\n' 0 > "$CONF/procguard.conf"
+: > "$BOOT/modules"
+: > "$CONF/app_profiles.conf"
+mkdir -p "$CONF/.profile-build.stale1" "$CONF/.profile-write.stale2"
+PATHMASK_REQUIRE_RELOAD_RECEIPT=1 boot_rules '' > "$BOOT/output"
+[ -d "$CONF/.profile-build.stale1" ] && [ -d "$CONF/.profile-write.stale2" ]
+boot_rules '' > "$BOOT/output"
+[ ! -e "$CONF/.profile-build.stale1" ] && [ ! -e "$CONF/.profile-write.stale2" ]
+printf 'uid 10123 1 0\npath %s\n' "$BOOT/absent-wait-target" > "$CONF/app_profiles.conf"
+PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=2 sh "$BOOT/module/service.sh" > "$BOOT/output" 2>&1
+if ls -d "$CONF"/.profile-build.* > /dev/null 2>&1; then
+	printf 'leaked .profile-build.* directory after wait loop\n' >&2
+	exit 1
+fi
+printf '  ok stale staging dirs sweep on boot only and wait retries leave no .profile-build.* leaks\n'

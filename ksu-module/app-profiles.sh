@@ -100,6 +100,13 @@ pm_emit_profile_rule() {
 	PM_EMIT_UID="$1"
 	PM_EMIT_FILTER="$2"
 	PM_EMIT_PATH="$3"
+	while :; do
+		case "$PM_EMIT_PATH" in
+			''|'/') break ;;
+			*/) PM_EMIT_PATH="${PM_EMIT_PATH%/}" ;;
+			*) break ;;
+		esac
+	done
 	case "$PM_EMIT_PATH" in
 		''|'/'|*[',;']*) return 0 ;;
 		/*) ;;
@@ -161,7 +168,14 @@ pm_stage_profile_path() {
 				[ -e "$PM_STAGE_MATCH" ] || continue
 				PM_STAGE_TARGET="$PM_STAGE_MATCH"
 				if [ "$PM_STAGE_USE_PARENT" = 1 ]; then
-					PM_STAGE_TARGET="${PM_STAGE_MATCH%/*}"
+					while :; do
+						case "$PM_STAGE_TARGET" in
+							''|'/') break ;;
+							*/) PM_STAGE_TARGET="${PM_STAGE_TARGET%/}" ;;
+							*) break ;;
+						esac
+					done
+					PM_STAGE_TARGET="${PM_STAGE_TARGET%/*}"
 				fi
 				if pm_emit_profile_rule "$PM_STAGE_UID" "$PM_STAGE_FILTER" "$PM_STAGE_TARGET"; then
 					PM_STAGE_HIT=1
@@ -181,7 +195,14 @@ pm_stage_profile_path() {
 
 	PM_STAGE_TARGET="$PM_STAGE_INNER"
 	if [ "$PM_STAGE_USE_PARENT" = 1 ]; then
-		PM_STAGE_TARGET="${PM_STAGE_INNER%/*}"
+		while :; do
+			case "$PM_STAGE_TARGET" in
+				''|'/') break ;;
+				*/) PM_STAGE_TARGET="${PM_STAGE_TARGET%/}" ;;
+				*) break ;;
+			esac
+		done
+		PM_STAGE_TARGET="${PM_STAGE_TARGET%/*}"
 		if [ -z "$PM_STAGE_TARGET" ] || [ "$PM_STAGE_TARGET" = "/" ]; then
 			APP_PROFILE_ERROR="invalid parent directory for $PM_STAGE_KEY"
 			return 1
@@ -307,7 +328,9 @@ pm_apply_app_profiles() {
 	APP_PROFILE_NEXT=0
 	while IFS= read -r APP_PROFILE_RULE; do
 		APP_PROFILE_NEXT=$((APP_PROFILE_NEXT + 1))
-		APP_PROFILE_ERROR="kernel did not accept path $APP_PROFILE_NEXT"
+		APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE#* }"
+		APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE_PATH#* }"
+		APP_PROFILE_ERROR="kernel did not accept path $APP_PROFILE_NEXT ($APP_PROFILE_RULE_PATH)"
 		if ! pm_write_app_profile "add $APP_PROFILE_GENERATION $APP_PROFILE_RULE"; then
 			pm_write_app_profile "abort $APP_PROFILE_GENERATION" || true
 			return 1

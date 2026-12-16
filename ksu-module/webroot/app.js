@@ -2801,7 +2801,7 @@ const STATUS_GLYPH = {
 // which our DDK-built .ko was not linked. This is purely an
 // informational signal -- a clean upstream build also runs fine.
 const OEM_KERNEL_HINTS = [
-	{ pattern: /abogki/i,        vendor: "OnePlus / OPPO (ColorOS / OxygenOS)" },
+	{ pattern: /abogki/i,        vendor: "OEM GKI (OGKI)" },
 	{ pattern: /-perf\b/i,       vendor: "OEM perf build" },
 	{ pattern: /oneplus/i,       vendor: "OnePlus" },
 	{ pattern: /oxygen/i,        vendor: "OxygenOS" },
@@ -2972,7 +2972,8 @@ function summarizeDmesg(text) {
 			sum.loadedLine = clean.replace(/^pathmask:\s+/, "");
 		} else if ((m = clean.match(/^pathmask:\s+target\[\d+\]\s+(.+)/))) {
 			pushUnique(sum.targetLines, m[1]);
-		} else if (/pathmask:.*not found|skip/.test(clean) && clean.includes("err=")) {
+		} else if (/^pathmask:\s+(?:cannot resolve legacy target|app uid=\d+ cannot resolve)\s+/.test(clean) ||
+		           (/pathmask:.*not found|skip/.test(clean) && clean.includes("err="))) {
 			pushUnique(sum.notFoundLines, clean.replace(/^pathmask:\s+/, ""));
 		} else if (/^(?:pathmask|clockguard):\s+.*(?:kallsyms recovery failed|offsets not found|falling back to kretprobe|resolved VFS path helpers|kallsyms ready|symres=|failed sprint_symbol check|could not resolve VFS path helpers)|^\[kallrecon\]/i.test(clean)) {
 			pushUnique(sum.kallsymsLines, clean);
@@ -2982,7 +2983,14 @@ function summarizeDmesg(text) {
 		} else if (/^pathmask:\s+.*(?:register_kretprobe\([^)]+\) failed|no valid targets|invalid symres=)/i.test(clean)) {
 			pushUnique(sum.initErrorLines, clean);
 		} else if (/disagrees about version of symbol|Unknown symbol|invalid module format|exec format error|module_layout/i.test(clean)) {
-			sum.errorLines.push(clean);
+			const prefixMatch = /^([A-Za-z0-9_.-]+):/.exec(clean);
+			const prefix = prefixMatch ? prefixMatch[1].toLowerCase() : "";
+			const isOtherSubsystem = /\/system_dlkm\/|\/vendor\/lib\/modules\/|f2fs|ext4/i.test(clean);
+			const mentionsOurMod = /pathmask|procguard|clockguard|nohello/i.test(clean);
+			const knownLoaderPrefix = !prefix || ["pathmask", "procguard", "clockguard", "nohello", "module", "insmod", "modprobe", "kernel"].includes(prefix);
+			if (!isOtherSubsystem && (mentionsOurMod || knownLoaderPrefix)) {
+				sum.errorLines.push(clean);
+			}
 		}
 	}
 	return sum;
@@ -6407,10 +6415,15 @@ async function applyAppProfileChanges(changes, baseline) {
 		const hasDynamicPaths = [...profiles.values()].some(
 			rule => rule.enabled && rule.paths.some(p => codec.isDynamicPath(p)),
 		);
+		const normalizeRulePath = (p) => (p.length > 1 ? p.replace(/\/+$/, "") || "/" : p);
+		const hasDuplicateAfterNorm = [...profiles.values()].some((rule) => {
+			if (!rule.enabled || rule.paths.length < 2) return false;
+			return new Set(rule.paths.map(normalizeRulePath)).size !== rule.paths.length;
+		});
 		const ackShell = hasDynamicPaths
 			? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
 [ -n "$ack_count" ] && [ "$ack_count" -ge 0 ] && [ "$ack_count" -le ${codec.maxPaths} ] || exit 27`
-			: hasUidProfiles && result.pathCount > 0
+			: (hasUidProfiles || hasDuplicateAfterNorm) && result.pathCount > 0
 				? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
 [ -n "$ack_count" ] && [ "$ack_count" -ge 1 ] && [ "$ack_count" -le ${result.pathCount} ] || exit 27`
 				: `printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27`;
@@ -6448,7 +6461,17 @@ candidate=${shellQuote(candidate)}
 sh ${shellQuote(files.service)} --check-app-profiles "$candidate" || exit 25
 request="$(date +%s)$$"
 export PATHMASK_PROFILE_REQUEST="$request" PATHMASK_APP_PROFILES_STAGE="$candidate"
-output=$(${reloadCommand()}) || { printf '%s\n' "$output" >&2; exit 26; }
+output=$( ( ${reloadCommand()} ) 2>&1 ) || {
+	err_lines=$(printf '%s\n' "$output" | grep -E 'app profiles:|printf:|failed|insmod' | head -n 5)
+	if [ -n "$err_lines" ]; then
+		printf '%s\n' "$err_lines" >&2
+	else
+		printf '%s\n' "$output" >&2
+	fi
+	unset PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE
+	(${reloadCommand()}) >/dev/null 2>&1 || true
+	exit 26
+}
 ${ackShell}
 profile_snapshot && [ "$fingerprint" = "$expected" ] || exit 24
 mv "$candidate" "$cfg" || exit 28
@@ -6458,7 +6481,7 @@ printf '%s\n' "$output"
 			const committed = ackMatch ? Number(ackMatch[1]) : -1;
 			const ackOk = hasDynamicPaths
 				? (committed >= 0 && committed <= codec.maxPaths)
-				: hasUidProfiles && result.pathCount > 0
+				: (hasUidProfiles || hasDuplicateAfterNorm) && result.pathCount > 0
 					? (committed >= 1 && committed <= result.pathCount)
 					: committed === result.pathCount;
 			if (!ackOk)

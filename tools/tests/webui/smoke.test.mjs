@@ -2216,6 +2216,128 @@ test("diagnostics and stats expose vfs_hooks_active, pathmask missed, and clockg
 	}
 });
 
+test("diagnostic filters unrelated F2FS/dlkm lines and avoids abogki vendor mislabeling", async () => {
+	const page = await bootReady(await bootPage({
+		stub: {
+			respond(command) {
+				if (command.includes("--- basic ---")) {
+					return {
+						stdout: [
+							"--- basic ---",
+							"Linux localhost 6.12.23-android16-5-g6928909e3148-abogki444322847-4k #1 SMP PREEMPT aarch64",
+							"--- modules ---",
+							"pathmask 163840 0 - Live 0xffffffffc0800000 (O)",
+							"--- module files ---",
+							"-rw------- 1 root root 184320 2026-10-01 12:00 pathmask.ko",
+							"--- sysfs parameters ---",
+							"app_profiles=0 0",
+							"--- procguard parameters ---",
+							"--- clockguard parameters ---",
+							"--- load failure guard ---",
+							"load_fail_count=0",
+						].join("\n"),
+					};
+				}
+				if (command.includes("uname -r")) return { stdout: "6.12.23-android16-5-g6928909e3148-abogki444322847-4k" };
+				if (command.includes("dmesg 2>&1 | grep")) {
+					return {
+						stdout: [
+							"[    2.397188] fsck.f2fs: Info: checkpoint state = 46 :  crc compacted_summary orphan_inodes sudden-power-off",
+							"[    1.481511] modprobe: Failed to load module /system_dlkm/lib/modules/6.12.23-android16-5-g6928909e3148-abogki444322847-4k/kernel/drivers/ptp/ptp_kvm.ko: Unknown symbol",
+							"[   34.236600] pathmask: loaded -- 0 target(s) hidden, scope=deny, scope_uid_count=0 hide_isolated=1 enable_syscall_hooks=1 syscall_hooks=\"newfstatat,statx,faccessat2,readlinkat,openat,openat2\" write_op_policy=eacces symres=auto(kallrecon)",
+						].join("\n"),
+					};
+				}
+			},
+		},
+	}));
+	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "abogki f2fs diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(!report.includes("OnePlus / OPPO"), "abogki does not mislabel Xiaomi/Redmi OGKI kernels");
+		assert(report.includes("OEM GKI (OGKI)"), "abogki reports generic OGKI label");
+		assert(!report.includes("内核拒绝信号"), "ignores unrelated F2FS and system_dlkm lines");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("diagnostic still flags genuine pathmask symbol version mismatches", async () => {
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: { "/data/adb/pathmask/rule_mode.conf": "global" },
+			respond(command) {
+				if (command.includes("--- basic ---")) {
+					return {
+						stdout: [
+							"--- basic ---",
+							"Linux localhost 6.12.23-android16-5-abogki #1 SMP PREEMPT aarch64",
+							"--- modules ---",
+							"--- module files ---",
+							"-rw------- 1 root root 184320 2026-10-01 12:00 pathmask.ko",
+							"--- sysfs parameters ---",
+							"--- load failure guard ---",
+							"load_fail_count=1",
+						].join("\n"),
+					};
+				}
+				if (command.includes("grep '^pathmask '")) return { stdout: "" };
+				if (command.includes("uname -r")) return { stdout: "6.12.23-android16-5-abogki" };
+				if (command.includes("dmesg 2>&1 | grep")) {
+					return {
+						stdout: "[   12.000000] pathmask: disagrees about version of symbol module_layout",
+					};
+				}
+			},
+		},
+	}));
+	try {
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "crc error diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(report.includes("内核拒绝信号"), "genuine pathmask module_layout error is flagged");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
+test("failed per-app apply rolls back runtime rules and surfaces concise error", async () => {
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: { "/data/adb/pathmask/rule_mode.conf": "deny" },
+			respond(command) {
+				if (command.includes("profile_snapshot || exit 22")) {
+					return { stdout: "missing\n" };
+				}
+				if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+					return { stdout: "/data/adb/pathmask/.profile-write.fail01\n" };
+				}
+				if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+					return {
+						errno: 26,
+						stderr: "printf: write: Operation not supported on transport endpoint\napp profiles: kernel did not accept path 1 (/storage/emulated/0/Android/data/com.byyoung.setting)\n",
+					};
+				}
+			},
+		},
+	}));
+	try {
+		await saveNewProfile(page);
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("应用失败"), "failure state rendered");
+		assert(page.$("#profileApplyState").textContent.includes("kernel did not accept path 1"), "shows concise failure line");
+		const commit = page.stub.calls.find(c => c.includes("PATHMASK_APP_PROFILES_OK $request"));
+		assert(commit.includes("unset PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE"), "rolls back runtime rules on reload failure");
+	} finally {
+		await settle(page);
+		page.close();
+	}
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

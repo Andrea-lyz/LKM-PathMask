@@ -270,9 +270,11 @@ static inline bool pm_bloom_test(const u64 bloom[2], u64 val)
 }
 
 static void pm_compute_blooms(const struct pm_app_rules *apps,
-			      u64 ino_out[2], u64 uid_out[2])
+			      u64 ino_out[2], u64 uid_out[2],
+			      bool *path_only_out)
 {
 	unsigned int i;
+	bool path_only = false;
 
 	ino_out[0] = 0;
 	ino_out[1] = 0;
@@ -282,14 +284,20 @@ static void pm_compute_blooms(const struct pm_app_rules *apps,
 	for (i = 0; i < target_count; i++) {
 		if (targets[i].inode_ok)
 			pm_bloom_set(ino_out, targets[i].ino);
+		else
+			path_only = true;
 	}
-	if (!apps)
-		return;
-	for (i = 0; i < apps->count; i++) {
-		pm_bloom_set(uid_out, (u64)apps->entries[i].uid);
-		if (apps->entries[i].target.inode_ok)
-			pm_bloom_set(ino_out, apps->entries[i].target.ino);
+	if (apps) {
+		for (i = 0; i < apps->count; i++) {
+			pm_bloom_set(uid_out, (u64)apps->entries[i].uid);
+			if (apps->entries[i].target.inode_ok)
+				pm_bloom_set(ino_out, apps->entries[i].target.ino);
+			else
+				path_only = true;
+		}
 	}
+	if (path_only_out)
+		*path_only_out = path_only;
 }
 
 /*
@@ -897,6 +905,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	struct inode *inode;
 	struct dentry *parent;
 	int ret;
+	size_t plen;
 	unsigned int i;
 
 	if (strlen(path_name) >= sizeof(target->path))
@@ -932,18 +941,18 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 	}
 	spin_unlock(&path.dentry->d_lock);
 	strscpy(target->path, path_name, sizeof(target->path));
-	target->path_len = strlen(target->path);
+	strscpy(target->path, path_name, sizeof(target->path));
+	plen = strlen(target->path);
+	while (plen > 1 && target->path[plen - 1] == '/')
+		target->path[--plen] = '\0';
+	target->path_len = plen;
 	{
-		size_t end = target->path_len;
-		size_t slash;
+		size_t slash = plen;
 
-		while (end > 1 && target->path[end - 1] == '/')
-			end--;
-		slash = end;
 		while (slash > 0 && target->path[slash - 1] != '/')
 			slash--;
 		target->base_off = slash;
-		target->base_len = end - slash;
+		target->base_len = plen - slash;
 	}
 	target->under_storage = false;
 	for (i = 0; i < pm_storage_root_count; i++) {
@@ -953,7 +962,7 @@ static int pm_resolve_target(struct hidden_target *target, const char *path_name
 		    (!target->path[rlen] || target->path[rlen] == '/')) {
 			target->under_storage = true;
 			target->storage_suffix_off = rlen;
-			target->storage_suffix_len = strlen(target->path) - rlen;
+			target->storage_suffix_len = plen - rlen;
 			break;
 		}
 	}
@@ -1048,14 +1057,21 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 	char *uid_text = strsep(&args, " ");
 	char *flag = strsep(&args, " ");
 	struct pm_app_target *entry;
+	size_t arg_len;
 	unsigned int uid, i;
 	int ret;
 
 	if (!uid_text || kstrtouint(uid_text, 10, &uid) || !pm_ordinary_app_uid(uid) ||
 	    !flag || (strcmp(flag, "0") && strcmp(flag, "1")) || !pm_valid_rule_path(args))
 		return -EINVAL;
-	if (*flag == '1' && !getdents_registered)
+	arg_len = strlen(args);
+	while (arg_len > 1 && args[arg_len - 1] == '/')
+		args[--arg_len] = '\0';
+	if (*flag == '1' && !getdents_registered) {
+		pr_warn(PM_LOG_PREFIX "app uid=%u target %s requires getdents64 hook (unavailable)\n",
+			uid, args);
 		return -EOPNOTSUPP;
+	}
 	if (apps->count == MAX_APP_TARGETS)
 		return -ENOSPC;
 	for (i = 0; i < apps->count; i++) {
@@ -1065,10 +1081,15 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 
 	entry = &apps->entries[apps->count];
 	ret = pm_resolve_target(&entry->target, args);
-	if (ret)
+	if (ret) {
+		pr_warn(PM_LOG_PREFIX "app uid=%u cannot resolve %s: %d\n",
+			uid, args, ret);
 		return ret;
+	}
 	if (!entry->target.inode_ok)
-		return -EOPNOTSUPP;
+		pr_info(PM_LOG_PREFIX
+			"app uid=%u target %s has ino=0 (FUSE/unmaterialised); hiding via path-matching hooks only\n",
+			uid, entry->target.path);
 	entry->uid = uid;
 	entry->filter_dirents = *flag == '1';
 	apps->count++;
@@ -1080,13 +1101,16 @@ static void pm_publish_app_rules(struct pm_app_rules *next)
 	struct pm_app_rules *previous = rcu_dereference_protected(pm_active_apps,
 						lockdep_is_held(&pm_app_rules_lock));
 	u64 new_ino[2], new_uid[2];
+	bool new_path_only = false;
+	bool old_path_only = READ_ONCE(pm_has_path_only_targets);
 	bool need_sync = (previous != NULL);
 
-	pm_compute_blooms(next, new_ino, new_uid);
+	pm_compute_blooms(next, new_ino, new_uid, &new_path_only);
 
 	if ((pm_ino_bloom[0] & ~new_ino[0]) || (pm_ino_bloom[1] & ~new_ino[1]) ||
 	    (pm_app_uid_bloom[0] & ~new_uid[0]) ||
-	    (pm_app_uid_bloom[1] & ~new_uid[1]))
+	    (pm_app_uid_bloom[1] & ~new_uid[1]) ||
+	    (old_path_only && !new_path_only))
 		need_sync = true;
 
 	/* Widen before publishing so concurrent readers never hit false negatives. */
@@ -1094,6 +1118,8 @@ static void pm_publish_app_rules(struct pm_app_rules *next)
 	WRITE_ONCE(pm_ino_bloom[1], pm_ino_bloom[1] | new_ino[1]);
 	WRITE_ONCE(pm_app_uid_bloom[0], pm_app_uid_bloom[0] | new_uid[0]);
 	WRITE_ONCE(pm_app_uid_bloom[1], pm_app_uid_bloom[1] | new_uid[1]);
+	if (new_path_only)
+		WRITE_ONCE(pm_has_path_only_targets, true);
 	smp_wmb();
 
 	rcu_assign_pointer(pm_active_apps, next);
@@ -1103,6 +1129,7 @@ static void pm_publish_app_rules(struct pm_app_rules *next)
 		WRITE_ONCE(pm_ino_bloom[1], new_ino[1]);
 		WRITE_ONCE(pm_app_uid_bloom[0], new_uid[0]);
 		WRITE_ONCE(pm_app_uid_bloom[1], new_uid[1]);
+		WRITE_ONCE(pm_has_path_only_targets, new_path_only);
 	}
 	if (previous)
 		kvfree(previous);
@@ -2737,12 +2764,14 @@ static int __init pathmask_init(void)
 
 	{
 		u64 init_ino[2], init_uid[2];
+		bool init_path_only = false;
 
-		pm_compute_blooms(NULL, init_ino, init_uid);
+		pm_compute_blooms(NULL, init_ino, init_uid, &init_path_only);
 		WRITE_ONCE(pm_ino_bloom[0], init_ino[0]);
 		WRITE_ONCE(pm_ino_bloom[1], init_ino[1]);
 		WRITE_ONCE(pm_app_uid_bloom[0], init_uid[0]);
 		WRITE_ONCE(pm_app_uid_bloom[1], init_uid[1]);
+		WRITE_ONCE(pm_has_path_only_targets, init_path_only);
 	}
 
 	kp_inode_perm.kp.symbol_name = "inode_permission";
