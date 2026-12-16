@@ -85,6 +85,8 @@ deny_uids=10123,10124,10125
 enable_syscall_hooks=Y
 syscall_hooks=newfstatat,statx,faccessat2,readlinkat,openat,openat2
 write_op_policy=passthrough
+vfs_hooks_active=2
+missed=0
 --- procguard parameters ---
 --- clockguard parameters ---
 --- load failure guard ---
@@ -139,6 +141,9 @@ const RULES = [
 	["parameters/scope_mode", () => "deny"],
 	["parameters/deny_uids", () => "10123,10124,10125"],
 	["parameters/resolved_count", () => "3"],
+	["pathmask/parameters/vfs_hooks_active", () => "2"],
+	["pathmask/parameters/missed", () => "0"],
+	["clockguard/parameters/hook_backend", () => ""],
 	["parameters/blocked_hits", () => ""],
 	["parameters/missed", () => ""],
 	["parameters/target_gid", () => ""],

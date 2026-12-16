@@ -77,12 +77,12 @@
 #define ANDROID_ISOLATED_END 99999u
 
 static unsigned int target_gid = 3009;
-module_param(target_gid, uint, 0644);
+module_param(target_gid, uint, 0600);
 MODULE_PARM_DESC(target_gid,
 	"GID whose membership is neutralized for isolated UIDs (default 3009 = AID_READPROC)");
 
 static bool block_isolated = true;
-module_param(block_isolated, bool, 0644);
+module_param(block_isolated, bool, 0600);
 MODULE_PARM_DESC(block_isolated,
 	"1 = neutralize target_gid for isolated UIDs (hot-toggleable without rmmod)");
 
@@ -100,7 +100,7 @@ static int pg_hits_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops pg_hits_ops = {
 	.get = pg_hits_get,
 };
-module_param_cb(blocked_hits, &pg_hits_ops, NULL, 0444);
+module_param_cb(blocked_hits, &pg_hits_ops, NULL, 0400);
 MODULE_PARM_DESC(blocked_hits, "Number of in_group_p() results overridden so far");
 
 static int pg_missed_get(char *buf, const struct kernel_param *kp)
@@ -111,7 +111,7 @@ static int pg_missed_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops pg_missed_ops = {
 	.get = pg_missed_get,
 };
-module_param_cb(missed, &pg_missed_ops, NULL, 0444);
+module_param_cb(missed, &pg_missed_ops, NULL, 0400);
 MODULE_PARM_DESC(missed, "kretprobe instances dropped due to maxactive exhaustion");
 
 struct pg_probe_data {
@@ -139,19 +139,19 @@ static int pg_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct pg_probe_data *d = (struct pg_probe_data *)ri->data;
 
-	d->matched = false;
+	if (!READ_ONCE(block_isolated))
+		return 1;
 
-	if (!block_isolated)
-		return 0;
-
-	if (atomic_cmpxchg(&pg_seen, 0, 1) == 0)
+	if (unlikely(!atomic_read(&pg_seen)) &&
+	    atomic_cmpxchg(&pg_seen, 0, 1) == 0)
 		pr_info(PG_LOG_PREFIX "in_group_p hook fired (first time)\n");
 
 	/* arm64 ABI: kgid_t (single u32) is passed by value in w0. */
-	if ((gid_t)(u32)regs->regs[0] == (gid_t)target_gid &&
-	    pg_isolated_caller())
-		d->matched = true;
+	if ((gid_t)(u32)regs->regs[0] != (gid_t)READ_ONCE(target_gid) ||
+	    !pg_isolated_caller())
+		return 1;
 
+	d->matched = true;
 	return 0;
 }
 
