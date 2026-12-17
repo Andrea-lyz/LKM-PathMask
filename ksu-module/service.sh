@@ -1642,7 +1642,7 @@ auto_migrate_v2_on_boot() {
 		pm_parse_app_profiles "$MIG_WORK/candidate" > /dev/null &&
 		chmod 0600 "$MIG_WORK/candidate" &&
 		mv -f "$MIG_WORK/candidate" "$APP_PROFILES_CONFIG"; then
-		if grep -Eq '^PATHMASK_MIGRATION (app-|skip-|uid-app|path )' "$MIG_WORK/report"; then
+		if grep -Eq '^PATHMASK_MIGRATION (app-|skip-|uid-app|shared-uid|path )' "$MIG_WORK/report"; then
 			chmod 0600 "$MIG_WORK/report" 2>/dev/null || true
 			mv -f "$MIG_WORK/report" "$MIGRATION_REPORT_PATH" || true
 		fi

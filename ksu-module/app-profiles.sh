@@ -23,20 +23,55 @@ pm_inventory_for_user() {
 }
 
 # Refuse non-unique package ownership, unknown users and non-ordinary app IDs.
+# Prints the UID on success. Failures use distinct exit statuses so callers
+# can explain them (awk itself uses 2 for its own errors):
+#   3  the package is not listed for this user
+#   4  the UID is shared (sharedUserId); prints "<uid> <other package>..."
+#   5  the UID is not an ordinary app UID of this user; prints "<uid>"
+#   6  the package is listed more than once
 pm_resolve_profile_uid() {
 	LC_ALL=C awk -v user="$1" -v package_name="$2" '
 		$1 ~ /^package:[A-Za-z0-9_.]+$/ && NF == 2 && $2 ~ /^uid:[0-9]+$/ {
 			uid = substr($2, 5) + 0
+			name = substr($1, 9)
 			seen[uid]++
-			if ($1 == "package:" package_name) { found++; chosen = uid }
+			owners[uid] = owners[uid] " " name
+			if (name == package_name) { found++; chosen = uid }
 		}
 		END {
-			if (found != 1 || seen[chosen] != 1 || chosen > 2147483647 ||
-			    int(chosen / 100000) != user || chosen % 100000 < 10000 ||
-			    chosen % 100000 > 19999) exit 1
+			if (found == 0) exit 3
+			if (found != 1) exit 6
+			if (chosen > 2147483647 || int(chosen / 100000) != user ||
+			    chosen % 100000 < 10000 || chosen % 100000 > 19999) {
+				printf "%.0f\n", chosen
+				exit 5
+			}
+			if (seen[chosen] != 1) {
+				printf "%.0f", chosen
+				n = split(owners[chosen], list, " ")
+				for (i = 1; i <= n; i++) if (list[i] != package_name) printf " %s", list[i]
+				printf "\n"
+				exit 4
+			}
 			printf "%.0f\n", chosen
 		}
 	' "$3"
+}
+
+# Turn a pm_resolve_profile_uid failure into APP_PROFILE_ERROR.
+#   $1 exit status  $2 its output  $3 user  $4 package
+# The English wording is parsed by the WebUI (localizeAppProfileError).
+pm_explain_resolve_failure() {
+	case "$1" in
+		3) APP_PROFILE_ERROR="package $4 is not installed for user $3" ;;
+		4)
+			PM_EXPLAIN_UID=${2%% *}
+			PM_EXPLAIN_OTHERS=$(printf '%s\n' "${2#* }" | sed 's/ /, /g')
+			APP_PROFILE_ERROR="$4 shares UID $PM_EXPLAIN_UID with $PM_EXPLAIN_OTHERS; use a UID rule (uid $PM_EXPLAIN_UID) instead"
+			;;
+		5) APP_PROFILE_ERROR="UID $2 of $4 is not an ordinary app UID for user $3" ;;
+		*) APP_PROFILE_ERROR="cannot verify UID ownership for $3:$4" ;;
+	esac
 }
 
 # Validate the syntax and limits of a private copy of the configuration and
@@ -254,17 +289,30 @@ pm_compile_app_profiles() {
 			APP_PROFILE_LAST="$APP_PROFILE_KEY"
 		elif [ "$APP_PROFILE_KEY" != "$APP_PROFILE_LAST" ]; then
 			APP_PROFILE_INVENTORY="$APP_PROFILE_WORK/user-$APP_PROFILE_USER"
-			APP_PROFILE_ERROR="cannot verify UID ownership for $APP_PROFILE_KEY"
+			APP_PROFILE_ERROR="cannot query package manager for user $APP_PROFILE_USER"
 			if [ ! -f "$APP_PROFILE_INVENTORY" ]; then
 				# Capture through a pipe and let this shell write the file.
 				# Redirecting the package command's stdout straight into a
 				# file under /data/adb makes it fail with
 				# "Failure calling service package: Failed transaction".
 				APP_PROFILE_INVENTORY_TEXT=$(pm_inventory_for_user "$APP_PROFILE_USER") || return 1
+				# Every Android user has packages: an empty listing is a
+				# package manager failure, not "nothing installed".
+				case "$APP_PROFILE_INVENTORY_TEXT" in
+					*package:*) ;;
+					*) return 1 ;;
+				esac
 				printf '%s\n' "$APP_PROFILE_INVENTORY_TEXT" > "$APP_PROFILE_INVENTORY" || return 1
 				unset APP_PROFILE_INVENTORY_TEXT
 			fi
-			APP_PROFILE_UID=$(pm_resolve_profile_uid "$APP_PROFILE_USER" "$APP_PROFILE_PKG" "$APP_PROFILE_INVENTORY") || return 1
+			APP_PROFILE_RESOLVE_STATUS=0
+			APP_PROFILE_UID=$(pm_resolve_profile_uid "$APP_PROFILE_USER" "$APP_PROFILE_PKG" "$APP_PROFILE_INVENTORY") ||
+				APP_PROFILE_RESOLVE_STATUS=$?
+			if [ "$APP_PROFILE_RESOLVE_STATUS" != 0 ]; then
+				pm_explain_resolve_failure "$APP_PROFILE_RESOLVE_STATUS" "$APP_PROFILE_UID" \
+					"$APP_PROFILE_USER" "$APP_PROFILE_PKG"
+				return 1
+			fi
 			APP_PROFILE_LAST="$APP_PROFILE_KEY"
 		fi
 		APP_PROFILE_ERROR="cannot stage path for $APP_PROFILE_KEY"
@@ -406,12 +454,25 @@ pm_migrate_legacy_deny() {
 			PM_MIG_LINE=$(printf '%s' "$PM_MIG_LINE" | tr -d '\r ')
 			case "$PM_MIG_LINE" in ''|\#*) continue ;; esac
 			pm_migration_inventory 0 "$PM_MIG_WORK" || return 1
-			if pm_valid_package_name "$PM_MIG_LINE" &&
-			   pm_resolve_profile_uid 0 "$PM_MIG_LINE" "$PM_MIG_INVENTORY" > /dev/null; then
-				printf '0 %s\n' "$PM_MIG_LINE" >> "$PM_MIG_WORK/apps"
-			else
-				pm_migration_report skip-package "$PM_MIG_LINE"
+			PM_MIG_RESOLVE_STATUS=1
+			PM_MIG_RESOLVED=""
+			if pm_valid_package_name "$PM_MIG_LINE"; then
+				PM_MIG_RESOLVE_STATUS=0
+				PM_MIG_RESOLVED=$(pm_resolve_profile_uid 0 "$PM_MIG_LINE" "$PM_MIG_INVENTORY") ||
+					PM_MIG_RESOLVE_STATUS=$?
 			fi
+			case "$PM_MIG_RESOLVE_STATUS" in
+				0) printf '0 %s\n' "$PM_MIG_LINE" >> "$PM_MIG_WORK/apps" ;;
+				4)
+					# A sharedUserId package cannot own an app profile; the
+					# shared ordinary app UID becomes one UID rule instead
+					# (deduplicated with apps.sorted below).
+					PM_MIG_SHARED_UID=${PM_MIG_RESOLVED%% *}
+					printf 'uid %s\n' "$PM_MIG_SHARED_UID" >> "$PM_MIG_WORK/apps"
+					pm_migration_report shared-uid "$PM_MIG_LINE" "$PM_MIG_SHARED_UID"
+					;;
+				*) pm_migration_report skip-package "$PM_MIG_LINE" ;;
+			esac
 		done < "$3"
 	fi
 
