@@ -6,11 +6,11 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.1** (versionCode **61**). This release moves path/clock
-interception off syscall stubs onto internal VFS (`path_lookupat` + `do_filp_open`)
-and `posix_cpu_*` hooks with hot-path hardening (#28), fixes FUSE `i_ino == 0`
-per-app rule rejections (`-EOPNOTSUPP`, #29 / #30), cleans up `.profile-build.*`
-temp directories, and refines WebUI diagnostics.
+Current release: **v2.9.2** (versionCode **62**). This release explains why
+per-app rules for shared-UID packages are rejected and converts them to UID rules
+in one tap (#32), migrates shared-UID legacy blacklist entries to UID rules, adds a
+package-manager check to diagnostics, and gives clear feedback for saving drafts
+and removing manual UID rules in the WebUI (#33).
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer

@@ -2,11 +2,10 @@
 
 PathMask 是一个 Android GKI/arm64 内核模块演示项目。它可以把指定路径在指定 App 面前伪装成“不存在”。请只在你自己的设备或你有明确授权的设备上测试。
 
-当前版本：**v2.9.1**（versionCode **61**）。本版将路径与 CPU 时钟拦截从 syscall
-入口迁移到内核内部 VFS（`path_lookupat` + `do_filp_open`）与 `posix_cpu_*`
-钩子并强化热路径（#28），修复 Android 16 FUSE / `Android/data` 逐应用规则
-提交返回 `EOPNOTSUPP`（#29 / #30）、清理 `.profile-build.*` 临时目录残留，并
-优化 WebUI 诊断过滤。
+当前版本：**v2.9.2**（versionCode **62**）。本版为共享 UID 应用的逐应用规则
+给出明确的拒绝原因并支持一键转换为 UID 规则（#32），旧版黑名单迁移时将共享
+UID 应用转换为 UID 规则，诊断新增包管理器查询检查，并为 WebUI 的保存草稿、
+删除手动 UID 等操作补充明确反馈（#33）。
 完整说明见[更新日志](update/changelog.md)。
 
 ## ⚠️ 重要提示

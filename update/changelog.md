@@ -1,3 +1,37 @@
+# PathMask 2.9.2
+
+## 简体中文
+
+- **共享 UID 应用的逐应用规则（#24 / #32）**：通过 `sharedUserId` 与其他应用共用 UID 的应用无法按应用单独隐藏，此前应用规则时只报 `cannot verify UID ownership` 并整批回滚。现在 `app-profiles.sh` 分别报告"未安装""与哪些应用共用 UID""不是普通应用 UID""包管理器查询失败"等原因，并提示改用手动黑名单 UID 规则；`app` 行遇到共享 UID 仍会拒绝，不会被静默放行。
+- **WebUI 一键转换为 UID 规则（#32）**：应用到模块前检测已启用的共享 UID 应用规则，弹窗列出共用该 UID 的应用，可一键将路径与开关合并进 `uid:<UID>` 规则后继续应用；后端拒绝原因也会以中英文可读提示展示。
+- **旧版黑名单迁移（#32）**：从 v2.8.x 自动迁移时，共享 UID 的应用改为生成去重后的 `uid <UID>` 规则并在迁移报告中标注 `shared-uid`，不再静默跳过。
+- **诊断新增包管理器查询（#32）**：诊断"关键事实"显示 `cmd package list packages -U` 是否成功、返回记录数及失败原因（含 `pm` 回退），并列出仍以应用规则配置的共享 UID 应用。
+- **保存草稿与删除 UID 的操作反馈（#33）**：保存草稿后弹出提示并可直接跳转"应用到模块"，按钮变为"已保存"；状态行区分"有未保存的更改 / 已保存草稿（未应用）/ 已应用到模块"；"撤销更改"仅在有改动时可用。"删除此 UID"先确认，删除后自动展开并定位到手动 UID 列表中的该行（删除线 + "待删除"标记），提示条提供"撤销"。
+- **行为变化**：未启用且没有路径的空应用草稿在应用时会从 `app_profiles.conf` 中删除，不再写入 `app <user> <pkg> 0 0` 占位行。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.2 / versionCode 62。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（62/62）、i18n 翻译覆盖（774 条）与逐应用规则 Shell 回归测试（52 项，含共享 UID / 未安装 / 越界 / 包列表为空等用例）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机验证：设备自带 awk 下的 UID 解析、共享 UID 应用转换为 UID 规则并由内核确认生效、保存草稿 / 撤销 / 删除 UID 的反馈，以及诊断中的包管理器查询。
+- 本版仅改动 WebUI 与 Shell 脚本，内核模块代码与 2.9.1 相同；与 2.9.1 配置完全兼容，无需额外迁移。
+
+## English
+
+- **Per-app rules for shared-UID packages (#24 / #32)**: packages that share a UID via `sharedUserId` cannot be hidden individually; applying such a rule used to fail with an opaque `cannot verify UID ownership` and roll back the whole batch. `app-profiles.sh` now reports the actual reason (not installed, which packages share the UID, not an ordinary app UID, package-manager query failed) and suggests a manual blacklist UID rule; `app` lines with a shared UID are still refused rather than silently applied.
+- **One-tap conversion to UID rules in the WebUI (#32)**: before applying, enabled per-app rules whose UID is shared trigger a dialog listing the co-owning packages, with an option to merge the paths and switches into a `uid:<UID>` rule and continue; backend rejections are shown as readable zh/en messages.
+- **Legacy blacklist migration (#32)**: during automatic v2.8.x migration, shared-UID packages now become one deduplicated `uid <UID>` rule, reported as `shared-uid`, instead of being silently skipped.
+- **Package-manager check in diagnostics (#32)**: the diagnostics "Key facts" show whether `cmd package list packages -U` succeeds, how many records it returned and why it failed (with the `pm` fallback), and list shared-UID packages still configured as app rules.
+- **Feedback for saving drafts and removing UIDs (#33)**: saving a draft shows a toast with a shortcut to "Apply to module" and turns the button into "Saved"; the status line distinguishes unsaved changes / saved draft (not applied) / applied to module; "Revert changes" is only enabled when there is something to revert. "Remove this UID" now asks for confirmation, then expands and focuses the row in the manual UID list (struck through with a "pending removal" badge), with an Undo action in the toast.
+- **Behaviour change**: a disabled app draft with no paths is now removed from `app_profiles.conf` on apply instead of being written as an `app <user> <pkg> 0 0` placeholder.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.2 / versionCode 62.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (62/62), i18n coverage (774 entries), and per-app profile shell tests (52 cases, including shared-UID, not-installed, out-of-range, and empty-inventory cases); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified on a OnePlus 13 (`android15-6.6`, KernelSU): UID resolution with the device's own awk, converting a shared-UID app rule into a UID rule confirmed by the kernel, draft save / revert / UID removal feedback, and the diagnostics package-manager check.
+- This release only changes the WebUI and shell scripts; the kernel module code is identical to 2.9.1. Configurations from 2.9.1 require no migration.
+
 # PathMask 2.9.1
 
 ## 简体中文
