@@ -1139,8 +1139,35 @@ test("manual blacklist UID rules can be added, applied with deduplicated receipt
 		page.$("#manualUidList .directoryRow").click();
 		assert(!page.$("#removeManualUidBtn").hidden, "remove button visible for manual UID");
 		page.$("#removeManualUidBtn").click();
-		assert(page.$("#appsPanel").classList.contains("active"), "returns to list after marking UID for removal");
-		assert(page.$("#manualUidList .directoryRow").textContent.includes("待删除"), "shows pending removal badge");
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "removal asks for confirmation");
+		assert(page.$("#confirmModalMessage").textContent.includes("应用到模块"), "confirmation explains removal needs Apply");
+		page.$$("#confirmModalActions button").find(b => b.textContent === "取消").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === true, "cancel closes the confirmation");
+		assert(page.$("#appDetailPanel").classList.contains("active"), "cancel stays on the UID detail");
+		assert(page.$("#applyProfilesBtn").disabled, "cancel stages no removal draft");
+
+		page.$("#removeManualUidBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").contains(page.window.document.activeElement), "removal confirmation reopens with focus");
+		page.$$("#confirmModalActions button").find(b => b.textContent === "删除").click();
+		await waitFor(page, () => page.$("#appsPanel").classList.contains("active"), "returns to list after marking UID for removal");
+		const pendingRow = page.$("#manualUidList .directoryRow");
+		assert(pendingRow.textContent.includes("待删除"), "shows pending removal badge");
+		assert(pendingRow.classList.contains("pendingRemoval"), "pending removal row is styled");
+		assert(page.$("#blacklistUidPanel").open, "manual UID section is expanded to show the change");
+		assertEqual(page.window.document.activeElement, pendingRow, "focus lands on the pending row");
+		assert(page.$("#toast").textContent.includes("UID 99910234 已标记为待删除"), "removal toast shown");
+		assert(!page.$("#applyProfilesBtn").disabled, "apply button picks up the removal draft");
+
+		// Undo restores the applied rule (no draft), then remove again for real.
+		page.$("#toast .toastAction").click();
+		assert(page.$("#toast").textContent.includes("已恢复 UID 99910234"), "undo toast shown");
+		assert(!page.$("#manualUidList .directoryRow").textContent.includes("待删除"), "undo clears the pending badge");
+		assert(page.$("#applyProfilesBtn").disabled, "undo leaves nothing to apply");
+		page.$("#manualUidList .directoryRow").click();
+		page.$("#removeManualUidBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "removal confirmation opens again");
+		page.$$("#confirmModalActions button").find(b => b.textContent === "删除").click();
+		await waitFor(page, () => page.$("#appsPanel").classList.contains("active"), "back on the list");
 
 		page.$("#applyProfilesBtn").click();
 		page.$("#applyProfilesBtn").click();
@@ -1675,7 +1702,7 @@ test("auto-saving drafts update pending state on change and submit from topbar r
 		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能", "saved app without edits hides draft heading suffix");
 		page.$("#draftPathInput").value = "/data/local/tmp/auto-saved";
 		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
-		assertEqual(page.$("#draftSaveState").textContent, "已保存草稿（未应用）", "detail view marks auto-staged draft");
+		assertEqual(page.$("#draftSaveState").textContent, "有未保存的更改（离开此页时自动暂存）", "detail view marks fresh edits");
 		assertEqual(page.$("#detailDraftBadge").hidden, false, "edited app shows draft badge");
 		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能（草稿）", "edited app shows draft heading suffix");
 		// Go back WITHOUT clicking #saveAppDraftBtn — 2-layer auto-sync must retain draft.
@@ -1686,8 +1713,14 @@ test("auto-saving drafts update pending state on change and submit from topbar r
 		// Test #discardDraftChangesBtn inside detail panel reverts to stored paths.
 		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
 		assertEqual(page.$$("#draftPathList code").map(n => n.textContent).length, 2, "auto-staged path persists");
+		assertEqual(page.$("#draftSaveState").textContent, "已保存草稿（未应用）", "re-opened staged draft reads as saved");
+		assert(page.$("#saveAppDraftBtn").disabled, "nothing new to save on re-open");
+		assert(!page.$("#discardDraftChangesBtn").disabled, "staged draft can still be discarded");
 		page.$("#discardDraftChangesBtn").click();
 		assertEqual(page.$$("#draftPathList code").map(n => n.textContent).length, 1, "discard reverts to stored path");
+		assert(page.$("#toast").textContent.includes("已撤销更改"), "discard confirms with a toast");
+		assert(page.$("#discardDraftChangesBtn").disabled, "discard disables itself once clean");
+		assertEqual(page.$("#draftSaveState").textContent, "已应用到模块", "clean stored rule reads as applied");
 		assertEqual(page.$("#detailDraftBadge").hidden, true, "discard hides draft badge again");
 		assertEqual(page.$("#profileOptionsTitle").textContent, "应用功能", "discard removes draft heading suffix");
 		page.$("#directoryBackBtn").click();
@@ -1705,6 +1738,48 @@ test("auto-saving drafts update pending state on change and submit from topbar r
 		await settle(page);
 		page.close();
 	}
+});
+
+test("save draft confirms with a toast and a saved state, and jumps to Apply", async () => {
+	const initial = "app 0 luna.safe.luna 1 0\npath /data/local/tmp/existing-profile\n";
+	const page = await bootReady(await bootPage({ stub: profileBridge({ initial }) }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length === 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		assert(page.$("#saveAppDraftBtn").disabled, "save disabled without edits");
+		assert(page.$("#discardDraftChangesBtn").disabled, "discard disabled without edits");
+		assertEqual(page.$("#saveAppDraftBtn").textContent, "保存草稿", "clean rule keeps the save label");
+
+		page.$("#draftDirectoryFilter").click();
+		assert(!page.$("#saveAppDraftBtn").disabled, "edit enables save");
+		assert(!page.$("#discardDraftChangesBtn").disabled, "edit enables discard");
+		assertEqual(page.$("#draftSaveState").textContent, "有未保存的更改（离开此页时自动暂存）", "fresh edit is flagged unsaved");
+
+		page.$("#toast").hidden = true;
+		page.$("#saveAppDraftBtn").click();
+		assert(!page.$("#toast").hidden, "save shows a toast");
+		assert(page.$("#toast").textContent.includes("草稿已保存，需「应用到模块」后生效"), "toast explains Apply is still needed");
+		assert(page.$("#saveAppDraftBtn").disabled, "save disables itself after saving");
+		assertEqual(page.$("#saveAppDraftBtn").textContent, "已保存", "save shows a saved state");
+		assertEqual(page.$("#draftSaveState").textContent, "已保存草稿（未应用）", "status reads saved, not applied");
+		assert(!page.$("#applyProfilesBtn").disabled, "apply button already counts the draft");
+
+		page.$("#draftDirectoryFilter").click();
+		page.$("#draftDirectoryFilter").click();
+		assertEqual(page.$("#draftSaveState").textContent, "已保存草稿（未应用）", "editing back to the saved value is not unsaved");
+		page.$("#draftEnabled").click();
+		assert(!page.$("#saveAppDraftBtn").disabled, "further edit re-enables save");
+		assertEqual(page.$("#saveAppDraftBtn").textContent, "保存草稿", "save label returns on edit");
+		page.$("#saveAppDraftBtn").click();
+
+		const action = page.$("#toast .toastAction");
+		assertEqual(action?.textContent, "去应用", "save toast offers a jump to Apply");
+		action.click();
+		assert(page.$("#appsPanel").classList.contains("active"), "jump returns to the list");
+		assertEqual(page.window.document.activeElement, page.$("#applyProfilesBtn"), "focus lands on Apply");
+		assert(!page.$("#directoryPendingBanner").hidden, "pending banner reflects the draft");
+	} finally { await settle(page); page.close(); }
 });
 
 test("pre-apply missing literal path dialog supports prune, disable, and cancel", async () => {
