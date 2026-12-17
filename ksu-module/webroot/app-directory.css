@@ -231,3 +231,16 @@ label.batchTargetRow input[type="checkbox"] {
 	background: var(--md-sys-color-secondary-container);
 	color: var(--md-sys-color-on-secondary-container);
 }
+
+/* Destructive confirm action and manual UID rows staged for removal. */
+.dangerFill {
+	--button-bg: var(--md-sys-color-error-container);
+	--button-fg: var(--md-sys-color-on-error-container);
+}
+.directoryRow.pendingRemoval .directoryInfo strong { text-decoration: line-through; }
+.directoryRow.pendingRemoval .directoryInfo,
+.directoryRow.pendingRemoval .directoryIcon { opacity: .6; }
+.directoryRow.pendingRemoval .directoryBadge {
+	background: var(--md-sys-color-error-container);
+	color: var(--md-sys-color-on-error-container);
+}

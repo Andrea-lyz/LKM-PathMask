@@ -875,6 +875,25 @@ textarea {
 	font: var(--md-sys-typescale-body-medium);
 }
 
+.toast.hasAction {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3);
+}
+
+.toast .toastAction {
+	--button-bg: transparent;
+	--button-fg: var(--md-sys-color-inverse-on-surface);
+	flex: none;
+	min-height: 0;
+	margin-block: calc(var(--space-2) * -1);
+	margin-inline-end: calc(var(--space-2) * -1);
+	padding: var(--space-2) var(--space-3);
+	font-weight: 700;
+	text-decoration: underline;
+}
+
 .modal {
 	position: fixed;
 	z-index: 50;

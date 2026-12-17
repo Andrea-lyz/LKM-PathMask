@@ -304,6 +304,22 @@ const EN_TEXT = {
 	"这条路径已经添加。": "That path has already been added.",
 	"已保存草稿（未应用）": "Draft saved (not applied)",
 	"此草稿的路径数量已达上限。": "This draft has reached the path limit.",
+	// Detail footer feedback: save / discard / remove UID.
+	"已保存": "Saved",
+	"有未保存的更改（离开此页时自动暂存）": "Unsaved changes (kept automatically when you leave)",
+	"已应用到模块": "Applied to module",
+	"草稿已保存，需「应用到模块」后生效。": "Draft saved. Tap \"Apply to module\" to make it take effect.",
+	"去应用": "Go to Apply",
+	"已撤销更改，恢复为模块当前规则。": "Changes discarded; back to the module's current rule.",
+	"撤销": "Undo",
+	"删除 UID {0} 的规则？": "Remove the rule for UID {0}?",
+	"将删除此 UID 的全部隐藏路径与开关。删除会先记为草稿，点击「应用到模块」后才会从模块中移除。":
+		"This removes all hidden paths and switches for this UID. The removal is staged as a draft and only leaves the module after you tap \"Apply to module\".",
+	"此 UID 尚未应用到模块，删除后会丢弃它的草稿。": "This UID has not been applied to the module yet; removing it discards its draft.",
+	"删除": "Remove",
+	"UID {0} 已标记为待删除，点击「应用到模块」后生效。": "UID {0} is marked for removal. Tap \"Apply to module\" to make it take effect.",
+	"已删除 UID {0} 的草稿。": "Draft for UID {0} removed.",
+	"已恢复 UID {0}。": "UID {0} restored.",
 	"防护": "Guard",
 	"诊断": "Health",
 	"日志": "Logs",
@@ -1553,13 +1569,28 @@ async function probeExec(command) {
 	}
 }
 
-function showToast(message) {
+function showToast(message, { actionLabel = "", onAction = null } = {}) {
 	toast.textContent = message;
+	const hasAction = !!actionLabel && typeof onAction === "function";
+	toast.classList.toggle("hasAction", hasAction);
+	if (hasAction) {
+		// Snackbar-style action (e.g. Undo); gets a longer timeout so it can be reached.
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "textButton toastAction";
+		button.textContent = actionLabel;
+		button.addEventListener("click", () => {
+			clearTimeout(showToast.timer);
+			toast.hidden = true;
+			onAction();
+		}, { once: true });
+		toast.append(" ", button);
+	}
 	toast.hidden = false;
 	clearTimeout(showToast.timer);
 	showToast.timer = setTimeout(() => {
 		toast.hidden = true;
-	}, 4200);
+	}, hasAction ? 8000 : 4200);
 }
 
 function syncActionControls(message) {
@@ -6660,6 +6691,7 @@ appDirectory = window.PathMaskAppDirectory?.mount({
 	readUidOwners,
 	confirmDialog: openConfirmDialog,
 	onDraftChange: () => syncActionControls(),
+	notify: showToast,
 });
 $("#dismissMigrationBtn")?.addEventListener("click", () => {
 	void dismissMigrationNotice().catch(() => {});

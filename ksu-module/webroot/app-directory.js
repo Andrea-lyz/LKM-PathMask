@@ -64,6 +64,11 @@
 		const batchAddOptions = by("batchAddOptions");
 		const capacityBadge = by("directoryCapacity");
 		const pendingBanner = by("directoryPendingBanner");
+		// Optional toast hook: notify(message, { actionLabel, onAction }).
+		const notify = typeof arguments[0]?.notify === "function" ? arguments[0].notify : () => {};
+		// Detail-page value as of opening / last "保存草稿", so the footer can
+		// tell fresh edits apart from a draft that is already staged.
+		let detailBaseline = null;
 
 		// Session-only drafts. Every edit in detail view auto-syncs into `saved`.
 		const editing = new Map(), saved = new Map();
@@ -363,6 +368,7 @@
 				applyState.textContent = skipped
 					? t("已确认 {0} 条逐应用路径；{1} 个草稿的 Android 用户未知，未写入。", [result.pathCount, skipped])
 					: t("内核已确认 {0} 条逐应用路径，配置已保存。", [result.pathCount]);
+				if (current && draft()) detailBaseline = copyDraft(draft());
 				renderList();
 				if (current) paintDetail();
 			} catch (error) {
@@ -455,6 +461,7 @@
 			meta.append(node("span", "uid", t("{0} 条路径", [currentRule.paths.length])));
 			const badge = badgeForKey(key);
 			if (badge) meta.append(node("span", "directoryBadge", badge));
+			if (badge === t("待删除")) button.classList.add("pendingRemoval");
 			button.append(icon, info, meta);
 			button.addEventListener("click", () => showDetail(makeUidEntry(uid)));
 			li.append(button);
@@ -563,7 +570,10 @@
 		function paintDraft() {
 			const value = draft();
 			const dirty = !equal(value, fromDisk(selectedKey));
-			save.disabled = discard.disabled = !dirty;
+			const unsaved = dirty && !!detailBaseline && !equal(value, detailBaseline);
+			save.disabled = !unsaved;
+			discard.disabled = !dirty;
+			save.textContent = dirty && !unsaved ? t("已保存") : t("保存草稿");
 			const badge = by("detailDraftBadge");
 			if (badge) badge.hidden = !dirty;
 			const optionsTitle = by("profileOptionsTitle");
@@ -571,8 +581,9 @@
 			if (removeManualUidBtn) {
 				removeManualUidBtn.hidden = !(current?.isUid && (stored?.has(selectedKey) || saved.has(selectedKey) || manualSessionUids.has(selectedKey)));
 			}
-			by("draftSaveState").textContent = dirty ? t("已保存草稿（未应用）")
-				: stored?.has(selectedKey) ? t("模块已有规则") : "";
+			by("draftSaveState").textContent = unsaved ? t("有未保存的更改（离开此页时自动暂存）")
+				: dirty ? t("已保存草稿（未应用）")
+				: stored?.has(selectedKey) ? t("已应用到模块") : "";
 		}
 
 		function paintPathBadge(path) {
@@ -641,6 +652,7 @@
 			current = app;
 			selectedKey = app.isUid ? codec.uidKey(app.uid) : draftKey(app);
 			if (!editing.has(selectedKey)) editing.set(selectedKey, copyDraft(lastSaved(selectedKey)));
+			detailBaseline = copyDraft(draft());
 			input.value = "";
 			pathError = "";
 			detailProbes = new Map();
@@ -1018,33 +1030,105 @@
 			if (!current || save.disabled) return;
 			disarm();
 			syncDraftToSaved();
+			detailBaseline = copyDraft(draft());
 			paintDraft();
+			const canApply = !!stored && canApplyProfiles();
+			notify(t("草稿已保存，需「应用到模块」后生效。"), canApply ? {
+				actionLabel: t("去应用"),
+				onAction: () => {
+					syncDraftToSaved();
+					navigate("apps");
+					renderList();
+					applyButton.focus({ preventScroll: true });
+				},
+			} : {});
 		});
 		discard.addEventListener("click", () => {
 			if (!current || discard.disabled) return;
 			editing.set(selectedKey, copyDraft(fromDisk(selectedKey)));
 			saved.delete(selectedKey);
+			detailBaseline = copyDraft(draft());
 			input.value = "";
 			pathError = "";
 			updateApplyButton();
 			paintDetail();
 			void refreshDetailPathProbes();
 			enable.focus();
+			notify(t("已撤销更改，恢复为模块当前规则。"));
 		});
-		removeManualUidBtn?.addEventListener("click", () => {
-			if (!current?.isUid) return;
+
+		// Bring the manual UID section into view after leaving the detail page,
+		// so a removal (or its undo) is visible instead of landing at the top.
+		function revealManualUid(key) {
+			const panel = by("blacklistUidPanel");
+			if (panel) panel.open = true;
+			const rowButton = [...(manualUidList?.querySelectorAll("button") || [])].find(button => button.dataset.directoryKey === key);
+			// Without a row (a discarded session-only UID), focus the section
+			// summary: focusing the UID text input pops up the soft keyboard.
+			const target = rowButton || panel?.querySelector("summary");
+			target?.focus({ preventScroll: true });
+			(rowButton || panel)?.scrollIntoView?.({ block: "center" });
+		}
+
+		removeManualUidBtn?.addEventListener("click", async () => {
+			if (!current?.isUid || typeof confirmDialog !== "function") return;
+			const key = selectedKey;
+			const uid = codec.uidFromKey(key);
+			const onDisk = !!stored?.has(key);
+			const choice = await confirmDialog({
+				title: t("删除 UID {0} 的规则？", [uid]),
+				message: onDisk
+					? t("将删除此 UID 的全部隐藏路径与开关。删除会先记为草稿，点击「应用到模块」后才会从模块中移除。")
+					: t("此 UID 尚未应用到模块，删除后会丢弃它的草稿。"),
+				actions: [
+					{ id: "remove", label: t("删除"), cls: "primary dangerFill" },
+					{ id: "cancel", label: t("取消"), cls: "textButton" },
+				],
+			});
+			if (choice !== "remove" || selectedKey !== key) return;
 			disarm();
-			if (stored?.has(selectedKey)) {
-				editing.set(selectedKey, emptyDraft());
-				saved.set(selectedKey, emptyDraft());
+			// Snapshot for Undo: restores the draft exactly as it was.
+			const before = {
+				editing: editing.has(key) ? copyDraft(editing.get(key)) : null,
+				saved: saved.has(key) ? copyDraft(saved.get(key)) : null,
+				session: manualSessionUids.has(key),
+			};
+			if (onDisk) {
+				editing.set(key, emptyDraft());
+				saved.set(key, emptyDraft());
 			} else {
-				editing.delete(selectedKey);
-				saved.delete(selectedKey);
-				manualSessionUids.delete(selectedKey);
+				editing.delete(key);
+				saved.delete(key);
+				manualSessionUids.delete(key);
 			}
+			current = null;
 			updateApplyButton();
 			navigate("apps");
 			renderList();
+			revealManualUid(key);
+			notify(onDisk
+				? t("UID {0} 已标记为待删除，点击「应用到模块」后生效。", [uid])
+				: t("已删除 UID {0} 的草稿。", [uid]), {
+				actionLabel: t("撤销"),
+				onAction: () => {
+					// Re-derive the draft against the current disk state, which
+					// may have changed if Apply ran before Undo was pressed.
+					const restored = before.saved ?? before.editing;
+					if (restored) {
+						editing.set(key, copyDraft(restored));
+						if (equal(restored, fromDisk(key))) saved.delete(key);
+						else saved.set(key, copyDraft(restored));
+					} else {
+						editing.delete(key);
+						saved.delete(key);
+					}
+					if (before.session || (restored && !stored?.has(key))) manualSessionUids.add(key);
+					updateApplyButton();
+					renderList();
+					if (by("appsPanel")?.classList.contains("active")) revealManualUid(key);
+					notify(t("已恢复 UID {0}。", [uid]));
+				},
+			});
 		});
 
 		batchPathInput?.addEventListener("input", () => {
