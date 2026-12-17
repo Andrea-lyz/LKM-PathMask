@@ -1127,6 +1127,20 @@ test("manual blacklist UID rules can be added, applied with deduplicated receipt
 		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "manual UID row rendered");
 		assertEqual(page.$("#manualUidCount").textContent, "1", "manual UID badge count updated");
 
+		// Removing a session-only UID leaves no row to focus; focus must not
+		// land on the UID text input (that pops up the soft keyboard on phones).
+		page.$("#manualUidInput").value = "99910235";
+		page.$("#manualUidForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		assertEqual(page.$("#detailAppName").textContent, "UID 99910235", "second UID opens its editor");
+		page.$("#removeManualUidBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").contains(page.window.document.activeElement), "session-only removal confirmation opens");
+		page.$$("#confirmModalActions button").find(b => b.textContent === "删除").click();
+		await waitFor(page, () => page.$("#appsPanel").classList.contains("active"), "back on the list after discarding");
+		assert(page.$("#toast").textContent.includes("已删除 UID 99910235 的草稿"), "discard toast shown");
+		assertEqual(page.$$("#manualUidList .directoryRow").length, 1, "discarded UID leaves the list");
+		assert(page.window.document.activeElement !== page.$("#manualUidInput"), "focus avoids the UID input");
+		assertEqual(page.window.document.activeElement, page.$("#blacklistUidPanel summary"), "focus lands on the section summary");
+
 		// Apply to module (accepts deduplicated receipt count <= encoded pathCount).
 		page.$("#applyProfilesBtn").click();
 		page.$("#applyProfilesBtn").click();

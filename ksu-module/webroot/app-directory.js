@@ -981,7 +981,9 @@
 			const panel = by("blacklistUidPanel");
 			if (panel) panel.open = true;
 			const rowButton = [...(manualUidList?.querySelectorAll("button") || [])].find(button => button.dataset.directoryKey === key);
-			const target = rowButton || manualUidInput;
+			// Without a row (a discarded session-only UID), focus the section
+			// summary: focusing the UID text input pops up the soft keyboard.
+			const target = rowButton || panel?.querySelector("summary");
 			target?.focus({ preventScroll: true });
 			(rowButton || panel)?.scrollIntoView?.({ block: "center" });
 		}
