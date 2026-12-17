@@ -37,7 +37,7 @@
 		&& a.paths.length === b.paths.length && a.paths.every((path, i) => path === b.paths[i]);
 	const isEmptyDraft = draft => !draft.enabled && !draft.filterDirectory && !draft.paths.length;
 
-	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles, probePaths, confirmDialog, onDraftChange }) {
+	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles, probePaths, readUidOwners, confirmDialog, onDraftChange }) {
 		const by = id => document.getElementById(id);
 		const codec = window.PathMaskProfileDrafts;
 		if (!codec?.decodeRules || !by("directoryList") || !by("applyProfilesBtn")) return null;
@@ -249,6 +249,76 @@
 			return true;
 		}
 
+		// service.sh refuses an `app` rule whose UID is shared (sharedUserId,
+		// e.g. com.google.android.gms + gsf): hiding by UID would cover every
+		// sharer, so it only accepts an explicit `uid` rule. Detect that before
+		// the whole batch gets rejected and offer to move the rule over.
+		async function resolveSharedUidsBeforeApply(changes) {
+			if (typeof readUidOwners !== "function" || typeof confirmDialog !== "function") return true;
+			const merged = new Map();
+			for (const [key, rule] of stored) merged.set(key, rule);
+			for (const [key, rule] of changes) merged.set(key, rule);
+			const users = new Set();
+			for (const [key, rule] of merged) {
+				const match = /^(0|[1-9][0-9]*):/.exec(key);
+				if (match && rule.enabled && rule.paths.length) users.add(Number(match[1]));
+			}
+			if (!users.size) return true;
+			let owners;
+			try {
+				owners = await readUidOwners([...users]);
+			} catch (_) {
+				// The backend check still refuses shared UIDs with a readable error.
+				return true;
+			}
+			const conflicts = codec.sharedUidConflicts(merged, owners);
+			if (!conflicts.length) return true;
+			const items = conflicts.map(item => ({
+				level: "warn",
+				title: item.userId ? t("{0}（用户 {1}）", [item.packageName, item.userId]) : item.packageName,
+				body: t("UID {0} · 同时属于：{1}", [item.uid, item.others.join(", ")]),
+			}));
+			const choice = await confirmDialog({
+				title: t("应用与其他应用共用 UID"),
+				message: t("以下应用通过 sharedUserId 与其他应用共用同一个 UID。内核按 UID 生效，无法只对其中一个应用隐藏，按应用规则应用会被整批拒绝。可以把规则转换为手动黑名单 UID 规则，它会同时作用于共用该 UID 的所有应用："),
+				items,
+				actions: [
+					{ id: "convert", label: t("转换为 UID 规则并应用"), cls: "primary" },
+					{ id: "cancel", label: t("取消"), cls: "textButton" },
+				],
+			});
+			if (choice !== "convert") return false;
+		
+			const next = new Map(changes);
+			for (const item of conflicts) {
+				const appRule = merged.get(item.key);
+				const uidKey = codec.uidKey(item.uid);
+				const target = copyDraft(next.get(uidKey) ?? lastSaved(uidKey));
+				target.enabled = true;
+				target.filterDirectory = target.filterDirectory || appRule.filterDirectory;
+				for (const path of appRule.paths) if (!target.paths.includes(path)) target.paths.push(path);
+				if (target.paths.length > codec.maxPaths)
+					throw new Error(t("UID {0} 合并后的路径超过 {1} 条上限，未转换。", [item.uid, codec.maxPaths]));
+				next.set(uidKey, target);
+				next.set(item.key, emptyDraft());
+			}
+			for (const [key, rule] of next) {
+				if (changes.has(key) && equal(changes.get(key), rule)) continue;
+				if (codec.isUidKey(key)) manualSessionUids.add(key);
+				editing.set(key, copyDraft(rule));
+				if (equal(rule, fromDisk(key))) {
+					saved.delete(key);
+					changes.delete(key);
+				} else {
+					saved.set(key, copyDraft(rule));
+					changes.set(key, copyDraft(rule));
+				}
+			}
+			renderList();
+			if (current) paintDetail();
+			return true;
+		}
+		
 		async function applySavedDrafts() {
 			if (applyButton.disabled || typeof applyProfiles !== "function") return;
 			const changes = new Map([...saved].filter(([key]) => !key.startsWith("?:")));
@@ -262,9 +332,16 @@
 			updateApplyButton();
 			applyState.textContent = t("正在校验并应用逐应用规则...");
 			try {
-				const proceed = await resolveMissingPathsBeforeApply(changes);
+				const proceed = await resolveSharedUidsBeforeApply(changes)
+					&& await resolveMissingPathsBeforeApply(changes);
 				if (!proceed) {
 					applyState.textContent = t("已取消应用，草稿仍保留。");
+					renderList();
+					if (current) paintDetail();
+					return;
+				}
+				if (!changes.size) {
+					applyState.textContent = t("没有需要应用的更改。");
 					renderList();
 					if (current) paintDetail();
 					return;
@@ -544,7 +621,12 @@
 			} else {
 				appName.textContent = current.label || current.pkg;
 				by("detailAppPackage").textContent = current.pkg;
-				by("detailAppUid").textContent = uidText(current) + (current.system ? " · " + t("系统应用") : "");
+				// Best-effort hint from the loaded list; Apply re-checks every user.
+				const sharers = current.uid
+					? entries.filter(app => app.pkg !== current.pkg && String(app.uid) === String(current.uid))
+					: [];
+				by("detailAppUid").textContent = uidText(current) + (current.system ? " · " + t("系统应用") : "")
+					+ (sharers.length ? " · " + t("与 {0} 共用此 UID，应用时会提示转换为 UID 规则", [sharers.map(app => app.pkg).join(", ")]) : "");
 			}
 			enable.checked = draft().enabled;
 			filter.checked = draft().filterDirectory;

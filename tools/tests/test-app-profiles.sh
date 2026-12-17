@@ -68,6 +68,72 @@ app 0 com.example.$pname 1 0
 path /data/local/tmp/fixture
 CONF
 done
+# Each ownership failure names its cause so the WebUI can explain it.
+expect_error() {
+	EXPECTED="$1"
+	if compile; then
+		printf 'FAIL: accepted config expecting: %s\n' "$EXPECTED" >&2
+		exit 1
+	fi
+	if [ "$APP_PROFILE_ERROR" != "$EXPECTED" ]; then
+		printf 'FAIL: expected "%s", got "%s"\n' "$EXPECTED" "$APP_PROFILE_ERROR" >&2
+		exit 1
+	fi
+	printf '  ok error: %s\n' "$EXPECTED"
+}
+expect_error 'package com.example.note is not installed for user 0' <<'CONF'
+app 0 com.example.note 1 0
+path /data/local/tmp/fixture
+CONF
+expect_error 'com.example.shared shares UID 10147 with com.example.also_shared; use a UID rule (uid 10147) instead' <<'CONF'
+app 0 com.example.shared 1 0
+path /data/local/tmp/fixture
+CONF
+expect_error 'UID 99123 of com.example.unowned is not an ordinary app UID for user 0' <<'CONF'
+app 0 com.example.unowned 1 0
+path /data/local/tmp/fixture
+CONF
+expect_error 'UID 1010123 of com.example.wronguser is not an ordinary app UID for user 0' <<'CONF'
+app 0 com.example.wronguser 1 0
+path /data/local/tmp/fixture
+CONF
+expect_error 'cannot query package manager for user 7' <<'CONF'
+app 7 com.example.notes 1 0
+path /data/local/tmp/fixture
+CONF
+# A disabled shared-UID app line is never resolved, so it stays accepted.
+compile <<'CONF'
+app 0 com.example.shared 0 0
+path /data/local/tmp/fixture
+CONF
+
+# pm_resolve_profile_uid exit statuses against fixed inventories.
+RESOLVE_INV="$WORK/resolve-inventory"
+printf '%s\n' 'package:com.google.android.gms uid:10123' \
+	'package:com.google.android.gsf uid:10123' \
+	'package:com.example.unique uid:10200' \
+	'package:com.example.system uid:1000' \
+	'package:com.example.dup uid:10300' \
+	'package:com.example.dup uid:10301' > "$RESOLVE_INV"
+resolve_case() {
+	RC=0
+	OUT=$(pm_resolve_profile_uid "$1" "$2" "$3") || RC=$?
+	if [ "$RC" != "$4" ] || [ "$OUT" != "$5" ]; then
+		printf 'FAIL: resolve %s %s: rc=%s out="%s" (want %s "%s")\n' "$1" "$2" "$RC" "$OUT" "$4" "$5" >&2
+		exit 1
+	fi
+}
+resolve_case 0 com.example.unique "$RESOLVE_INV" 0 10200
+resolve_case 0 com.example.absent "$RESOLVE_INV" 3 ''
+resolve_case 0 com.google.android.gms "$RESOLVE_INV" 4 '10123 com.google.android.gsf'
+resolve_case 0 com.google.android.gsf "$RESOLVE_INV" 4 '10123 com.google.android.gms'
+resolve_case 0 com.example.system "$RESOLVE_INV" 5 1000
+resolve_case 10 com.example.unique "$RESOLVE_INV" 5 10200
+resolve_case 0 com.example.dup "$RESOLVE_INV" 6 ''
+: > "$WORK/empty-inventory"
+resolve_case 0 com.example.unique "$WORK/empty-inventory" 3 ''
+printf '  ok resolver distinguishes unique, missing, shared, out-of-range, duplicate and empty inventories\n'
+
 reject 'standalone path' <<'CONF'
 path /data/local/tmp/fixture
 CONF
@@ -519,7 +585,9 @@ grep -Fxq 'PATHMASK_MIGRATION app-new 10 com.example.work 3' "$CONF/v2_migration
 grep -Fxq 'PATHMASK_MIGRATION uid-app 10146 com.example.reader' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION uid-rule 10147' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.absent' "$CONF/v2_migration_report"
-grep -Fxq 'PATHMASK_MIGRATION skip-package com.example.shared' "$CONF/v2_migration_report"
+grep -Fxq 'PATHMASK_MIGRATION shared-uid com.example.shared 10147' "$CONF/v2_migration_report"
+if grep -Fq 'skip-package com.example.shared' "$CONF/v2_migration_report"; then exit 1; fi
+[ "$(grep -c '^uid 10147 ' "$CONF/app_profiles.conf")" = 1 ]
 grep -Fxq 'PATHMASK_MIGRATION skip-uid 99999' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION path dir:/dev/???/scene_mode_category' "$CONF/v2_migration_report"
 grep -Fxq 'PATHMASK_MIGRATION skip-invalid dir:/???' "$CONF/v2_migration_report"
@@ -591,6 +659,29 @@ grep -Fxq 'app 0 com.example.app090 0 1' "$CAP_WORK/candidate"
 [ "$(grep -c '^PATHMASK_MIGRATION app-capped ' "$CAP_WORK/report")" -eq 5 ]
 grep -Fxq 'PATHMASK_MIGRATION active 255' "$CAP_WORK/report"
 printf '  ok legacy migration caps active paths at 256 and keeps overflow apps disabled\n'
+
+# Legacy blacklisted sharedUserId packages become one deduplicated UID rule.
+SHARE_WORK=$(mktemp -d "$WORK/share.XXXXXX")
+: > "$SHARE_WORK/p1"
+printf '%s\n' "$SHARE_WORK/p1" > "$SHARE_WORK/targets"
+printf '%s\n' com.google.android.gms com.google.android.gsf com.example.solo > "$SHARE_WORK/pkgs"
+: > "$SHARE_WORK/empty"
+printf '0\n' > "$SHARE_WORK/hide"
+pm_inventory_for_user() {
+	[ "$1" = 0 ] || return 1
+	printf '%s\n' 'package:com.google.android.gms uid:10123' \
+		'package:com.google.android.gsf uid:10123' 'package:com.example.solo uid:10200'
+}
+pm_migrate_legacy_deny "$SHARE_WORK/missing" "$SHARE_WORK/targets" "$SHARE_WORK/pkgs" \
+	"$SHARE_WORK/empty" "$SHARE_WORK/hide" "$SHARE_WORK" > "$SHARE_WORK/report"
+[ "$(grep -c '^uid 10123 1 0$' "$SHARE_WORK/candidate")" = 1 ]
+grep -Fxq 'app 0 com.example.solo 1 0' "$SHARE_WORK/candidate"
+if grep -q 'com.google' "$SHARE_WORK/candidate"; then exit 1; fi
+grep -Fxq 'PATHMASK_MIGRATION shared-uid com.google.android.gms 10123' "$SHARE_WORK/report"
+grep -Fxq 'PATHMASK_MIGRATION shared-uid com.google.android.gsf 10123' "$SHARE_WORK/report"
+grep -Fxq 'PATHMASK_MIGRATION app-new uid 10123 1' "$SHARE_WORK/report"
+pm_parse_app_profiles "$SHARE_WORK/candidate" > /dev/null
+printf '  ok legacy sharedUserId packages migrate to one UID rule\n'
 
 # Manual blacklist UID rules: ordinary app UIDs (user 0 & multi-user/dual-app),
 # rejection of non-ordinary UIDs, and (uid, path) deduplication across app + uid rules.
