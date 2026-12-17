@@ -138,8 +138,46 @@
 		return byteLength(text) <= maxConfigBytes ? { text, pathCount } : null;
 	}
 
+	// `cmd package list packages --user N -U` output -> Map(uid -> [package]).
+	// Same record filter as pm_resolve_profile_uid in app-profiles.sh.
+	function parseUidOwners(text) {
+		const owners = new Map();
+		for (const line of String(text || "").split(/\r?\n/)) {
+			const match = /^package:([A-Za-z0-9_.]+) uid:([0-9]+)$/.exec(line.trim());
+			if (!match) continue;
+			const uid = Number(match[2]);
+			if (!Number.isSafeInteger(uid)) continue;
+			const list = owners.get(uid) || [];
+			if (!list.includes(match[1])) list.push(match[1]);
+			owners.set(uid, list);
+		}
+		return owners;
+	}
+
+	// Enabled app profiles with paths whose package shares its ordinary app
+	// UID (sharedUserId) with other packages. service.sh refuses these, so
+	// they have to become `uid` rules. ownersByUser: Map(user -> parseUidOwners()).
+	function sharedUidConflicts(profiles, ownersByUser) {
+		const out = [];
+		if (!(profiles instanceof Map) || !(ownersByUser instanceof Map)) return out;
+		for (const [key, rule] of profiles) {
+			if (!rule?.enabled || !rule.paths?.length) continue;
+			const match = /^(0|[1-9][0-9]*):(.+)$/.exec(key);
+			if (!match) continue;
+			const userId = Number(match[1]);
+			const owners = ownersByUser.get(userId);
+			if (!owners) continue;
+			const hits = [...owners].filter(([, pkgs]) => pkgs.includes(match[2]));
+			if (hits.length !== 1) continue;
+			const [uid, pkgs] = hits[0];
+			if (pkgs.length < 2 || validAppUid(uid) === null || Math.floor(uid / 100000) !== userId) continue;
+			out.push({ key, userId, packageName: match[2], uid, others: pkgs.filter(pkg => pkg !== match[2]) });
+		}
+		return out;
+	}
+
 	window.PathMaskProfileDrafts = Object.freeze({
 		validPath, stripPathPrefixes, isDynamicPath, validAppUid, appKey, uidKey, isUidKey, uidFromKey,
-		decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes,
+		decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes, parseUidOwners, sharedUidConflicts,
 	});
 })();

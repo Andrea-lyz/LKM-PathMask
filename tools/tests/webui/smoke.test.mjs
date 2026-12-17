@@ -2338,6 +2338,105 @@ test("failed per-app apply rolls back runtime rules and surfaces concise error",
 	}
 });
 
+test("shared-UID app drafts convert to a UID rule before apply", async () => {
+	const base = profileBridge({ initial: "uid 10125 0 0\npath /data/local/tmp/uid-existing\n" });
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: base.conf,
+			respond(command) {
+				if (command.includes("cmd package list packages --user 0 -U")) {
+					return { stdout: "package:luna.safe.luna uid:10125\npackage:com.example.sharer uid:10125\npackage:com.eltavine.duckdetector uid:10124\n" };
+				}
+				// UID profiles use the ranged receipt check (1..N), not an exact count.
+				if (command.includes("PATHMASK_APP_PROFILES_OK $request")) return { stdout: "PATHMASK_APP_PROFILES_OK 12345 2\n" };
+				return base.respond(command);
+			},
+		},
+	}));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$(".directoryRow").length >= 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		page.$("#draftPathInput").value = "/data/local/tmp/shared-path";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		page.$("#draftEnabled").click();
+		page.$("#draftDirectoryFilter").click();
+		page.$("#directoryBackBtn").click();
+
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "shared UID dialog opens");
+		assert(page.$("#confirmModalTitle").textContent.includes("共用 UID"), "dialog explains the shared UID");
+		assert(page.$("#confirmModalList").textContent.includes("com.example.sharer"), "dialog lists the other owner");
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes("取消")).click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("已取消应用"), "cancel keeps the app draft");
+		assert(!page.stub.calls.some(c => c.includes("PATHMASK_APP_PROFILES_OK $request")), "cancel writes nothing");
+
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#confirmModal").hidden === false, "shared UID dialog reopens");
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes("转换为 UID 规则")).click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("内核已确认 2"), "converted UID rule commits both paths");
+		const staged = page.stub.calls.filter(c => c.includes(">> '/data/adb/pathmask/.profile-write.mock00/candidate'")).join("\n");
+		assert(staged.includes("uid 10125 1 1"), "UID rule is enabled with the app's directory filter");
+		assert(staged.includes("path /data/local/tmp/uid-existing") && staged.includes("path /data/local/tmp/shared-path"),
+			"app paths merge into the existing UID rule");
+		assert(!staged.includes("app 0 luna.safe.luna"), "the shared-UID app rule is dropped");
+	} finally { await settle(page); page.close(); }
+});
+
+test("shared-UID apply failures are explained instead of shown raw", async () => {
+	const base = profileBridge();
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: base.conf,
+			respond(command) {
+				if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+					return { errno: 25, stderr: "app profiles: com.google.android.gms shares UID 10123 with com.google.android.gsf; use a UID rule (uid 10123) instead\n" };
+				}
+				return base.respond(command);
+			},
+		},
+	}));
+	try {
+		await saveNewProfile(page);
+		page.$("#applyProfilesBtn").click();
+		page.$("#applyProfilesBtn").click();
+		await waitFor(page, () => page.$("#profileApplyState").textContent.includes("应用失败"), "failure rendered");
+		const text = page.$("#profileApplyState").textContent;
+		assert(text.includes("com.google.android.gms 与 com.google.android.gsf 共用 UID 10123") && text.includes("手动黑名单 UID"),
+			`shared UID failure is readable, got: ${text}`);
+	} finally { await settle(page); page.close(); }
+});
+
+test("diagnostics report the package manager query and shared-UID app rules", async () => {
+	const root = "/data/adb/pathmask/";
+	const page = await bootReady(await bootPage({
+		stub: {
+			conf: {
+				[root + "rule_mode.conf"]: "deny",
+				[root + "app_profiles.conf"]: "app 0 com.google.android.gms 1 0\npath /data/local/tmp/gms\n",
+			},
+			respond(command) {
+				if (command.includes("@@pm cmd")) {
+					return { stdout: "@@pm cmd 0 0\npackage:com.google.android.gms uid:10123\npackage:com.google.android.gsf uid:10123\npackage:luna.safe.luna uid:10125\n" };
+				}
+			},
+		},
+	}));
+	try {
+		page.$("#dock-settings").click();
+		page.$('.tab[data-tab="diagnosis"]').click();
+		page.$("#runDiagnosticBtn").click();
+		await waitFor(page, () => !page.pm().busy && !!page.pm().lastSnapshot.facts, "diagnostic");
+		const report = page.$("#reportOutput").value;
+		assert(report.includes("包管理器查询") && report.includes("cmd package list packages --user 0 -U：成功，3 条 package: 记录"),
+			"report shows the package manager query result");
+		assert(report.includes("共享 UID 的应用规则") && report.includes("0:com.google.android.gms -> uid 10123（共用：com.google.android.gsf）"),
+			"report lists shared-UID app rules");
+	} finally { await settle(page); page.close(); }
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

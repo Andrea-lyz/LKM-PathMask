@@ -239,6 +239,33 @@ const EN_TEXT = {
 	"未迁移的应用：{0}": "Apps not migrated: {0}",
 	"未解析的 UID：{0}": "Unresolved UIDs: {0}",
 	"已停用保留的应用：{0}": "Apps saved disabled: {0}",
+	"{0} 个共享 UID 的应用已改为 UID 规则。": "{0} app(s) with a shared UID were migrated as UID rules.",
+	"改为 UID 规则的应用：{0}": "Apps migrated as UID rules: {0}",
+	// Shared-UID (sharedUserId) handling for per-app rules.
+	"应用与其他应用共用 UID": "Apps share a UID with other apps",
+	"以下应用通过 sharedUserId 与其他应用共用同一个 UID。内核按 UID 生效，无法只对其中一个应用隐藏，按应用规则应用会被整批拒绝。可以把规则转换为手动黑名单 UID 规则，它会同时作用于共用该 UID 的所有应用：":
+		"These apps share one UID with other apps through sharedUserId. The kernel works per UID, so it cannot hide paths from just one of them, and applying them as per-app rules rejects the whole batch. You can convert the rules into manual blacklist UID rules, which apply to every app sharing that UID:",
+	"转换为 UID 规则并应用": "Convert to UID rules and apply",
+	"{0}（用户 {1}）": "{0} (user {1})",
+	"UID {0} · 同时属于：{1}": "UID {0} · also owned by: {1}",
+	"UID {0} 合并后的路径超过 {1} 条上限，未转换。": "UID {0} would exceed the {1}-path limit after merging; nothing was converted.",
+	"没有需要应用的更改。": "There are no changes to apply.",
+	"与 {0} 共用此 UID，应用时会提示转换为 UID 规则": "shares this UID with {0}; Apply will offer a UID rule instead",
+	"{0} 与 {1} 共用 UID {2}，无法按应用单独隐藏。请改用手动黑名单 UID 规则（UID {2}）。":
+		"{0} shares UID {2} with {1}, so it cannot be hidden per app. Use a manual blacklist UID rule (UID {2}) instead.",
+	"应用 {0} 未在用户 {1} 中安装，无法解析其 UID。": "{0} is not installed for user {1}, so its UID cannot be resolved.",
+	"{0} 的 UID {1} 不是用户 {2} 的普通应用 UID（尾号须在 10000–19999）。":
+		"UID {1} of {0} is not an ordinary app UID of user {2} (app ID must be 10000–19999).",
+	"无法查询用户 {0} 的已安装应用（cmd package / pm 调用失败或没有返回应用）。请稍后重试，或在诊断页查看「包管理器查询」。":
+		"Could not list the installed apps of user {0} (cmd package / pm failed or returned no apps). Retry later, or check \"Package manager query\" on the Diagnostics page.",
+	"无法确认 {0} 的 UID 归属。": "Could not verify the UID owner of {0}.",
+	"包管理器查询": "Package manager query",
+	"{0}：成功，{1} 条 package: 记录": "{0}: OK, {1} package: line(s)",
+	"{0}：失败（退出码 {1}，{2} 条 package: 记录）{3}": "{0}: failed (exit code {1}, {2} package: line(s)){3}",
+	"共享 UID 的应用规则": "Shared-UID app rules",
+	"{0} 条已启用的 app 规则的 UID 被多个应用共用，应用/开机时会被拒绝；请改用手动黑名单 UID 规则：":
+		"{0} enabled app rule(s) use a UID shared by several apps and will be rejected on apply/boot; use manual blacklist UID rules instead:",
+	"  {0} -> uid {1}（共用：{2}）": "  {0} -> uid {1} (shared with: {2})",
 	"升级迁移失败": "Upgrade migration failed",
 	"service.sh 未能自动迁移旧版规则，请重启或点击「应用所选模式」重试。{0}": "service.sh could not auto-migrate legacy rules. Reboot or tap \"Apply selected mode\" to retry.{0}",
 	"请先在主页应用所选模式。": "Apply the selected mode on Home first.",
@@ -2264,6 +2291,20 @@ async function readInstalledApps(showSystem) {
 	return loadAppsFromShell(showSystem);
 }
 
+// Map(user -> Map(uid -> [package])) for the shared-UID check. Same query and
+// fd caveat as pm_inventory_for_user: stdin from /dev/null, stdout via pipe.
+async function readUidOwners(users) {
+	const codec = window.PathMaskProfileDrafts;
+	const result = new Map();
+	await Promise.all([...new Set(users)].map(async (user) => {
+		if (!Number.isSafeInteger(user) || user < 0) return;
+		const output = await execShell(`(cmd package list packages --user ${user} -U 2>/dev/null < /dev/null || pm list packages --user ${user} -U 2>/dev/null < /dev/null)`);
+		const owners = codec.parseUidOwners(output);
+		if (owners.size) result.set(user, owners);
+	}));
+	return result;
+}
+
 async function loadApps() {
 	statusText.textContent = t("正在加载应用...");
 	apps = await readInstalledApps($("#showSystemInput").checked);
@@ -3114,6 +3155,24 @@ done
 true
 ` : "true";
 
+	// Package manager health, queried exactly like pm_inventory_for_user
+	// (stdin from /dev/null, stdout through a pipe) for user 0 and every user
+	// with an app rule. stderr is merged so a failure shows its reason.
+	const pmUsers = new Set([0]);
+	for (const key of snapshot.appProfilesParsed?.keys?.() || []) {
+		const m = /^(0|[1-9][0-9]*):/.exec(key);
+		if (m && Number(m[1]) <= 21474) pmUsers.add(Number(m[1]));
+	}
+	const pmQueryScript = `for u in ${[...pmUsers].join(" ")}; do
+  out=$(cmd package list packages --user "$u" -U 2>&1 < /dev/null); rc=$?
+  printf '@@pm cmd %s %s\n' "$u" "$rc"; printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q '^package:'; then
+    out=$(pm list packages --user "$u" -U 2>&1 < /dev/null); rc=$?
+    printf '@@pm pm %s %s\n' "$u" "$rc"; printf '%s\n' "$out"
+  fi
+done
+true`;
+
 	const [
 		unameRes,
 		taintRes,
@@ -3125,6 +3184,7 @@ true
 		modulesRes,
 		dmesgRes,
 		denyResolveRes,
+		pmQueryRes,
 	] = await Promise.all([
 		probeExec(`uname -r 2>&1`),
 		probeExec(`cat /proc/sys/kernel/tainted 2>&1`),
@@ -3136,7 +3196,30 @@ true
 		probeExec(`cat /proc/modules 2>&1`),
 		probeExec(`dmesg 2>&1 | grep -Ei 'pathmask|procguard|clockguard|nohello|kallrecon|module_layout|disagrees|unknown symbol|invalid module|exec format' | tail -n 80`),
 		probeExec(denyResolveScript),
+		probeExec(pmQueryScript),
 	]);
+
+	const pmQueries = [];
+	for (const raw of (pmQueryRes?.stdout || "").split(/\r?\n/)) {
+		const head = /^@@pm (cmd|pm) (\d+) (\d+)$/.exec(raw.trim());
+		if (head) {
+			pmQueries.push({ tool: head[1], user: Number(head[2]), rc: Number(head[3]), text: "" });
+		} else if (pmQueries.length) {
+			pmQueries[pmQueries.length - 1].text += raw + "\n";
+		}
+	}
+	const pmOwners = new Map();
+	const codec = window.PathMaskProfileDrafts;
+	for (const query of pmQueries) {
+		const lines = query.text.split("\n").map(l => l.trim()).filter(Boolean);
+		query.packageLines = lines.filter(l => l.startsWith("package:")).length;
+		query.errorText = lines.filter(l => !l.startsWith("package:")).slice(0, 2).join(" | ");
+		query.ok = query.rc === 0 && query.packageLines > 0;
+		if (query.ok && codec && !pmOwners.has(query.user)) pmOwners.set(query.user, codec.parseUidOwners(query.text));
+		delete query.text;
+	}
+	const sharedUidProfiles = codec && snapshot.appProfilesParsed
+		? codec.sharedUidConflicts(snapshot.appProfilesParsed, pmOwners) : [];
 
 	const allModules = ok(modulesRes);
 	const ourModule = allModules.split(/\r?\n/).find((l) => l.startsWith("pathmask "));
@@ -3327,6 +3410,10 @@ true
 		orphanDenyUids: trueOrphans,
 		directDenyUids: [...directDenyUids],
 		allowSystemUids: confAllowSystemUids,
+		pmQueryError: pmQueryRes?.ok ? null
+			: { rc: pmQueryRes?.errno ?? 1, text: (pmQueryRes?.stderr || pmQueryRes?.error || "").trim() },
+		pmQueries,
+		sharedUidProfiles,
 	};
 }
 
@@ -3840,6 +3927,40 @@ function buildKeyFacts(facts) {
 				FACT_WARN,
 				t("conf 已修改但内核仍在用旧值（点「保存并热重载」）"),
 			));
+		}
+	}
+
+	// Package manager query as service.sh runs it. A failure here is what
+	// turns every app rule into "cannot query package manager".
+	for (const query of facts.pmQueries || []) {
+		const command = `${query.tool === "cmd" ? "cmd package" : "pm"} list packages --user ${query.user} -U`;
+		const fallbackOk = query.tool === "cmd" && (facts.pmQueries || [])
+			.some(q => q.tool === "pm" && q.user === query.user && q.ok);
+		lines.push(fmtFactRow(
+			t("包管理器查询"),
+			query.ok ? FACT_OK : fallbackOk ? FACT_WARN : FACT_BAD,
+			query.ok
+				? t("{0}：成功，{1} 条 package: 记录", [command, query.packageLines])
+				: t("{0}：失败（退出码 {1}，{2} 条 package: 记录）{3}", [command, query.rc, query.packageLines,
+					query.errorText ? `: ${query.errorText}` : ""]),
+		));
+	}
+	if (facts.pmQueryError) {
+		lines.push(fmtFactRow(t("包管理器查询"), FACT_BAD,
+			t("{0}：失败（退出码 {1}，{2} 条 package: 记录）{3}", ["cmd package list packages --user 0 -U",
+				facts.pmQueryError.rc, 0, facts.pmQueryError.text ? `: ${facts.pmQueryError.text}` : ""])));
+	}
+	if (facts.sharedUidProfiles && facts.sharedUidProfiles.length > 0) {
+		lines.push(fmtFactRow(
+			t("共享 UID 的应用规则"),
+			FACT_WARN,
+			t("{0} 条已启用的 app 规则的 UID 被多个应用共用，应用/开机时会被拒绝；请改用手动黑名单 UID 规则：", [facts.sharedUidProfiles.length]),
+		));
+		for (const item of facts.sharedUidProfiles.slice(0, 8)) {
+			lines.push(t("  {0} -> uid {1}（共用：{2}）", [item.key, item.uid, item.others.join(", ")]));
+		}
+		if (facts.sharedUidProfiles.length > 8) {
+			lines.push(t(`  …+{0} 个未列出`, [facts.sharedUidProfiles.length - 8]));
 		}
 	}
 
@@ -4911,7 +5032,7 @@ async function validateConfig(options = {}) {
 	const warnings = [];
 	if (stored && savedRuleMode() === "deny") {
 		const result = await probeExec(`sh ${shellQuote(files.service)} --check-app-profiles ${shellQuote(files.appProfiles)}`);
-		if (!result.ok) errors.push((result.stderr || result.error || t("配置校验未通过")).trim());
+		if (!result.ok) errors.push(localizeAppProfileError((result.stderr || result.error || t("配置校验未通过")).trim()));
 		return showValidation(errors, warnings, throwOnError);
 	}
 	const scope = stored ? configuredRuleScope() : ruleEditorScope();
@@ -5321,12 +5442,18 @@ function migrationSummary(output) {
 	const missingPaths = pick("skip-missing");
 	const skippedPackages = pick("skip-package");
 	const skippedUids = pick("skip-uid");
+	// "shared-uid <pkg> <uid>": a sharedUserId package became a UID rule.
+	const sharedUidApps = pick("shared-uid").map((row) => {
+		const [pkg, uid] = row.split(" ");
+		return uid ? `${pkg} → UID ${uid}` : row;
+	});
 	const parts = [];
 	const appCount = newApps.length + mergedApps.length + disabledApps.length;
 	if (appCount) parts.push(t("已将旧版黑名单的 {0} 条共享路径迁移到 {1} 个应用。", [migratedPaths.length, appCount]));
 	else if (pick("app-nopath").length) parts.push(t("旧版黑名单没有可迁移的路径，未创建应用配置。"));
 	if (disabledApps.length) parts.push(t("{0} 个已停用的应用配置保持停用。", [disabledApps.length]));
 	if (cappedApps.length) parts.push(t("{0} 个应用因超过 256 条路径上限已停用保留，可在配置页调整。", [cappedApps.length]));
+	if (sharedUidApps.length) parts.push(t("{0} 个共享 UID 的应用已改为 UID 规则。", [sharedUidApps.length]));
 	const skipped = [];
 	if (skippedPaths.length) skipped.push(t("{0} 条动态或无效路径", [skippedPaths.length]));
 	if (missingPaths.length) skipped.push(t("{0} 条当前不存在的路径", [missingPaths.length]));
@@ -5340,6 +5467,7 @@ function migrationSummary(output) {
 		return parts[0] === "uid" && parts[1] ? "UID " + parts[1] : (parts[1] || row);
 	};
 	if (cappedApps.length) details.push(t("已停用保留的应用：{0}", [list(cappedApps.map(appNameOf))]));
+	if (sharedUidApps.length) details.push(t("改为 UID 规则的应用：{0}", [list(sharedUidApps)]));
 	if (skippedPaths.length) details.push(t("未迁移的路径：{0}", [list(skippedPaths)]));
 	if (missingPaths.length) details.push(t("不存在的路径：{0}", [list(missingPaths)]));
 	if (skippedPackages.length) details.push(t("未迁移的应用：{0}", [list(skippedPackages)]));
@@ -6376,6 +6504,25 @@ profile_snapshot() {
 }`;
 }
 
+// Turn the English "app profiles: ..." lines of service.sh (APP_PROFILE_ERROR
+// from app-profiles.sh) into readable text. Unknown lines pass through.
+function localizeAppProfileError(text) {
+	return String(text || "").split(/\r?\n/).map((line) => {
+		const body = line.trim().replace(/^app profiles:\s*/, "");
+		let m = /^(\S+) shares UID (\d+) with (.+); use a UID rule \(uid \d+\) instead$/.exec(body);
+		if (m) return t("{0} 与 {1} 共用 UID {2}，无法按应用单独隐藏。请改用手动黑名单 UID 规则（UID {2}）。", [m[1], m[3], m[2]]);
+		m = /^package (\S+) is not installed for user (\d+)$/.exec(body);
+		if (m) return t("应用 {0} 未在用户 {1} 中安装，无法解析其 UID。", [m[1], m[2]]);
+		m = /^UID (\d+) of (\S+) is not an ordinary app UID for user (\d+)$/.exec(body);
+		if (m) return t("{0} 的 UID {1} 不是用户 {2} 的普通应用 UID（尾号须在 10000–19999）。", [m[2], m[1], m[3]]);
+		m = /^cannot query package manager for user (\d+)$/.exec(body);
+		if (m) return t("无法查询用户 {0} 的已安装应用（cmd package / pm 调用失败或没有返回应用）。请稍后重试，或在诊断页查看「包管理器查询」。", [m[1]]);
+		m = /^cannot verify UID ownership for (\S+)$/.exec(body);
+		if (m) return t("无法确认 {0} 的 UID 归属。", [m[1]]);
+		return line;
+	}).join("\n");
+}
+
 async function readAppProfileConfig() {
 	const output = await execShell(`${appProfileSnapshotShell()}
 profile_snapshot || exit 22
@@ -6404,7 +6551,9 @@ async function applyAppProfileChanges(changes, baseline) {
 		for (const [key, value] of changes) {
 			if (JSON.stringify(profiles.get(key)) !== JSON.stringify(baseline.get(key)))
 				throw new Error(t("同一应用的配置已被修改。请记下未应用的更改，重新打开 WebUI 后再编辑。"));
-			if (codec.isUidKey(key) && !value.enabled && !value.filterDirectory && !value.paths.length)
+			// An empty draft carries no rule; drop it (a converted shared-UID
+			// app leaves one behind) instead of writing a placeholder line.
+			if (!value.enabled && !value.filterDirectory && !value.paths.length)
 				profiles.delete(key);
 			else
 				profiles.set(key, value);
@@ -6476,7 +6625,11 @@ ${ackShell}
 profile_snapshot && [ "$fingerprint" = "$expected" ] || exit 24
 mv "$candidate" "$cfg" || exit 28
 printf '%s\n' "$output"
-)`);
+)`).catch((error) => {
+				const localized = new Error(localizeAppProfileError(error?.message || String(error)));
+				localized.errno = error?.errno;
+				throw localized;
+			});
 			const ackMatch = /^PATHMASK_APP_PROFILES_OK [0-9]+ ([0-9]+)$/m.exec(output);
 			const committed = ackMatch ? Number(ackMatch[1]) : -1;
 			const ackOk = hasDynamicPaths
@@ -6504,6 +6657,7 @@ appDirectory = window.PathMaskAppDirectory?.mount({
 	applyProfiles: applyAppProfileChanges,
 	canApplyProfiles: () => savedRuleMode() === "deny" && currentScope() === "deny",
 	probePaths: probePathStatusMap,
+	readUidOwners,
 	confirmDialog: openConfirmDialog,
 	onDraftChange: () => syncActionControls(),
 });
