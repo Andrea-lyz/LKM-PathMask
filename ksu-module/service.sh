@@ -434,7 +434,7 @@ init_persistent_config() {
 	seed_config_file "$PROC_GUARD_CONFIG" "$MOD_PROC_GUARD_CONFIG" "0"
 	seed_config_file "$CLOCK_GUARD_CONFIG" "$MOD_CLOCK_GUARD_CONFIG" "0"
 	seed_config_file "$CLOCK_GUARD_ACTION_MODE_CONFIG" "$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG" "freeze"
-	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "eperm"
+	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "einval"
 	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
 	# Don't change the config's existence while an explicit apply is staging
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
@@ -1452,8 +1452,8 @@ clockguard_action_mode() {
 clockguard_deny_mode() {
 	_cg_mode="$(head -n 1 "$CLOCK_GUARD_DENY_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
 	case "$_cg_mode" in
-		einval) printf 'einval\n' ;;
-		*) printf 'eperm\n' ;;
+		eperm) printf 'eperm\n' ;;
+		*) printf 'einval\n' ;;
 	esac
 }
 
