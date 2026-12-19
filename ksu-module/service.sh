@@ -37,6 +37,7 @@ MOD_CLOCK_GUARD_CONFIG="$MODDIR/clockguard.conf"
 MOD_CLOCK_GUARD_ACTION_MODE_CONFIG="$MODDIR/clockguard_action_mode.conf"
 MOD_CLOCK_GUARD_DENY_MODE_CONFIG="$MODDIR/clockguard_deny_mode.conf"
 MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG="$MODDIR/clockguard_target_comms.conf"
+MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG="$MODDIR/clockguard_hide_sysfs.conf"
 MOD_APP_PROFILES_CONFIG="$MODDIR/app_profiles.conf"
 
 CONFIG_PATH="$PERSIST_DIR/target_path.conf"
@@ -62,6 +63,10 @@ CLOCK_GUARD_CONFIG="$PERSIST_DIR/clockguard.conf"
 CLOCK_GUARD_ACTION_MODE_CONFIG="$PERSIST_DIR/clockguard_action_mode.conf"
 CLOCK_GUARD_DENY_MODE_CONFIG="$PERSIST_DIR/clockguard_deny_mode.conf"
 CLOCK_GUARD_TARGET_COMMS_CONFIG="$PERSIST_DIR/clockguard_target_comms.conf"
+CLOCK_GUARD_HIDE_SYSFS_CONFIG="$PERSIST_DIR/clockguard_hide_sysfs.conf"
+CLOCK_GUARD_HIDE_PATH="/sys/module/clockguard"
+CLOCKGUARD_HIDE_ACTIVE=0
+CLOCKGUARD_HIDE_DEGRADED=0
 APP_PROFILES_CONFIG="$PERSIST_DIR/app_profiles.conf"
 RULE_MODE_CONFIG="$PERSIST_DIR/rule_mode.conf"
 MIGRATION_REPORT_PATH="$PERSIST_DIR/v2_migration_report"
@@ -93,7 +98,7 @@ SCENE_WATCH_STARTED=0
 # A background reload may outlive the UI request that started its watcher.
 if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" = "1" ]; then
 	unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE PATHMASK_TARGET_PATHS_STAGE
-	unset PATHMASK_REQUIRE_RELOAD_RECEIPT PATHMASK_RESET_FAIL_GUARD PATHMASK_IGNORE_FAIL_GUARD
+	unset PATHMASK_REQUIRE_RELOAD_RECEIPT PATHMASK_RESET_FAIL_GUARD PATHMASK_IGNORE_FAIL_GUARD PATHMASK_CLOCKGUARD_SYNC
 fi
 RULE_MODE_REQUEST=${PATHMASK_RULE_MODE_REQUEST:-}
 REQUIRE_RELOAD_RECEIPT=${PATHMASK_REQUIRE_RELOAD_RECEIPT:-0}
@@ -370,6 +375,7 @@ init_persistent_config() {
 		CLOCK_GUARD_ACTION_MODE_CONFIG="$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG"
 		CLOCK_GUARD_DENY_MODE_CONFIG="$MOD_CLOCK_GUARD_DENY_MODE_CONFIG"
 		CLOCK_GUARD_TARGET_COMMS_CONFIG="$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG"
+		CLOCK_GUARD_HIDE_SYSFS_CONFIG="$MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG"
 		APP_PROFILES_CONFIG="$MOD_APP_PROFILES_CONFIG"
 		return
 	fi
@@ -436,6 +442,7 @@ init_persistent_config() {
 	seed_config_file "$CLOCK_GUARD_ACTION_MODE_CONFIG" "$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG" "freeze"
 	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "einval"
 	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
+	seed_config_file "$CLOCK_GUARD_HIDE_SYSFS_CONFIG" "$MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG" "1"
 	# Don't change the config's existence while an explicit apply is staging
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
 	if [ -z "${PATHMASK_PROFILE_REQUEST:-}" ]; then
@@ -1441,6 +1448,45 @@ clockguard_enabled() {
 	[ "$(head -n 1 "$CLOCK_GUARD_CONFIG" 2>/dev/null | tr -d '\r ')" = "1" ]
 }
 
+# Default-on companion hardening.  Missing files mean the new default (1), so
+# upgrades get the protection without rewriting any existing path rules.
+clockguard_hide_sysfs_enabled() {
+	_cg_hide="$(head -n 1 "$CLOCK_GUARD_HIDE_SYSFS_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_hide" in
+		0|false|False|no|No) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+# Write and verify the independent app-class path in pathmask.  Clearing is
+# allowed on older pathmask builds (they cannot have the rule); setting is not.
+pathmask_app_hide_write() {
+	_pm_hide_value="$1"
+	CLOCKGUARD_HIDE_DEGRADED=0
+	if ! grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+		[ -z "$_pm_hide_value" ] && return 0
+		return 1
+	fi
+	if [ ! -w /sys/module/pathmask/parameters/app_hide_path ]; then
+		[ -z "$_pm_hide_value" ] && return 0
+		return 1
+	fi
+	printf '%s\n' "$_pm_hide_value" > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || return 1
+	if [ -n "$_pm_hide_value" ]; then
+		[ -r /sys/module/pathmask/parameters/app_hide_resolved ] || return 1
+		[ "$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null)" = "1" ] || return 1
+		# Hiding still works without the notifier, but a root-directed rmmod
+		# then cannot clear the inode rule automatically.  Never present that
+		# degraded state as the fully confirmed configuration.
+		if [ ! -r /sys/module/pathmask/parameters/app_hide_notifier ] ||
+		   [ "$(cat /sys/module/pathmask/parameters/app_hide_notifier 2>/dev/null)" != "1" ]; then
+			CLOCKGUARD_HIDE_DEGRADED=1
+			log_w "ClockGuard sysfs hide is active, but direct-rmmod auto-cleanup is unavailable"
+		fi
+	fi
+	return 0
+}
+
 clockguard_action_mode() {
 	_cg_action="$(head -n 1 "$CLOCK_GUARD_ACTION_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
 	case "$_cg_action" in
@@ -1512,16 +1558,61 @@ load_clockguard() {
 	return 0
 }
 
+# Load pathmask through the normal boot/reload route when ClockGuard is
+# enabled while no pathmask instance exists.  This is only for the empty/no-
+# pathmask case; ordinary hot toggles use the runtime parameter below and do
+# not tear down probes or reset their statistics.
+reload_pathmask_for_clockguard() {
+	(
+		unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST
+		unset PATHMASK_APP_PROFILES_STAGE PATHMASK_TARGET_PATHS_STAGE
+		unset PATHMASK_SCENE_WATCH_RELOAD
+		PATHMASK_REQUIRE_RELOAD_RECEIPT=1 PATHMASK_RESET_FAIL_GUARD=1 \
+		PATHMASK_IGNORE_FAIL_GUARD=1 PATHMASK_CLOCKGUARD_SYNC=1 \
+		PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=5 \
+		sh "$MODDIR/service.sh"
+	)
+}
+
 apply_clockguard() {
 	if clockguard_enabled; then
 		if ! load_clockguard; then
 			printf 'clockguard did not load\n' >&2
 			return 1
 		fi
+		if clockguard_hide_sysfs_enabled; then
+			if ! grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+				_cg_reload_output="$(reload_pathmask_for_clockguard 2>&1)"
+				_cg_reload_rc=$?
+				[ -z "$_cg_reload_output" ] || printf '%s\n' "$_cg_reload_output"
+				[ "$_cg_reload_rc" -eq 0 ] || return 1
+			fi
+			if ! pathmask_app_hide_write "$CLOCK_GUARD_HIDE_PATH"; then
+				printf 'clockguard loaded but app sysfs hide was not confirmed\n' >&2
+				return 1
+			fi
+		else
+			pathmask_app_hide_write "" || return 1
+		fi
 		printf 'PATHMASK_CLOCKGUARD_OK enabled %s %s\n' "$(clockguard_action_mode)" "$(clockguard_deny_mode)"
+		if [ "$CLOCKGUARD_HIDE_DEGRADED" = "1" ]; then
+			printf 'PATHMASK_CLOCKGUARD_HIDE_DEGRADED direct-rmmod-auto-cleanup-unavailable\n'
+		fi
 	else
+		# Clear the inode/path rule before the sysfs object disappears.  If
+		# clearing fails, keep ClockGuard loaded rather than leaving a stale
+		# rule that could match a future inode reuse.
+		if ! pathmask_app_hide_write ""; then
+			printf 'could not clear clockguard app sysfs hide; keeping it loaded\n' >&2
+			return 1
+		fi
 		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
-			rmmod clockguard || return 1
+			if ! rmmod clockguard; then
+				if clockguard_hide_sysfs_enabled; then
+					pathmask_app_hide_write "$CLOCK_GUARD_HIDE_PATH" 2>/dev/null || true
+				fi
+				return 1
+			fi
 		fi
 		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
 			printf 'clockguard is still loaded\n' >&2
@@ -1772,8 +1863,17 @@ if procguard_enabled && ! load_procguard; then
 	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
 fi
 
-if clockguard_enabled && ! load_clockguard; then
-	log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
+CLOCKGUARD_HIDE_ACTIVE=0
+if clockguard_enabled; then
+	if ! load_clockguard; then
+		log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
+	elif clockguard_hide_sysfs_enabled && grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+		CLOCKGUARD_HIDE_ACTIVE=1
+	fi
+fi
+APP_HIDE_PATH=""
+if [ "$CLOCKGUARD_HIDE_ACTIVE" = "1" ]; then
+	APP_HIDE_PATH="$CLOCK_GUARD_HIDE_PATH"
 fi
 
 if [ -n "${PATHMASK_LOAD_FAIL_LIMIT:-}" ]; then
@@ -2028,14 +2128,18 @@ if [ "$RULE_MODE" = deny ]; then
 	[ -n "$PROFILE_FAILURE" ] || profile_report_ignored
 fi
 
-if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ]; then
+if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ] && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
 	skip_without_targets "skipped-empty-targets" "no path configured"
 fi
 
 if [ "$RULE_MODE" != deny ] && ! wait_for_targets "$WAIT_DEADLINE"; then
-	log_i "no configured targets exist, skip loading"
-	start_scene_debugfs_watcher "0"
-	skip_without_targets "skipped-targets-missing" "$TARGET_PATHS"
+	if [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
+		log_i "no configured targets exist, skip loading"
+		start_scene_debugfs_watcher "0"
+		skip_without_targets "skipped-targets-missing" "$TARGET_PATHS"
+	else
+		log_i "no user targets exist; loading only the ClockGuard app-hide target"
+	fi
 fi
 
 if [ "$RULE_MODE" = deny ]; then
@@ -2043,7 +2147,7 @@ if [ "$RULE_MODE" = deny ]; then
 	DENY_UIDS=""
 elif [ "$SCOPE_MODE" = "allow" ]; then
 	wait_for_scope_packages "$WAIT_DEADLINE"
-	if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS"; then
+	if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS" && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
 		log_i "$SCOPE_MODE has no resolved UIDs; skip loading"
 		skip_without_targets "skipped-no-uids" "$SCOPE_MODE mode without resolved UIDs"
 	fi
@@ -2052,9 +2156,23 @@ fi
 if grep -q '^pathmask ' /proc/modules 2>/dev/null; then
 	reset_load_failure_guard
 	log_i "pathmask is already loaded"
+	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
+		log_e "could not synchronize ClockGuard app sysfs hide"
+		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
+		exit 1
+	fi
 	write_boot_state "already-loaded" "" ""
-	[ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] || exit 1
-	exit 0
+	# Only the dedicated recursive ClockGuard sync may treat an already
+	# loaded instance as success.  Ordinary reloads retain the old failure
+	# semantics: a concurrent instance must not make changed path/profile
+	# configuration look as though this request applied it.
+	if [ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] &&
+	   [ "${PATHMASK_CLOCKGUARD_SYNC:-0}" = "1" ]; then
+		reload_ack active
+		exit 0
+	fi
+	[ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] && exit 0
+	exit 1
 fi
 
 if grep -q '^nohello ' /proc/modules 2>/dev/null; then
@@ -2073,7 +2191,7 @@ rebuild_target_paths
 # an unresolved legacy scope when a per-app-only installation can load.
 if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS" || ! any_target_exists; then
 	TARGET_PATHS=""
-	if [ "$PROFILE_MODE" = "0" ]; then
+	if [ "$PROFILE_MODE" = "0" ] && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
 		start_scene_debugfs_watcher "0"
 		skip_without_targets "skipped-targets-missing" "no usable legacy paths"
 	fi
@@ -2084,9 +2202,14 @@ fi
 
 read_symres_mode
 INSMOD_ERR=""
-if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE" symres="$SYMRES" 2>&1)"; then
+if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE" app_hide_path="$APP_HIDE_PATH" symres="$SYMRES" 2>&1)"; then
 	reset_load_failure_guard
-	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE symres=$SYMRES"
+	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE app_hide_path=$APP_HIDE_PATH symres=$SYMRES"
+	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
+		log_e "could not synchronize ClockGuard app sysfs hide"
+		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
+		exit 1
+	fi
 	if [ "$PROFILE_MODE" = "1" ] || [ -n "$PROFILE_REQUEST" ]; then
 		PROFILE_GENERATION="${PROFILE_REQUEST:-$(date +%s)$$}"
 		if ! pm_apply_app_profiles "$PROFILE_GENERATION"; then

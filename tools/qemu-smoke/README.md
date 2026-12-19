@@ -2,7 +2,7 @@
 
 跨 KMI 验证 `pathmask.ko` 能否正常 insmod、解析 target_paths、过滤 getdents
 返回值的最小化测试。**不需要 Android userspace、KernelSU、刷机**，只用 GKI
-裸内核 + busybox initramfs，单轮 < 30 秒。
+裸内核 + busybox initramfs，单轮通常数秒，watchdog 上限 120 秒。
 
 ## 用途
 
@@ -37,6 +37,7 @@ tools/qemu-smoke/
 ├── build-initramfs.sh   ← 把 busybox + ko + init 打包成 initramfs
 ├── run-qemu.sh          ← 起 QEMU 跑一个 KMI 的测试
 ├── run-all.sh           ← 跑全部 KMI 的矩阵
+├── app-hide-smoke.c     ← App/isolation/system UID 与 sysfs 目录项回归
 └── work/                ← 自动生成 (kernels/ modules/ initramfs / busybox)
 ```
 
@@ -83,13 +84,24 @@ cd tools/qemu-smoke
 每一步 PASS / FAIL 都打到串口，run-qemu.sh 抓串口输出，按 `=== TEST EXIT 0 ===`
 判断成败。
 
+## ClockGuard / app-hide 扩展
+
+`init` 在 ClockGuard 加载后还会用 `app-hide-smoke` 验证独立的 `app_hide_path`：
+空 Deny 规则仅靠该目标加载、Global 下 root/system 仍可见、普通 App、App-Zygote
+UID、普通 isolated UID 和多用户 App 的 `stat` / 后代访问 / 参数 open/read /
+`/sys/module` 目录项隐藏，以及运行时清除、重新设置后的可见性恢复。脚本还明确检查
+`app_hide_notifier=1`；最后直接 `rmmod` 并重新 insmod ClockGuard，确认 module
+notifier 清除了旧规则，不会发生陈旧 inode 误匹配。这些是裸内核结果；Android
+SELinux 对 `readdir` 的额外限制仍需真机分别验证。若某个内核无法解析 notifier，
+模块会降级运行并通过该参数暴露状态，不能把 direct rmmod 自动清理当作已保证。
+
 ## 退出码
 
 | 退出码 | 含义 |
 |---|---|
 | 0 | 全部断言通过 |
 | 1 | 有断言失败（看输出确定哪一步） |
-| 124 | QEMU 60 秒超时（内核可能没起来或者死循环） |
+| 124 | QEMU 120 秒 watchdog 超时（内核可能没起来或者死循环） |
 | 其它 | 环境问题 (qemu 没装、Image 找不到、busybox 缺) |
 
 ## 调试

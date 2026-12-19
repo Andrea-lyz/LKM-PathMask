@@ -163,6 +163,15 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 | **B3** 取消跨时钟钳位 | `cg_freeze_init_clock_locked` 不再强制 VIRT≤PROF≤SCHED：每个时钟独立冻结在自己的首次采样真实值（旧钳位会强制出纳秒级完全相等的 PROF/SCHED，原生内核几乎不产生，是确定性指纹 F7） | F7（钳位数值异常） |
 | **Top5** block/syscall 后端收敛 | block 默认 `einval`；仅在"原生本应成功"时才 neutralize（不存在 PID、非 leader TID、同线程组、同 uid 一律走原生路径）；同 uid 目标放行；新增 `posix_cpu_clock_set` / `__arm64_sys_clock_settime` 钩子保持 settime 与 gettime 错误码一致；freeze 模式在 posix 探针不可用时拒绝加载、运行时禁止切回 syscall 后端；`maxactive` 提到 256；写回用户缓冲失败返回 `-EFAULT` | B1/B2/B3（errno 指纹与自相矛盾）、F9（用户缓冲区投毒/静默泄漏） |
 
+### 7.1 ClockGuard sysfs 痕迹默认遮罩（本轮追加）
+
+- 新增 `clockguard_hide_sysfs.conf`，默认 `1`；WebUI「防护」页提供同名开关和内核确认状态。关闭 ClockGuard 时只保存偏好，下次启用时统一应用。
+- **不写入也不改动用户的 `target_path.conf` / `app_profiles.conf`**。pathmask 新增 root 可写的 `app_hide_path` 和只读的 `app_hide_resolved`，使用独立的 App 规则类：普通 App UID（10000–19999）及 isolated/App-Zygote UID（90000–99999）隐藏，root/system 豁免，且不受 global/allow/deny 模式影响；空 Deny 规则也能仅为该目标加载 pathmask。
+- 启动时 service 在 pathmask insmod 参数中传入 `/sys/module/clockguard`。热启用直接写运行时参数，热停用先清规则再 `rmmod clockguard`，普通热切换不重载 pathmask、不清零探针统计；若 pathmask 尚未加载，则通过正常 service 路径加载一次。
+- pathmask 通过 `symres` 动态解析 module notifier，并在发布 insmod 时的 app-hide 目标前注册。notifier 注册成功时，即使 root 绕过 service 直接 `rmmod clockguard`，也会在 sysfs inode 可回收前清除规则，避免陈旧 `(dev, inode)` 误伤后续 unrelated 模块。直接重新 insmod ClockGuard 不会自动重新隐藏，需通过 service/WebUI 再启用。
+- 新增只读 `app_hide_notifier` 状态参数。某些 GKI 分支无法解析 notifier 符号时，pathmask 仍可加载、stat 遮罩仍生效，但 direct rmmod **不会**自动清理；service 会记录警告并输出 `PATHMASK_CLOCKGUARD_HIDE_DEGRADED`，WebUI 也显示降级状态，不会假报为完整确认。正常 service 停用仍先清规则，清理失败时拒绝卸载 ClockGuard。
+- 必须成对升级 `pathmask.ko` 与 `service.sh`。旧 pathmask 没有 `app_hide_path` 时无法确认遮罩，启用操作会返回错误，不会假报成功。
+
 ### 已知残余风险（已文档化，待真机评估）
 
 1. **Top2 降级路径**：TIMER_ABSTIME 在该目标**首次** `clock_gettime` 之前就被设置时，快照尚不存在，set 钩子跳过归一化（定时器仍被重定向，不泄漏真实值，但 `timer_gettime` 推出的"现在"与之后的冻结值差一个常量偏移）。相对定时器不受影响。
@@ -171,8 +180,14 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 4. **block 模式本质上仍可被 B1 一步检测**（读 PID 1 必然返回错误而非 0），不适合需要隐身的场景——已在 WebUI/文档中说明。
 5. 模式热切换时，freeze 期间创建的已重定向定时器不会被追溯修改（其时钟已指向 sleeper kthread，无真实值泄漏，仅与 block 策略不一致）。
 6. **已修复（本轮追加）**：32 位 `clock_nanosleep` 旁路——新增 `__arm64_sys_clock_nanosleep_time32` 探针（7 个 KMI 的 System.map 均确认符号存在，QEMU 全矩阵 `hooked=8` 注册成功）；F7 钳位数值异常——跨时钟钳位已移除。32 位任务的实际行为（_time32 入口的参数布局、old_timespec32 换算）因冒烟套件没有 32 位二进制而**待真机/32 位测试程序验证**。
+7. **sysfs 遮罩的边界**：`app_hide_path` 只覆盖指定目录及其后代，不处理 `/proc/modules`、kallsyms、dmesg、探针时序或其他环境痕迹；目录项过滤遵循现有 `hide_dirents`，若用户设为 `0`，stat/read 已隐藏但 readdir 仍可能泄漏。当前 getdents hook 只有 `__arm64_sys_*` 入口，32 位 compat 进程的 readdir 仍可能泄漏（VFS stat/open hooks 仍覆盖），这是该 hook 系列原有的边界。直接手工重新 insmod ClockGuard 不会自动重新应用规则。`runas_app` 与 `untrusted_app` 的 SELinux 结果不能互相外推，仍需按目标 App 域验证。
+8. **notifier 降级时的 root 直接卸载风险**：若 `app_hide_notifier=0`，普通 App 的 stat/read 遮罩仍有效，但 root 直接 `rmmod clockguard` 后可能留下陈旧 `(dev, inode)` 规则，后续 sysfs inode 复用时误伤无关模块。该状态会通过只读参数、service 警告/receipt 和 WebUI 明示；应通过 service/WebUI 停用或升级内核模块，不能把降级状态当作完整加固。
+9. **启动失败保护的失败方向**：若 pathmask 的连续加载失败保护已触发，启动流程仍可能先加载 ClockGuard、再因保护跳过 pathmask，此时 sysfs 遮罩不会生效；`boot_state` 会保留失败原因。此路径需要后续把 companion 依赖检查前移，不能仅依赖 WebUI 状态发现。
 
 ### 验证状态
 
-- **已验证**（QEMU `tools/qemu-smoke`，GKI 裸内核 + busybox）：全 7 个 KMI（android12-5.10 ~ android16-6.12）编译通过、insmod/ rmmod 健康、`missed=0`；原有 freeze/freeze-pid/full/expect-einval/scope-deny/toggle 用例全部通过；新增反向用例 `freeze-f1`（Top1）、`freeze-f2`（Top2相对+abstime 一致性）、`freeze-f4`（Top3 抗冲刷，overflow 计数符合预期）全部通过。过程中捕获并修复一处 CFI panic（`cg_sleeper_start` 间接调用缺 `__nocfi`）。第二轮（B2 空探测 / B3 去钳位 / compat nanosleep）后全矩阵再次全绿，`hooked=8`（6 个 posix + 2 个 nanosleep syscall 入口）。
+- **最终 QEMU 矩阵已通过**（GKI 裸内核 + busybox）：7 个 KMI 全部编译、insmod/rmmod 健康，`TEST EXIT 0` 且失败数为 0。`android12-5.10` 为 258 项断言，其余 6 个 KMI 均为 265 项；所有模块均没有 `register_module_notifier` / `unregister_module_notifier` 未定义符号依赖。app-hide 覆盖空 Deny、Global、运行时清除/重设、direct `rmmod clockguard` 清理、普通 App、App-Zygote `90123`、普通 isolated `99000`、多用户 App `1010123`、system/root 负例，以及参数文件 open/read；明确断言 `app_hide_notifier=1`。
+- **已验证**（QEMU `tools/qemu-smoke`）：原有 freeze/freeze-pid/full/expect-einval/scope-deny/toggle 用例全部通过；新增反向用例 `freeze-f1`（Top1）、`freeze-f2`（Top2相对+abstime 一致性）、`freeze-f4`（Top3 抗冲刷，overflow 计数符合预期）全部通过。过程中捕获并修复一处 CFI panic（`cg_sleeper_start` 间接调用缺 `__nocfi`）。第二轮（B2 空探测 / B3 去钳位 / compat nanosleep）后全矩阵再次全绿，`hooked=8`（6 个 posix + 2 个 nanosleep syscall 入口）。
+- **服务与 WebUI 回归**：`test-clockguard-hide.sh` 覆盖真实 writer 的 readback/清除容错/降级 receipt、仅限 ClockGuard 的 already-loaded 递归同步成功与失败（普通 reload 不误报成功）、热切换和清理失败保护；`test-app-profiles.sh` 全通过；WebUI i18n 与 68/68 smoke checks 通过，包含 notifier 降级显示/警告 toast、恢复，以及 conf/运行状态分歧时不误卸载 ClockGuard。
+- **最终版 OnePlus 13 实机已通过**：service 重载返回 `PATHMASK_RELOAD_OK active`；`app_hide_notifier=1`、`app_hide_resolved=1`，四条 App profile 与 freeze/EPERM 配置保留，`missed=0`、`hooked=8`。UID 10667/10705 的 stat 和参数读取均为 ENOENT，root 读取正常；热停用/启用、独立遮罩 opt-out/opt-in、direct rmmod 后 notifier 清理及 service 恢复全部通过，pathmask 实例和 profile generation 未变。设备已恢复为 ClockGuard 启用、sysfs 遮罩开启状态。App 的 `/sys/module` readdir 仍受 SELinux 独立限制，不以此冒充 pathmask 目录项验证。
 - **待真机验证**：F5/F6 的实际纳秒级时序差、SELinux 下 `/proc/modules`/`/sys/module` 等环境痕迹的可见性、`do_cpu_nanosleep` 内联情况（syscall 入口改写已不依赖它）、PROF/VIRT 计时粒度、32 位 compat 路径。

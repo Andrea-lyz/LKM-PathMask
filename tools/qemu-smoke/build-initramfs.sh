@@ -28,6 +28,8 @@ CG_SRC="$SCRIPT_DIR/clockguard-smoke.c"
 CG_BIN="$WORK_DIR/clockguard-smoke"
 PM_SRC="$SCRIPT_DIR/pathmask-smoke.c"
 PM_BIN="$WORK_DIR/pathmask-smoke"
+AH_SRC="$SCRIPT_DIR/app-hide-smoke.c"
+AH_BIN="$WORK_DIR/app-hide-smoke"
 INIT="$SCRIPT_DIR/init"
 OUT_DIR="$WORK_DIR/initramfs"
 OUT="$OUT_DIR/${KMI}.cpio.gz"
@@ -123,6 +125,13 @@ if [[ -f "$CG_KO" ]]; then
 	cp "$CG_KO" "$STAGE/clockguard.ko"
 	cp "$CG_BIN" "$STAGE/bin/clockguard-smoke"
 	chmod +x "$STAGE/bin/clockguard-smoke"
+	if [[ ! -x "$AH_BIN" || "$AH_SRC" -nt "$AH_BIN" ]]; then
+		CC_BIN="$(find_cc_bin || true)"
+		[[ -n "$CC_BIN" ]] || { echo "missing arm64 C compiler for app-hide-smoke.c" >&2; exit 1; }
+		"$CC_BIN" -static -O2 -Wall -Wextra -Werror "$AH_SRC" -o "$AH_BIN"
+	fi
+	cp "$AH_BIN" "$STAGE/bin/app-hide-smoke"
+	chmod +x "$STAGE/bin/app-hide-smoke"
 fi
 if [[ -f "$PG_KO" ]]; then
 	if [[ ! -x "$PG_BIN" || "$PG_SRC" -nt "$PG_BIN" ]]; then

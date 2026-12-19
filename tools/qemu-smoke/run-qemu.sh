@@ -41,7 +41,7 @@ NEED_REBUILD=0
 if [[ ! -f "$INITRAMFS" ]]; then
 	NEED_REBUILD=1
 else
-	for dep in "$SCRIPT_DIR/init" "$SCRIPT_DIR/build-initramfs.sh" "$SCRIPT_DIR/pathmask-smoke.c" "$SCRIPT_DIR/clockguard-smoke.c" "$SCRIPT_DIR/procguard-smoke.c" "$WORK_DIR/modules/${KMI}_pathmask.ko" "$PG_KO" "$CG_KO"; do
+	for dep in "$SCRIPT_DIR/init" "$SCRIPT_DIR/build-initramfs.sh" "$SCRIPT_DIR/pathmask-smoke.c" "$SCRIPT_DIR/app-hide-smoke.c" "$SCRIPT_DIR/clockguard-smoke.c" "$SCRIPT_DIR/procguard-smoke.c" "$WORK_DIR/modules/${KMI}_pathmask.ko" "$PG_KO" "$CG_KO"; do
 		if [[ -f "$dep" && "$dep" -nt "$INITRAMFS" ]]; then
 			NEED_REBUILD=1
 			break
@@ -102,7 +102,7 @@ echo "[run] $KMI: booting (log: $LOG)"
 
 # Watchdog: 60s should be more than enough for a busybox initramfs to boot
 # and run our 8-step test on TCG. Increase if you've added expensive steps.
-TIMEOUT_SEC=60
+TIMEOUT_SEC=120
 
 set +e
 timeout --foreground -k 5 "$TIMEOUT_SEC" \

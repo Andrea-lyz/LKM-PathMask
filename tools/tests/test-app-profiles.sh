@@ -957,6 +957,9 @@ printf '  ok explicit pre-reboot deny mode request runs v2.8.3 migration without
 : > "$CONF/app_profiles.conf"
 printf '%s\n' deny > "$CONF/rule_mode.conf"
 printf '%s\n' 1 > "$CONF/clockguard.conf"
+# This legacy lifecycle case uses a fake insmod without a sysfs parameter
+# interface; exercise the new app-hide integration in its dedicated cases.
+printf '%s\n' 0 > "$CONF/clockguard_hide_sysfs.conf"
 printf '%s\n' block > "$CONF/clockguard_action_mode.conf"
 printf '%s\n' einval > "$CONF/clockguard_deny_mode.conf"
 printf '%s\n' 'keymint,zn-*' > "$CONF/clockguard_target_comms.conf"

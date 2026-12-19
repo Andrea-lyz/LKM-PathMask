@@ -294,6 +294,141 @@ if [ -f /clockguard.ko ]; then
 		fail "clockguard counters blocked_hits=$HITS missed=$MISSED"
 	fi
 
+	# ---- 8a. independent app-hide target ---------------------------------
+	# ClockGuard is loaded and pathmask is absent here.  Exercise an
+	# app-hide-only empty-deny load, runtime clear/set, and a global-scope
+	# load where root must remain able to see the sysfs directory.
+	if [ -x /bin/app-hide-smoke ]; then
+		AH_OK=1
+		if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+			pass "app-hide empty-deny insmod"
+		else
+			fail "app-hide empty-deny insmod returned $?"
+			AH_OK=0
+		fi
+		if [ "$AH_OK" = "1" ]; then
+			AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+			AH_LEGACY=$(cat /sys/module/pathmask/parameters/resolved_count 2>/dev/null || echo X)
+			if [ "$AH_RESOLVED" = "1" ] && [ "$AH_LEGACY" = "0" ]; then
+				pass "app-hide resolved without legacy targets"
+			else
+				fail "app-hide resolved=$AH_RESOLVED legacy=$AH_LEGACY"
+			fi
+			# Matrix guard: supported KMIs must provide the direct-rmmod safety
+			# net.  Degraded mode is reported by service/WebUI, not silently
+			# accepted as a fully verified configuration here.
+			AH_NOTIFIER=$(cat /sys/module/pathmask/parameters/app_hide_notifier 2>/dev/null || echo X)
+			if [ "$AH_NOTIFIER" = "1" ]; then
+				pass "app-hide direct-rmmod notifier registered"
+			else
+				fail "app-hide notifier status=$AH_NOTIFIER (expected 1)"
+				AH_OK=0
+			fi
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide empty-deny UID/listing suite"
+			else
+				fail "app-hide empty-deny UID/listing suite"
+			fi
+
+			AH_INSTANCE_BEFORE=$(grep '^pathmask ' /proc/modules)
+			printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide runtime clear write"
+			if /bin/app-hide-smoke --mode=visible; then
+				pass "app-hide runtime clear restores stat and listing"
+			else
+				fail "app-hide runtime clear restores stat and listing"
+			fi
+			printf '/sys/module/clockguard\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide runtime set write"
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide runtime set hides again"
+			else
+				fail "app-hide runtime set hides again"
+			fi
+			AH_INSTANCE_AFTER=$(grep '^pathmask ' /proc/modules)
+			if [ "$AH_INSTANCE_BEFORE" = "$AH_INSTANCE_AFTER" ]; then
+				pass "app-hide runtime toggle keeps pathmask instance"
+			else
+				fail "app-hide runtime toggle reloaded pathmask"
+			fi
+			if rmmod pathmask; then
+				pass "app-hide empty-deny rmmod"
+			else
+				fail "app-hide empty-deny rmmod returned $?"
+				AH_OK=0
+			fi
+		fi
+
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=global deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+				pass "app-hide global insmod"
+			else
+				fail "app-hide global insmod returned $?"
+				AH_OK=0
+			fi
+		fi
+		if [ "$AH_OK" = "1" ]; then
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide global hides apps but not root/system"
+			else
+				fail "app-hide global hides apps but not root/system"
+			fi
+			printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide global clear write"
+			if /bin/app-hide-smoke --mode=visible; then
+				pass "app-hide global clear restores visibility"
+			else
+				fail "app-hide global clear restores visibility"
+			fi
+			if rmmod pathmask; then
+				pass "app-hide global rmmod"
+			else
+				fail "app-hide global rmmod returned $?"
+			fi
+		fi
+
+		# A direct rmmod must not leave an inode rule behind.  Reinsert
+		# clockguard without service.sh: visibility must remain restored.
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+				pass "app-hide notifier setup"
+				if rmmod clockguard; then
+					pass "app-hide direct clockguard rmmod"
+				else
+					fail "app-hide direct clockguard rmmod returned $?"
+				fi
+				AH_PATH=$(cat /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || echo X)
+				AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+				if [ -z "$AH_PATH" ] && [ "$AH_RESOLVED" = "0" ]; then
+					pass "app-hide notifier clears target on direct rmmod"
+				else
+					fail "app-hide notifier left path=$AH_PATH resolved=$AH_RESOLVED"
+				fi
+				if insmod /clockguard.ko; then
+					pass "app-hide direct clockguard re-insmod"
+					if /bin/app-hide-smoke --mode=visible; then
+						pass "app-hide notifier prevents stale inode matching"
+					else
+						fail "app-hide notifier prevents stale inode matching"
+					fi
+				else
+					fail "app-hide direct clockguard re-insmod returned $?"
+				fi
+				if rmmod pathmask; then
+					pass "app-hide notifier cleanup rmmod"
+				else
+					fail "app-hide notifier cleanup rmmod returned $?"
+				fi
+			else
+				fail "app-hide notifier setup insmod returned $?"
+			fi
+		fi
+	else
+		fail "app-hide-smoke binary missing"
+	fi
+	# Never carry an app-hide rule into the following module-unload tests.
+	if grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+		printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || true
+		rmmod pathmask || fail "app-hide cleanup rmmod returned $?"
+	fi
+
 	if rmmod clockguard; then
 		pass "clockguard rmmod"
 	else

@@ -9,6 +9,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/cred.h>
@@ -83,6 +84,15 @@ MODULE_PARM_DESC(target_path, "Legacy single absolute path to hide");
 static char target_paths[TARGET_PATHS_LEN];
 module_param_string(target_paths, target_paths, sizeof(target_paths), 0600);
 MODULE_PARM_DESC(target_paths, "Comma-separated absolute paths to hide");
+
+/*
+ * Internal app-scoped hide target.  This is deliberately separate from
+ * target_paths: the latter follows scope_mode, while this target is meant for
+ * companion-module artifacts that must be invisible to ordinary apps in every
+ * scope mode without hiding them from root/system.  The parameter callback is
+ * registered below, after the resolver and RCU helpers are defined.
+ */
+static char pm_app_hide_path[TARGET_TEXT_LEN];
 
 static bool hide_dirents = true;
 module_param(hide_dirents, bool, 0600);
@@ -188,6 +198,9 @@ MODULE_PARM_DESC(profile_mode,
 
 static DEFINE_MUTEX(pm_app_rules_lock);
 static bool pm_app_rules_ready;
+static bool pm_app_hide_ready;
+static bool pm_app_hide_resolved;
+static bool pm_module_nb_registered;
 static bool getdents_registered;
 
 struct hidden_target {
@@ -222,6 +235,7 @@ struct hidden_target {
 
 static struct hidden_target targets[MAX_HIDE_TARGETS];
 static unsigned int target_count;
+static struct hidden_target __rcu *pm_app_hide_target;
 static bool pm_has_path_only_targets;
 
 struct pm_app_target {
@@ -275,6 +289,7 @@ static void pm_compute_blooms(const struct pm_app_rules *apps,
 {
 	unsigned int i;
 	bool path_only = false;
+	const struct hidden_target *app_hide;
 
 	ino_out[0] = 0;
 	ino_out[1] = 0;
@@ -287,6 +302,21 @@ static void pm_compute_blooms(const struct pm_app_rules *apps,
 		else
 			path_only = true;
 	}
+
+	/* The app-class target has its own RCU lifetime, but shares the inode
+	 * bloom with the other rule classes so the hot-path prefilter remains
+	 * effective.  Publishers serialize updates with pm_app_rules_lock.
+	 */
+	rcu_read_lock();
+	app_hide = rcu_dereference(pm_app_hide_target);
+	if (app_hide) {
+		if (app_hide->inode_ok)
+			pm_bloom_set(ino_out, app_hide->ino);
+		else
+			path_only = true;
+	}
+	rcu_read_unlock();
+
 	if (apps) {
 		for (i = 0; i < apps->count; i++) {
 			pm_bloom_set(uid_out, (u64)apps->entries[i].uid);
@@ -346,11 +376,15 @@ typedef int (*pm_kern_path_t)(const char *name, unsigned int flags,
 typedef void (*pm_path_put_t)(const struct path *path);
 typedef int (*pm_close_fd_t)(unsigned int fd);
 typedef char *(*pm_d_path_t)(const struct path *path, char *buf, int buflen);
+typedef int (*pm_module_notifier_register_t)(struct notifier_block *nb);
+typedef int (*pm_module_notifier_unregister_t)(struct notifier_block *nb);
 
 static pm_kern_path_t pm_kern_path;
 static pm_path_put_t pm_path_put;
 static pm_close_fd_t pm_close_fd;
 static pm_d_path_t pm_d_path;
+static pm_module_notifier_register_t pm_register_module_notifier_fn;
+static pm_module_notifier_unregister_t pm_unregister_module_notifier_fn;
 static struct task_struct *pm_resolving_task;
 
 /*
@@ -395,6 +429,20 @@ static char *__nocfi pm_invoke_d_path(const struct path *path, char *buf,
 	if (!pm_d_path)
 		return ERR_PTR(-ENOSYS);
 	return pm_d_path(path, buf, buflen);
+}
+
+static int __nocfi pm_invoke_register_module_notifier(struct notifier_block *nb)
+{
+	if (!pm_register_module_notifier_fn)
+		return -ENOENT;
+	return pm_register_module_notifier_fn(nb);
+}
+
+static int __nocfi pm_invoke_unregister_module_notifier(struct notifier_block *nb)
+{
+	if (!pm_unregister_module_notifier_fn)
+		return -ENOENT;
+	return pm_unregister_module_notifier_fn(nb);
 }
 
 struct pm_deferred_path_put {
@@ -490,6 +538,21 @@ static int resolve_path_helpers(void)
 							   "d_path",
 							   PM_LOG_PREFIX);
 
+	/* These notifier symbols are not exported on every GKI branch.
+	 * Resolve them indirectly so an unavailable optional safety net does
+	 * not prevent the whole module from loading.
+	 */
+	if (!pm_register_module_notifier_fn)
+		pm_register_module_notifier_fn =
+			(pm_module_notifier_register_t) pm_symres_lookup(&pm_symres,
+							 "register_module_notifier",
+							 PM_LOG_PREFIX);
+	if (!pm_unregister_module_notifier_fn)
+		pm_unregister_module_notifier_fn =
+			(pm_module_notifier_unregister_t) pm_symres_lookup(&pm_symres,
+							 "unregister_module_notifier",
+							 PM_LOG_PREFIX);
+
 	pr_info(PM_LOG_PREFIX
 		"resolved VFS path helpers via %s (symres=%s, kallrecon=%s)\n",
 		pm_symres_method_str(&pm_symres), symres,
@@ -511,9 +574,13 @@ static inline void pm_read_proc_ids(struct pm_proc_ids *ids)
 }
 
 static inline bool pm_scope_hides_ids(const struct pm_proc_ids *ids);
+static inline bool pm_ids_match_app_hide(const struct pm_proc_ids *ids);
+static bool pm_app_hide_inode_match(dev_t dev, u64 ino,
+				    const struct pm_proc_ids *ids);
 
 struct pm_query {
 	const struct pm_app_rules *apps;
+	const struct hidden_target *app_hide;
 	uid_t uid;
 	unsigned int first;
 	bool legacy;
@@ -567,6 +634,9 @@ static void pm_prepare_query(struct pm_query *query,
 	query->legacy = target_count && (!dirents || READ_ONCE(hide_dirents)) &&
 			pm_scope_hides_ids(ids);
 	query->apps = NULL;
+	query->app_hide = NULL;
+	if ((!dirents || READ_ONCE(hide_dirents)) && pm_ids_match_app_hide(ids))
+		query->app_hide = rcu_dereference(pm_app_hide_target);
 	query->uid = ids->uid;
 	query->first = 0;
 	if (!pm_ids_eligible_for_apps(ids))
@@ -596,6 +666,8 @@ static bool pm_match_inode(const struct pm_query *query, dev_t dev, u64 ino,
 				return true;
 		}
 	}
+	if (query->app_hide && pm_inode_matches(query->app_hide, dev, ino))
+		return true;
 	if (!apps)
 		return false;
 	for (i = query->first; i < apps->count && apps->entries[i].uid == query->uid; i++) {
@@ -625,6 +697,9 @@ static bool is_target_inode(const struct inode *inode)
 
 	dev = inode->i_sb->s_dev;
 	pm_read_proc_ids(&ids);
+
+	if (pm_app_hide_inode_match(dev, ino, &ids))
+		return true;
 
 	if (target_count && pm_scope_hides_ids(&ids)) {
 		for (i = 0; i < target_count; i++) {
@@ -711,6 +786,39 @@ static inline bool pm_ids_match_isolated(const struct pm_proc_ids *ids)
 	    is_android_isolated_uid(ids->fsuid))
 		return true;
 	return false;
+}
+
+/*
+ * App-class targets are independent of scope_mode.  Check all three credential
+ * IDs so a setuid/fsuid transition cannot bypass the companion-artifact hide.
+ * Root and system UIDs are intentionally not in this class; isolated and App
+ * Zygote UIDs are included because detectors can run there.
+ */
+static inline bool pm_ids_match_app_hide(const struct pm_proc_ids *ids)
+{
+	if (pm_ordinary_app_uid(ids->uid) ||
+	    pm_ordinary_app_uid(ids->euid) ||
+	    pm_ordinary_app_uid(ids->fsuid))
+		return true;
+	return pm_ids_match_isolated(ids);
+}
+
+static bool pm_app_hide_inode_match(dev_t dev, u64 ino,
+				    const struct pm_proc_ids *ids)
+{
+	struct hidden_target *target;
+	bool matched = false;
+
+	if (!pm_ids_match_app_hide(ids) ||
+	    !rcu_access_pointer(pm_app_hide_target))
+		return false;
+
+	rcu_read_lock();
+	target = rcu_dereference(pm_app_hide_target);
+	if (target && pm_inode_matches(target, dev, ino))
+		matched = true;
+	rcu_read_unlock();
+	return matched;
 }
 
 static inline bool pm_scope_hides_ids(const struct pm_proc_ids *ids)
@@ -1153,6 +1261,163 @@ static void pm_publish_app_rules(struct pm_app_rules *next)
 		kvfree(previous);
 }
 
+/*
+ * Publish one app-class target while pm_app_rules_lock is held.  The inode
+ * bloom is only widened here; narrowing is left to pm_publish_app_rules(),
+ * which already performs the required RCU grace period.  Stale bloom bits are
+ * harmless because every actual match still checks the published target.
+ */
+static int pm_app_hide_apply_locked(const char *path)
+{
+	char canonical[TARGET_TEXT_LEN];
+	struct hidden_target *new_target = NULL;
+	struct hidden_target *old_target;
+	u64 ino_bloom[2];
+	int ret;
+
+	strscpy(canonical, path, sizeof(canonical));
+	if (canonical[0]) {
+		new_target = kzalloc(sizeof(*new_target), GFP_KERNEL);
+		if (!new_target)
+			return -ENOMEM;
+		ret = pm_resolve_target(new_target, canonical);
+		if (ret) {
+			kfree(new_target);
+			return ret;
+		}
+	}
+
+	if (new_target && new_target->inode_ok) {
+		ino_bloom[0] = READ_ONCE(pm_ino_bloom[0]);
+		ino_bloom[1] = READ_ONCE(pm_ino_bloom[1]);
+		pm_bloom_set(ino_bloom, new_target->ino);
+		WRITE_ONCE(pm_ino_bloom[0], ino_bloom[0]);
+		WRITE_ONCE(pm_ino_bloom[1], ino_bloom[1]);
+	}
+	if (new_target && !new_target->inode_ok)
+		WRITE_ONCE(pm_has_path_only_targets, true);
+
+	/* Publish only after the target and the prefilter are fully visible. */
+	smp_wmb();
+	old_target = rcu_dereference_protected(pm_app_hide_target,
+						lockdep_is_held(&pm_app_rules_lock));
+	rcu_assign_pointer(pm_app_hide_target, new_target);
+	strscpy(pm_app_hide_path, canonical, sizeof(pm_app_hide_path));
+	WRITE_ONCE(pm_app_hide_resolved, new_target != NULL);
+
+	if (old_target) {
+		synchronize_rcu();
+		kfree(old_target);
+	}
+	pr_info(PM_LOG_PREFIX "app-hide target %s (resolved=%d)\n",
+		canonical[0] ? canonical : "<none>", new_target != NULL);
+	return 0;
+}
+
+/*
+ * A root user can bypass service.sh and rmmod clockguard directly.  Drop the
+ * app-class target while the module is going away, before its sysfs inode can
+ * be reused by an unrelated module.  Re-enabling still goes through service.sh,
+ * which writes app_hide_path again after the new instance exists.
+ */
+static int pm_module_notifier(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct module *mod = data;
+
+	(void)nb;
+	if (action != MODULE_STATE_GOING || !mod ||
+	    strcmp(mod->name, "clockguard"))
+		return NOTIFY_DONE;
+
+	mutex_lock(&pm_app_rules_lock);
+	if (pm_app_hide_ready &&
+	    (pm_app_hide_path[0] || rcu_access_pointer(pm_app_hide_target)))
+		(void)pm_app_hide_apply_locked("");
+	mutex_unlock(&pm_app_rules_lock);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block pm_module_nb = {
+	.notifier_call = pm_module_notifier,
+};
+
+static int pm_app_hide_path_set(const char *val, const struct kernel_param *kp)
+{
+	char buf[TARGET_TEXT_LEN];
+	char *path;
+	int ret;
+
+	(void)kp;
+	if (!val)
+		return -EINVAL;
+	if (strnlen(val, sizeof(buf)) == sizeof(buf))
+		return -ENAMETOOLONG;
+	strscpy(buf, val, sizeof(buf));
+	path = strim(buf);
+	if (*path && !pm_valid_rule_path(path))
+		return -EINVAL;
+
+	mutex_lock(&pm_app_rules_lock);
+	if (!pm_app_hide_ready) {
+		/* insmod parameters are parsed before pathmask_init(). */
+		strscpy(pm_app_hide_path, path, sizeof(pm_app_hide_path));
+		WRITE_ONCE(pm_app_hide_resolved, false);
+		ret = 0;
+	} else {
+		ret = pm_app_hide_apply_locked(path);
+	}
+	mutex_unlock(&pm_app_rules_lock);
+	return ret;
+}
+
+static int pm_app_hide_path_get(char *buf, const struct kernel_param *kp)
+{
+	int len;
+
+	(void)kp;
+	mutex_lock(&pm_app_rules_lock);
+	len = scnprintf(buf, PAGE_SIZE, "%s\n", pm_app_hide_path);
+	mutex_unlock(&pm_app_rules_lock);
+	return len;
+}
+
+static const struct kernel_param_ops pm_app_hide_path_ops = {
+	.set = pm_app_hide_path_set,
+	.get = pm_app_hide_path_get,
+};
+module_param_cb(app_hide_path, &pm_app_hide_path_ops, NULL, 0600);
+MODULE_PARM_DESC(app_hide_path,
+		 "Runtime single path hidden from ordinary/isolated app UIDs in every scope mode");
+
+static int pm_app_hide_resolved_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(pm_app_hide_resolved) ? 1 : 0);
+}
+
+static const struct kernel_param_ops pm_app_hide_resolved_ops = {
+	.get = pm_app_hide_resolved_get,
+};
+module_param_cb(app_hide_resolved, &pm_app_hide_resolved_ops, NULL, 0400);
+MODULE_PARM_DESC(app_hide_resolved,
+		 "Whether the runtime app-hide path resolved successfully");
+
+static int pm_app_hide_notifier_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(pm_module_nb_registered) ? 1 : 0);
+}
+
+static const struct kernel_param_ops pm_app_hide_notifier_ops = {
+	.get = pm_app_hide_notifier_get,
+};
+module_param_cb(app_hide_notifier, &pm_app_hide_notifier_ops, NULL, 0400);
+MODULE_PARM_DESC(app_hide_notifier,
+		 "Whether direct module unload automatically clears app_hide_path");
+
 static int pm_app_profiles_set(const char *val, const struct kernel_param *kp)
 {
 	char *text, *args, *command, *generation_text;
@@ -1458,15 +1723,35 @@ static bool pm_target_prefix_match(const char *p,
 	return false;
 }
 
+static bool pm_app_hide_path_match(const char *p,
+				   const struct pm_proc_ids *ids)
+{
+	struct hidden_target *target;
+	bool matched = false;
+
+	if (!pm_ids_match_app_hide(ids) ||
+	    !rcu_access_pointer(pm_app_hide_target))
+		return false;
+
+	rcu_read_lock();
+	target = rcu_dereference(pm_app_hide_target);
+	if (target && pm_target_prefix_match(p, target))
+		matched = true;
+	rcu_read_unlock();
+	return matched;
+}
+
 static bool pm_proc_path_scope(struct pm_proc_ids *ids, bool *legacy_out,
 			       bool *apps_out)
 {
 	const struct pm_app_rules *apps;
 	unsigned int first = 0;
-	bool legacy, eligible, has_apps = false;
+	bool legacy, eligible, app_hide, has_apps = false;
 
 	pm_read_proc_ids(ids);
 	legacy = target_count && pm_scope_hides_ids(ids);
+	app_hide = rcu_access_pointer(pm_app_hide_target) &&
+		   pm_ids_match_app_hide(ids);
 	eligible = pm_ids_eligible_for_apps(ids) &&
 		   pm_bloom_test(pm_app_uid_bloom, (u64)ids->uid) &&
 		   rcu_access_pointer(pm_active_apps) != NULL;
@@ -1478,6 +1763,10 @@ static bool pm_proc_path_scope(struct pm_proc_ids *ids, bool *legacy_out,
 	}
 
 	*legacy_out = false;
+	if (app_hide) {
+		*apps_out = eligible;
+		return true;
+	}
 	if (!eligible) {
 		*apps_out = false;
 		return false;
@@ -1503,6 +1792,9 @@ static bool sys_path_matches_target_scoped(const char *p,
 
 	if (!p || p[0] != '/')
 		return false;
+
+	if (pm_app_hide_path_match(p, ids))
+		return true;
 
 	if (legacy) {
 		for (i = 0; i < target_count; i++) {
@@ -2073,6 +2365,24 @@ static bool pm_target_matches_parent_dir(const struct hidden_target *target,
 	return target->parent_dev == dir_dev && target->parent_ino == dir_ino;
 }
 
+static bool pm_app_hide_parent_match(dev_t dir_dev, u64 dir_ino,
+				     const struct pm_proc_ids *ids)
+{
+	struct hidden_target *target;
+	bool matched = false;
+
+	if (!pm_ids_match_app_hide(ids) ||
+	    !rcu_access_pointer(pm_app_hide_target))
+		return false;
+
+	rcu_read_lock();
+	target = rcu_dereference(pm_app_hide_target);
+	if (target && pm_target_matches_parent_dir(target, dir_dev, dir_ino))
+		matched = true;
+	rcu_read_unlock();
+	return matched;
+}
+
 static bool pm_dir_has_hidden_children(const struct pm_proc_ids *ids,
 					bool legacy, bool check_apps,
 					dev_t dir_dev, u64 dir_ino)
@@ -2080,6 +2390,9 @@ static bool pm_dir_has_hidden_children(const struct pm_proc_ids *ids,
 	const struct pm_app_rules *apps;
 	unsigned int i, first = 0;
 	bool matched = false;
+
+	if (pm_app_hide_parent_match(dir_dev, dir_ino, ids))
+		return true;
 
 	if (legacy) {
 		for (i = 0; i < target_count; i++) {
@@ -2114,7 +2427,7 @@ static int getdents_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct getdents_cb_data *d = (struct getdents_cb_data *)ri->data;
 	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
-	bool legacy, check_apps;
+	bool legacy, check_apps, app_hide;
 
 	if (!user_regs)
 		return 1;
@@ -2125,8 +2438,11 @@ static int getdents_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	check_apps = pm_ids_eligible_for_apps(&d->ids) &&
 		     pm_bloom_test(pm_app_uid_bloom, (u64)d->ids.uid) &&
 		     rcu_access_pointer(pm_active_apps) != NULL;
+	app_hide = READ_ONCE(hide_dirents) &&
+		   rcu_access_pointer(pm_app_hide_target) &&
+		   pm_ids_match_app_hide(&d->ids);
 
-	if (!legacy) {
+	if (!legacy && !app_hide) {
 		const struct pm_app_rules *apps;
 		unsigned int i, first = 0;
 		bool has_dirent_app = false;
@@ -2308,6 +2624,7 @@ static bool pm_dentry_is_hidden(struct dentry *dentry,
 				bool legacy, bool check_apps)
 {
 	const struct pm_app_rules *apps = NULL;
+	const struct hidden_target *app_hide = NULL;
 	struct super_block *sb;
 	struct dentry *cur;
 	dev_t dev;
@@ -2323,12 +2640,15 @@ static bool pm_dentry_is_hidden(struct dentry *dentry,
 	dev = sb->s_dev;
 
 	rcu_read_lock();
+	if (pm_ids_match_app_hide(ids))
+		app_hide = rcu_dereference(pm_app_hide_target);
 	if (check_apps) {
 		apps = rcu_dereference(pm_active_apps);
 		if (!pm_find_app_first(apps, ids->uid, &first))
 			apps = NULL;
 	}
-	if (!pm_dev_has_targets(legacy, apps, ids->uid, first, dev))
+	if (!pm_dev_has_targets(legacy, apps, ids->uid, first, dev) &&
+	    (!app_hide || !app_hide->inode_ok || app_hide->dev != dev))
 		goto out_unlock;
 
 	cur = dentry;
@@ -2348,6 +2668,10 @@ static bool pm_dentry_is_hidden(struct dentry *dentry,
 						goto out_unlock;
 					}
 				}
+			}
+			if (app_hide && pm_inode_matches(app_hide, dev, ino)) {
+				matched = true;
+				goto out_unlock;
 			}
 			if (apps) {
 				for (i = first;
@@ -2462,6 +2786,7 @@ static bool pm_open_err_matches_target(int dfd, const char *name,
 				       bool legacy, bool check_apps)
 {
 	const struct pm_app_rules *apps;
+	struct hidden_target *app_hide;
 	dev_t dir_dev = 0;
 	u64 dir_ino = 0;
 	unsigned int i, first = 0;
@@ -2491,6 +2816,18 @@ static bool pm_open_err_matches_target(int dfd, const char *name,
 						      &targets[i]))
 				return true;
 		}
+	}
+
+	if (pm_ids_match_app_hide(ids) &&
+	    rcu_access_pointer(pm_app_hide_target)) {
+		rcu_read_lock();
+		app_hide = rcu_dereference(pm_app_hide_target);
+		if (app_hide && pm_relpath_matches_target(name, dir_dev, dir_ino,
+						 app_hide)) {
+			rcu_read_unlock();
+			return true;
+		}
+		rcu_read_unlock();
 	}
 
 	if (!check_apps)
@@ -2729,12 +3066,12 @@ MODULE_PARM_DESC(missed,
 static int __init pathmask_init(void)
 {
 	/*
-	 * profile_mode means service.sh owns the ruleset: never fall back to
-	 * the legacy single-path default, which would hide a path nobody
-	 * configured just because the legacy list is empty.
+	 * profile_mode and the internal app-hide target both mean that an empty
+	 * legacy list is intentional: never fall back to the legacy single-path
+	 * default and hide a path nobody configured.
 	 */
 	const char *paths = target_paths[0] ? target_paths
-					   : (profile_mode ? "" : target_path);
+					   : ((profile_mode || pm_app_hide_path[0]) ? "" : target_path);
 	int ret;
 
 	ret = pm_symres_init(&pm_symres, symres, PM_LOG_PREFIX);
@@ -2772,12 +3109,68 @@ static int __init pathmask_init(void)
 		 * through app_profiles; an empty legacy list is then expected
 		 * rather than an error.
 		 */
-		if (!profile_mode) {
+		if (!profile_mode && !pm_app_hide_path[0]) {
 			pr_err(PM_LOG_PREFIX "no valid targets (err=%d)\n", ret);
 			return ret;
 		}
 		pr_info(PM_LOG_PREFIX
-			"no legacy targets; waiting for per-app rules\n");
+			"no legacy targets; waiting for per-app or app-hide rules\n");
+	}
+	ret = 0;
+
+	/* Mark the rule class ready before registering the notifier.  Otherwise
+	 * a direct clockguard rmmod between publication and registration could
+	 * miss the clear and leave an inode rule behind.
+	 */
+	mutex_lock(&pm_app_rules_lock);
+	pm_app_hide_ready = true;
+	mutex_unlock(&pm_app_rules_lock);
+
+	ret = pm_invoke_register_module_notifier(&pm_module_nb);
+	if (ret) {
+		/* The notifier is an optional direct-rmmod safety net.  The
+		 * service still clears app_hide_path before its normal unload;
+		 * keep pathmask usable on kernels where the symbols cannot be
+		 * resolved, and expose the degraded state to root.
+		 */
+		pr_warn(PM_LOG_PREFIX
+			"module notifier unavailable (%d); direct rmmod will not auto-clear app_hide_path\n",
+			ret);
+		pm_module_nb_registered = false;
+		ret = 0;
+	} else {
+		pm_module_nb_registered = true;
+	}
+
+	/* Resolve an insmod-time app-hide request after the VFS helpers exist.
+	 * A missing companion sysfs directory is retryable by the service after
+	 * insmod; it must not prevent the rest of pathmask from loading.
+	 */
+	{
+		char requested[TARGET_TEXT_LEN];
+
+		mutex_lock(&pm_app_rules_lock);
+		if (pm_app_hide_path[0]) {
+			strscpy(requested, pm_app_hide_path, sizeof(requested));
+			ret = pm_app_hide_apply_locked(requested);
+			if (ret && ret != -ENOENT && ret != -ENOTDIR) {
+				pm_app_hide_ready = false;
+				(void)pm_app_hide_apply_locked("");
+				mutex_unlock(&pm_app_rules_lock);
+				if (pm_module_nb_registered) {
+					WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
+					pm_module_nb_registered = false;
+				}
+				pr_err(PM_LOG_PREFIX "cannot resolve app-hide target %s: %d\n",
+				       requested, ret);
+				return ret;
+			}
+			if (ret)
+				pr_warn(PM_LOG_PREFIX
+					"app-hide target %s is not available yet: %d\n",
+					requested, ret);
+		}
+		mutex_unlock(&pm_app_rules_lock);
 	}
 
 	{
@@ -2802,6 +3195,14 @@ static int __init pathmask_init(void)
 		pr_err(PM_LOG_PREFIX
 		       "register_kretprobe(inode_permission) failed: %d\n",
 		       ret);
+		if (pm_module_nb_registered) {
+			WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
+			pm_module_nb_registered = false;
+		}
+		mutex_lock(&pm_app_rules_lock);
+		pm_app_hide_ready = false;
+		(void)pm_app_hide_apply_locked("");
+		mutex_unlock(&pm_app_rules_lock);
 		return ret;
 	}
 	pr_info(PM_LOG_PREFIX "hooked inode_permission\n");
@@ -2817,6 +3218,14 @@ static int __init pathmask_init(void)
 		       "register_kretprobe(vfs_getattr) failed: %d\n",
 		       ret);
 		unregister_kretprobe(&kp_inode_perm);
+		if (pm_module_nb_registered) {
+			WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
+			pm_module_nb_registered = false;
+		}
+		mutex_lock(&pm_app_rules_lock);
+		pm_app_hide_ready = false;
+		(void)pm_app_hide_apply_locked("");
+		mutex_unlock(&pm_app_rules_lock);
 		return ret;
 	}
 	pr_info(PM_LOG_PREFIX "hooked vfs_getattr\n");
@@ -2897,10 +3306,16 @@ static void __exit pathmask_exit(void)
 {
 	unsigned long total_missed = pm_missed_total();
 
+	if (pm_module_nb_registered) {
+		WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
+		pm_module_nb_registered = false;
+	}
 	mutex_lock(&pm_app_rules_lock);
 	pm_app_rules_ready = false;
+	pm_app_hide_ready = false;
 	kvfree(pm_pending_apps);
 	pm_pending_apps = NULL;
+	(void)pm_app_hide_apply_locked("");
 	pm_publish_app_rules(NULL);
 	mutex_unlock(&pm_app_rules_lock);
 
