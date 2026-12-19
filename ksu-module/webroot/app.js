@@ -6734,13 +6734,14 @@ async function applyAppProfileChanges(changes, baseline) {
 		for (const [key, value] of changes) {
 			if (JSON.stringify(profiles.get(key)) !== JSON.stringify(baseline.get(key)))
 				throw new Error(t("同一应用的配置已被修改。请记下未应用的更改，重新打开 WebUI 后再编辑。"));
-			// An empty draft carries no rule; drop it (a converted shared-UID
-			// app leaves one behind) instead of writing a placeholder line.
-			if (!value.enabled && !value.filterDirectory && !value.paths.length)
-				profiles.delete(key);
-			else
-				profiles.set(key, value);
+			profiles.set(key, value);
 		}
+		// A rule without paths installs nothing, whatever its switches say:
+		// deleting the last path, a batch removal, or a converted shared-UID
+		// app would otherwise leave an `app ... 1 1` line behind. Drop every
+		// such entry, including hand-written ones, instead of writing it back.
+		for (const [key, value] of [...profiles])
+			if (!value.paths.length) profiles.delete(key);
 		const result = codec.encodeRules(profiles);
 		if (!result) throw new Error(t("合并后的规则无效或超过上限。"));
 		const hasUidProfiles = [...profiles.keys()].some(key => codec.isUidKey(key));

@@ -2629,6 +2629,7 @@ test("applied app and UID paths can be deleted in the detail editor and stay del
 		page.$("#directoryBackBtn").click();
 		await applyDrafts(page, "内核已确认 1");
 		assert(!/\/data\/local\/tmp\/(keep|session)/.test(bridge.state.onDisk), "deleted paths stay deleted on disk");
+		assert(!bridge.state.onDisk.includes("luna.safe.luna"), "an app left without paths is dropped, not kept as `app ... 1 1`");
 
 		// Batch-written then applied paths are removable too.
 		page.$("#openBatchPathsBtn").click();
