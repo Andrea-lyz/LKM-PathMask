@@ -1,3 +1,35 @@
+# PathMask 2.9.3
+
+## 简体中文
+
+- **无法解析的路径不再导致整批回滚（#24 / #35）**：内核解析逐应用路径返回 `-ENOENT` / `-ENOTDIR` 时（例如 KernelSU 仅向 root 提供的 `/system/bin/su`），该路径会被跳过，其余路径照常提交；其他错误仍会作废整批。`app-profiles.sh` 在日志、`boot_state`（`profile_skipped=`）中记录被跳过的路径与 UID，WebUI 在应用结果、主页状态和详情页"内核已跳过"标记中列出。脚本搭配旧版内核模块时仍整批中止，但会指明是哪条路径、哪个 UID。
+- **配置文件容错与精确报错（#35）**：不属于任何 `app` / `uid` 条目的 `path` 行和同一条目内的重复路径改为忽略并给出带行号的警告，其余规则照常加载，下次"应用到模块"时写回干净的文件。真正格式错误的行仍会拒绝整个文件，但报错为 `invalid app profile configuration: line N: <原因>: <内容>`，并在主页、日志与诊断中显示。
+- **按路径批量设置（#35）**：WebUI 解析配置的规则与 `service.sh` 对齐（含行尾 `\r`、孤立行、重复路径），不再因读取失败让"批量写入草稿"与"应用到模块"一直禁用；按钮无法执行时会说明缺少什么。
+- **删除已应用的路径（#35）**：批量页中仅从本次批量列表移除路径的"删"改名为"移出"，并新增"选中包含这些路径的目标"；同一 UID 同时存在应用规则和 UID 规则时，详情页提示该路径"也在其他规则中生效"。
+- **行为变化**：没有任何路径的应用 / UID 规则（例如删光路径后留下的 `app <user> <pkg> 1 1`）在应用时会从 `app_profiles.conf` 中删除；路径若在稍后才出现（如延迟挂载的存储），需要重新应用一次。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.3 / versionCode 63。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（68/68）、i18n 翻译覆盖（810 条）与逐应用规则 Shell 回归测试（67 项，含模拟内核跳过 / 旧内核 / 其他错误 / 回执不符等用例）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机验证：含 `/system/bin/su` 的规则被内核跳过且其余路径生效、旧内核模块下的精确报错、孤立 / 重复 / 错误行的处理、对普通应用按路径批量写入并应用、删除已应用路径，以及无路径条目的清理。
+- 内核模块有改动（逐应用路径事务的跳过逻辑），请完整更新模块。与 2.9.2 配置兼容，无需迁移。
+
+## English
+
+- **An unresolvable path no longer rolls back the whole batch (#24 / #35)**: when the kernel cannot resolve a per-app path (`-ENOENT` / `-ENOTDIR`, e.g. `/system/bin/su`, which KernelSU only provides to root), that path is skipped and the rest are committed; any other error still voids the batch. `app-profiles.sh` records skipped paths and UIDs in the log and `boot_state` (`profile_skipped=`), and the WebUI lists them in the apply result, the home status and a "Skipped by kernel" badge in the detail editor. With an older kernel module the scripts still abort the whole batch, but name the rejected path and UID.
+- **Tolerant config loading with precise errors (#35)**: `path` lines that belong to no `app` / `uid` entry and repeated paths within one entry are ignored with a line-numbered warning, the remaining rules load, and the next "Apply to module" writes a clean file. Genuinely malformed lines still reject the file, now reported as `invalid app profile configuration: line N: <reason>: <line>` on the home page, in logs and in diagnostics.
+- **Batch-by-path (#35)**: the WebUI parses the config with the same rules as `service.sh` (trailing `\r`, orphan lines, repeated paths), so a read failure no longer leaves "Write batch draft" and "Apply to module" disabled; the button explains what is missing when it cannot run.
+- **Removing applied paths (#35)**: on the batch page, "删", which only dropped a path from the batch list, is now "Drop", with a new "select targets containing these paths" action; when one UID has both an app rule and a UID rule, the detail editor flags paths that are also active in the other rule.
+- **Behaviour change**: app / UID rules without any path (such as an `app <user> <pkg> 1 1` left after deleting every path) are removed from `app_profiles.conf` on apply; a path that only appears later (e.g. late-mounted storage) needs another apply.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.3 / versionCode 63.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (68/68), i18n coverage (810 entries), and per-app profile shell tests (67 cases, including mocked kernel skip / old kernel / other error / receipt mismatch); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified on a OnePlus 13 (`android15-6.6`, KernelSU): a rule containing `/system/bin/su` is skipped by the kernel while the other paths take effect, precise errors with the older kernel module, handling of orphan / repeated / malformed lines, batch-by-path write and apply for an ordinary app, deleting applied paths, and pruning pathless entries.
+- The kernel module changed (skip handling in the per-app path transaction), so update the whole module. Configurations from 2.9.2 require no migration.
+
 # PathMask 2.9.2
 
 ## 简体中文

@@ -6,11 +6,11 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.2** (versionCode **62**). This release explains why
-per-app rules for shared-UID packages are rejected and converts them to UID rules
-in one tap (#32), migrates shared-UID legacy blacklist entries to UID rules, adds a
-package-manager check to diagnostics, and gives clear feedback for saving drafts
-and removing manual UID rules in the WebUI (#33).
+Current release: **v2.9.3** (versionCode **63**). This release keeps a per-app
+batch applying when the kernel cannot resolve one path (it is skipped and
+reported instead of rolling everything back), loads configs with orphan or
+repeated `path` lines with line-numbered warnings, reports bad lines by number,
+and fixes batch-by-path and path deletion in the WebUI (#24 / #35).
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
