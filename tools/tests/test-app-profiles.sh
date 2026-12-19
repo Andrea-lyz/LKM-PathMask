@@ -134,8 +134,34 @@ resolve_case 0 com.example.dup "$RESOLVE_INV" 6 ''
 resolve_case 0 com.example.unique "$WORK/empty-inventory" 3 ''
 printf '  ok resolver distinguishes unique, missing, shared, out-of-range, duplicate and empty inventories\n'
 
-reject 'standalone path' <<'CONF'
-path /data/local/tmp/fixture
+# Orphan and repeated paths are well formed but belong to no new rule: they
+# are ignored with a numbered warning instead of discarding every rule (#24).
+compile <<'CONF'
+# a failed hand-written append left these behind
+path /data/local/tmp/orphan-a
+path /data/local/tmp/orphan-b
+app 0 com.example.notes 1 0
+path /data/local/tmp/sample
+path /data/local/tmp/sample
+app 0 com.example.reader 1 1
+CONF
+[ "$APP_PROFILE_COUNT" = 1 ]
+grep -Fxq '10123 0 /data/local/tmp/sample' "$APP_PROFILE_RULES"
+[ "$(wc -l < "$APP_PROFILE_WARNINGS" | tr -d ' ')" = 3 ]
+grep -Fxq 'line 2: path without a preceding app/uid line: path /data/local/tmp/orphan-a' "$APP_PROFILE_WARNINGS"
+grep -Fxq 'line 3: path without a preceding app/uid line: path /data/local/tmp/orphan-b' "$APP_PROFILE_WARNINGS"
+grep -Fxq 'line 6: duplicate path: path /data/local/tmp/sample' "$APP_PROFILE_WARNINGS"
+printf '  ok orphan and repeated paths are ignored with line-numbered warnings\n'
+compile <<'CONF'
+app 0 com.example.notes 1 0
+path /data/local/tmp/sample
+CONF
+[ ! -s "$APP_PROFILE_WARNINGS" ]
+printf '  ok a clean configuration has no warnings\n'
+
+reject 'malformed orphan path' <<'CONF'
+path relative/orphan
+app 0 com.example.notes 1 0
 CONF
 reject 'comma in a path' <<'CONF'
 app 0 com.example.notes 1 0
@@ -145,15 +171,57 @@ reject 'semicolon in a path' <<'CONF'
 app 0 com.example.notes 1 0
 path /data/local/tmp/sample;name
 CONF
-reject 'duplicate path' <<'CONF'
-app 0 com.example.notes 1 0
-path /data/local/tmp/sample
-path /data/local/tmp/sample
-CONF
 reject 'duplicate profile' <<'CONF'
 app 0 com.example.notes 1 0
 app 0 com.example.notes 0 1
 CONF
+
+# A rejected file names the line, the reason and the (sanitized) content.
+expect_error 'invalid app profile configuration: line 3: invalid path: path /data/local/tmp/sample,name' <<'CONF'
+app 0 com.example.notes 1 0
+# comment
+path /data/local/tmp/sample,name
+CONF
+expect_error 'invalid app profile configuration: line 2: duplicate app entry: app 0 com.example.notes 0 1' <<'CONF'
+app 0 com.example.notes 1 0
+app 0 com.example.notes 0 1
+CONF
+expect_error 'invalid app profile configuration: line 1: invalid uid line: uid 1000 1 1' <<'CONF'
+uid 1000 1 1
+path /data/local/tmp/sample
+CONF
+expect_error 'invalid app profile configuration: line 2: unrecognized line: paths /data/local/tmp/typo' <<'CONF'
+app 0 com.example.notes 1 0
+paths /data/local/tmp/typo
+CONF
+printf 'app 0 com.example.notes 1 0\npath /data/local/tmp/tab\there\n' |
+	expect_error 'invalid app profile configuration: line 2: invalid path: path /data/local/tmp/tab?here'
+{
+	printf 'app 0 com.example.notes 1 0\npath /'
+	awk 'BEGIN { for (i=0; i<120; i++) printf "b"; printf "\n" }'
+} > "$WORK/long-ok.conf"
+# 121-byte paths are valid; only the report is shortened.
+compile < "$WORK/long-ok.conf"
+[ "$APP_PROFILE_COUNT" = 1 ]
+{
+	printf 'app 0 com.example.notes 1 0\nbogus '
+	awk 'BEGIN { for (i=0; i<200; i++) printf "c"; printf "\n" }'
+} > "$WORK/long-bad.conf"
+if compile < "$WORK/long-bad.conf"; then exit 1; fi
+case "$APP_PROFILE_ERROR" in
+	'invalid app profile configuration: line 2: unrecognized line: bogus cccc'*'...') ;;
+	*) printf 'FAIL: long line not shortened: %s\n' "$APP_PROFILE_ERROR" >&2; exit 1 ;;
+esac
+printf '  ok long offending lines are shortened in the report\n'
+# An enabled entry without paths installs nothing and is not an error.
+compile <<'CONF'
+app 0 com.example.reader 1 1
+app 0 com.example.notes 1 0
+path /data/local/tmp/sample
+CONF
+[ "$APP_PROFILE_COUNT" = 1 ]
+[ ! -s "$APP_PROFILE_WARNINGS" ]
+printf '  ok an enabled entry without paths is accepted and installs nothing\n'
 {
 	printf 'app 0 com.example.notes 1 0\npath /'
 	awk 'BEGIN { for (i=0; i<255; i++) printf "a"; printf "\n" }'
@@ -176,24 +244,103 @@ CONF
 APP_PROFILE_PARAM="$WORK/kernel-receipt"
 : > "$APP_PROFILE_PARAM"
 TRACE="$WORK/commands"
-MODE=reject
+# Model of pm_app_profiles_set(): an unresolvable path (-ENOENT/-ENOTDIR)
+# fails its add without poisoning the generation; any other rejected add
+# poisons it so the commit fails. KERNEL=legacy models a .ko that poisons on
+# every failure, KERNEL=stale one that acknowledges a different count.
+KERNEL=current
+MISSING_PATHS=' /system/bin/su /data/local/tmp/gone '
+INVALID_PATHS=' /data/local/tmp/einval '
+K_GEN=''
+K_COUNT=0
+K_REJECTED=0
 pm_write_app_profile() {
 	printf '%s\n' "${1}" >> "$TRACE"
-	case "${1}" in
-		'add '*) [ "$MODE" != reject ] || return 1 ;;
-		'commit '*) if [ "$MODE" = confirm ]; then printf '123 1\n' > "$APP_PROFILE_PARAM"; fi ;;
+	set -- ${1}
+	case "$1" in
+		begin) K_GEN=$2; K_COUNT=0; K_REJECTED=0; return 0 ;;
+		abort) K_GEN=''; return 0 ;;
+	esac
+	[ "$2" = "$K_GEN" ] || return 1
+	case "$1" in
+		add)
+			[ "$K_REJECTED" = 0 ] || return 1
+			K_PATH=$5
+			case "$MISSING_PATHS" in
+				*" $K_PATH "*) [ "$KERNEL" != legacy ] || K_REJECTED=1; return 1 ;;
+			esac
+			case "$INVALID_PATHS" in
+				*" $K_PATH "*) K_REJECTED=1; return 1 ;;
+			esac
+			K_COUNT=$((K_COUNT + 1))
+			;;
+		commit)
+			[ "$K_REJECTED" = 0 ] || return 1
+			[ "$KERNEL" != stale ] || K_COUNT=$((K_COUNT + 7))
+			printf '%s %s\n' "$K_GEN" "$K_COUNT" > "$APP_PROFILE_PARAM"
+			K_GEN=''
+			;;
 	esac
 }
-if pm_apply_app_profiles 123; then exit 1; fi
-grep -Fxq 'abort 123' "$TRACE"
-if grep -Fxq 'commit 123' "$TRACE"; then exit 1; fi
-printf '  ok failed add aborts before commit\n'
-MODE=stale
-printf '122 1\n' > "$APP_PROFILE_PARAM"
-if pm_apply_app_profiles 123; then exit 1; fi
-MODE=confirm
 pm_apply_app_profiles 123
-printf '  ok acknowledgment must match generation and path count\n'
+[ "$(cat "$APP_PROFILE_PARAM")" = '123 1' ] && [ "$APP_PROFILE_COUNT" = 1 ] && [ -z "$APP_PROFILE_SKIPPED" ]
+printf '  ok clean transaction commits and is acknowledged\n'
+
+compile <<'CONF'
+app 0 com.example.notes 1 0
+path /data/local/tmp/keep-a
+path /system/bin/su
+path /data/local/tmp/keep-b
+uid 10571 1 1
+path /data/local/tmp/gone
+path /data/local/tmp/keep-c
+CONF
+: > "$TRACE"
+pm_apply_app_profiles 124
+[ "$(cat "$APP_PROFILE_PARAM")" = '124 3' ] && [ "$APP_PROFILE_COUNT" = 3 ]
+[ "$APP_PROFILE_SKIPPED" = '10123 /system/bin/su
+10571 /data/local/tmp/gone
+' ]
+grep -Fxq 'commit 124' "$TRACE"
+if grep -Fxq 'abort 124' "$TRACE"; then exit 1; fi
+printf '  ok unresolvable paths are skipped and reported while the rest commit\n'
+
+KERNEL=legacy
+: > "$TRACE"
+printf '9 9\n' > "$APP_PROFILE_PARAM"
+if pm_apply_app_profiles 125; then exit 1; fi
+[ "$APP_PROFILE_ERROR" = 'kernel did not accept path 2 for uid 10123 (/system/bin/su)' ]
+grep -Fxq 'abort 125' "$TRACE"
+[ "$(cat "$APP_PROFILE_PARAM")" = '9 9' ] && [ -z "$APP_PROFILE_SKIPPED" ]
+printf '  ok a kernel that poisons on missing paths still rolls back with a precise error\n'
+
+KERNEL=current
+compile <<'CONF'
+app 0 com.example.notes 1 0
+path /data/local/tmp/keep-a
+path /data/local/tmp/einval
+path /system/bin/su
+CONF
+: > "$TRACE"
+if pm_apply_app_profiles 126; then exit 1; fi
+[ "$APP_PROFILE_ERROR" = 'kernel did not accept path 2 for uid 10123 (/data/local/tmp/einval)' ]
+grep -Fxq 'abort 126' "$TRACE"
+[ "$(cat "$APP_PROFILE_PARAM")" = '9 9' ]
+printf '  ok any other rejected path still aborts the whole transaction\n'
+
+KERNEL=stale
+compile <<'CONF'
+app 0 com.example.notes 1 0
+path /data/local/tmp/keep-a
+path /system/bin/su
+CONF
+if pm_apply_app_profiles 127; then exit 1; fi
+[ "$APP_PROFILE_ERROR" = 'kernel did not acknowledge the requested app rules' ]
+KERNEL=current
+printf '122 1\n' > "$APP_PROFILE_PARAM"
+pm_write_app_profile() { printf '%s\n' "${1}" >> "$TRACE"; }
+if pm_apply_app_profiles 123; then exit 1; fi
+printf '  ok acknowledgment must match generation and accepted path count\n'
 
 # Exercise the actual service routes with no device access and a fake insmod.
 # Keep fixed kernel paths out of the test copy and verify the emitted arguments.
@@ -860,9 +1007,10 @@ pm_compile_app_profiles "$SLASH_WORK/slash.conf" "$SLASH_WORK" 1
 grep -Fxq "10123 1 $SLASH_DIR" "$SLASH_WORK/rules"
 APP_PROFILE_PARAM="$WORK/kernel-receipt-path"
 : > "$APP_PROFILE_PARAM"
+# The rejected add poisons the generation, so the commit fails as well.
 pm_write_app_profile() {
 	case "$1" in
-		'add '*) return 1 ;;
+		'add '*|'commit '*) return 1 ;;
 	esac
 	return 0
 }
@@ -891,3 +1039,52 @@ if ls -d "$CONF"/.profile-build.* > /dev/null 2>&1; then
 	exit 1
 fi
 printf '  ok stale staging dirs sweep on boot only and wait retries leave no .profile-build.* leaks\n'
+
+# #24: ignored lines and kernel-skipped paths load the remaining rules and
+# are reported in boot_state and to the WebUI; a broken file names its line.
+cat >> "$BOOT/module/app-profiles.sh" <<'SH'
+
+pm_apply_app_profiles() {
+	cp "$APP_PROFILE_RULES" "$TEST_BOOT/committed"
+	APP_PROFILE_SKIPPED="${TEST_SKIPPED:-}"
+	if [ -n "$APP_PROFILE_SKIPPED" ]; then
+		APP_PROFILE_COUNT=$((APP_PROFILE_COUNT - $(printf '%s' "$APP_PROFILE_SKIPPED" | wc -l)))
+	fi
+}
+SH
+: > "$BOOT/modules"
+KEEP_PATH="$BOOT/keep-target"
+: > "$KEEP_PATH"
+printf '%s\n' "path $BOOT/orphan-a" "path $BOOT/orphan-b" 'app 0 com.example.notes 1 0' \
+	"path $KEEP_PATH" "path $APP_PATH" > "$CONF/app_profiles.conf"
+TEST_SKIPPED="10123 $APP_PATH
+" boot_rules '' > "$BOOT/output" 2>&1
+grep -Fxq 'state=loaded' "$CONF/boot_state"
+grep -Fxq 'profile_ignored=2' "$CONF/boot_state"
+grep -Fxq "profile_ignored_first=line 1: path without a preceding app/uid line: path $BOOT/orphan-a" "$CONF/boot_state"
+grep -Fxq "profile_skipped=10123 $APP_PATH" "$CONF/boot_state"
+grep -Fxq "10123 0 $KEEP_PATH" "$BOOT/committed"
+printf '  ok boot loads the valid rules and records ignored lines and skipped paths\n'
+
+sh "$BOOT/module/service.sh" --check-app-profiles --no-path-check "$CONF/app_profiles.conf" > "$BOOT/output"
+grep -Fxq "app profiles: ignored line 2: path without a preceding app/uid line: path $BOOT/orphan-b" "$BOOT/output"
+printf '  ok --check-app-profiles accepts and lists ignored lines\n'
+
+STAGE_DIR="$CONF/.profile-write.t24"
+mkdir -p "$STAGE_DIR"
+printf '%s\n' 'app 0 com.example.notes 1 0' "path $KEEP_PATH" "path $APP_PATH" > "$STAGE_DIR/candidate"
+: > "$BOOT/modules"
+TEST_SKIPPED="10123 $APP_PATH
+" PATHMASK_PROFILE_REQUEST=4242 PATHMASK_APP_PROFILES_STAGE="$STAGE_DIR/candidate" boot_rules '' > "$BOOT/output" 2>&1
+grep -Fxq "PATHMASK_APP_PROFILES_SKIPPED 10123 $APP_PATH" "$BOOT/output"
+grep -Fxq 'PATHMASK_APP_PROFILES_OK 4242 1' "$BOOT/output"
+[ "$(grep -n 'PATHMASK_APP_PROFILES_SKIPPED' "$BOOT/output" | cut -d: -f1)" -lt "$(grep -n 'PATHMASK_APP_PROFILES_OK' "$BOOT/output" | cut -d: -f1)" ]
+printf '  ok a WebUI apply receives skipped paths before its receipt\n'
+rm -rf "$STAGE_DIR"
+
+printf '%s\n' 'app 0 com.example.notes 1 0' "path $KEEP_PATH" 'path relative/typo' > "$CONF/app_profiles.conf"
+: > "$BOOT/modules"
+boot_rules '' > "$BOOT/output" 2>&1 || true
+grep -Fxq 'state=failed-app-profiles' "$CONF/boot_state"
+grep -Fxq 'detail=invalid app profile configuration: line 3: invalid path: path relative/typo' "$CONF/boot_state"
+printf '  ok a rejected file names the offending line in boot_state\n'
