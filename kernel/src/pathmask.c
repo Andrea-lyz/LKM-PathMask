@@ -1051,6 +1051,20 @@ static bool pm_valid_rule_path(const char *path)
 	return has_component;
 }
 
+/*
+ * A path the kernel cannot resolve is not fatal for its transaction: the
+ * failing add returns the error but leaves the generation usable, and user
+ * space leaves the path out and expects a smaller committed count. Such a
+ * path does not exist for the app either (e.g. KernelSU's /system/bin/su is
+ * only provided to root through syscall hooks and kern_path() never sees it),
+ * so there is nothing to hide. Every other failure still poisons the
+ * generation.
+ */
+static bool pm_app_target_skippable(int err)
+{
+	return err == -ENOENT || err == -ENOTDIR;
+}
+
 /* One path per write, separated from the fixed header by one space. */
 static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 {
@@ -1079,11 +1093,15 @@ static int pm_add_app_target(struct pm_app_rules *apps, char *args)
 			return -EEXIST;
 	}
 
+	/* pm_resolve_target() reports missing helpers as -ENOENT, too. */
+	if (!pm_kern_path || !pm_path_put)
+		return -EOPNOTSUPP;
 	entry = &apps->entries[apps->count];
 	ret = pm_resolve_target(&entry->target, args);
 	if (ret) {
-		pr_warn(PM_LOG_PREFIX "app uid=%u cannot resolve %s: %d\n",
-			uid, args, ret);
+		pr_warn(PM_LOG_PREFIX "app uid=%u cannot resolve %s: %d%s\n",
+			uid, args, ret,
+			pm_app_target_skippable(ret) ? " (skipped)" : "");
 		return ret;
 	}
 	if (!entry->target.inode_ok)
@@ -1186,7 +1204,7 @@ static int pm_app_profiles_set(const char *val, const struct kernel_param *kp)
 		ret = -EINVAL;
 	} else if (!strcmp(command, "add") && args) {
 		ret = pm_add_app_target(next, args);
-		if (ret)
+		if (ret && !pm_app_target_skippable(ret))
 			next->rejected = true;
 	} else if (!strcmp(command, "commit") && !args) {
 		sort(next->entries, next->count, sizeof(next->entries[0]), pm_compare_owner, NULL);
