@@ -4419,7 +4419,7 @@ function normalizeClockguardActionMode(text) {
 }
 
 function normalizeClockguardDenyMode(text) {
-	return firstLine(text || "").trim() === "einval" ? "einval" : "eperm";
+	return firstLine(text || "").trim() === "eperm" ? "eperm" : "einval";
 }
 
 function normalizeClockguardComms(text) {
