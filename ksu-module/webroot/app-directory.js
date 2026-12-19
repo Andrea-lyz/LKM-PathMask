@@ -37,7 +37,7 @@
 		&& a.paths.length === b.paths.length && a.paths.every((path, i) => path === b.paths[i]);
 	const isEmptyDraft = draft => !draft.enabled && !draft.filterDirectory && !draft.paths.length;
 
-	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles, probePaths, readUidOwners, confirmDialog, onDraftChange }) {
+	function mount({ t, readApps, matches, navigate, readProfiles, applyProfiles, canApplyProfiles, probePaths, readUidOwners, confirmDialog, onDraftChange, kernelSkipped }) {
 		const by = id => document.getElementById(id);
 		const codec = window.PathMaskProfileDrafts;
 		if (!codec?.decodeRules || !by("directoryList") || !by("applyProfilesBtn")) return null;
@@ -82,6 +82,10 @@
 		const applyState = by("profileApplyState");
 		const applyButton = by("applyProfilesBtn");
 		let stored = null;
+		// Why `stored` is null (unreadable app_profiles.conf), and the lines
+		// of a readable one that were ignored (orphan / repeated paths).
+		let storedError = "";
+		let storedWarnings = [];
 		let storedRequest = 0;
 		let applying = false;
 		let armed = false;
@@ -168,8 +172,11 @@
 			if (applying || (stored && !force)) return;
 			const token = ++storedRequest;
 			try {
-				const incoming = await readProfiles();
+				const result = await readProfiles();
 				if (token !== storedRequest || applying) return;
+				const incoming = result instanceof Map ? result : result.profiles;
+				storedWarnings = result instanceof Map ? [] : (result.warnings || []);
+				storedError = "";
 				const previous = stored;
 				for (const [key, value] of editing) {
 					if (!saved.has(key) && equal(value, previous?.get(key) ?? emptyDraft()))
@@ -179,14 +186,28 @@
 					if (equal(value, incoming.get(key) ?? emptyDraft())) saved.delete(key);
 				}
 				stored = incoming;
-				if (!armed) applyState.textContent = "";
-			} catch (_) {
+				if (!armed) applyState.textContent = storedWarningText();
+			} catch (error) {
 				if (token !== storedRequest || applying) return;
 				stored = null;
+				storedWarnings = [];
+				storedError = error && error.message ? error.message : String(error || "");
 				disarm();
-				applyState.textContent = t("无法读取模块已有规则，不能应用草稿。可刷新后重试。");
+				applyState.textContent = storedErrorText();
 			}
 			updateApplyButton();
+		}
+
+		function storedErrorText() {
+			return storedError
+				? t("无法读取模块已有规则，不能写入或应用草稿：{0}", [storedError])
+				: t("无法读取模块已有规则，不能应用草稿。可刷新后重试。");
+		}
+
+		function storedWarningText() {
+			if (!storedWarnings.length) return "";
+			return t("app_profiles.conf 中有 {0} 行被忽略，其余规则照常生效；下次「应用到模块」会把它们从文件中移除。{1}",
+				[storedWarnings.length, storedWarnings.slice(0, 3).join("\n")]);
 		}
 
 		async function resolveMissingPathsBeforeApply(changes) {
@@ -365,9 +386,17 @@
 					if (!saved.has(key) && equal(value, previous.get(key) ?? emptyDraft()))
 						editing.set(key, copyDraft(fromDisk(key)));
 				}
-				applyState.textContent = skipped
+				const kernelSkippedText = result.skipped?.length
+					? t("另有 {0} 条路径内核无法解析，已跳过（对应应用本来就看不到它们）：{1}", [
+						result.skipped.length,
+						result.skipped.map(item => `UID ${item.uid} ${item.path}`).join("；"),
+					])
+					: "";
+				applyState.textContent = (skipped
 					? t("已确认 {0} 条逐应用路径；{1} 个草稿的 Android 用户未知，未写入。", [result.pathCount, skipped])
-					: t("内核已确认 {0} 条逐应用路径，配置已保存。", [result.pathCount]);
+					: t("内核已确认 {0} 条逐应用路径，配置已保存。", [result.pathCount]))
+					+ (kernelSkippedText ? "\n" + kernelSkippedText : "");
+				storedWarnings = [];
 				if (current && draft()) detailBaseline = copyDraft(draft());
 				renderList();
 				if (current) paintDetail();
@@ -596,6 +625,47 @@
 			return null;
 		}
 
+		// UID the detail rule applies to, or null (unknown Android user).
+		function currentRuleUid() {
+			const uid = Number(current?.uid);
+			return Number.isSafeInteger(uid) && uid > 0 ? uid : null;
+		}
+
+		function keyRuleUid(key) {
+			if (codec.isUidKey(key)) return codec.uidFromKey(key);
+			const app = entries.find(entry => draftKey(entry) === key);
+			const uid = Number(app?.uid);
+			return Number.isSafeInteger(uid) && uid > 0 ? uid : null;
+		}
+
+		// Other enabled rules (app or manual UID) that hide the same path for
+		// the same UID: deleting it here alone does not unhide it.
+		function otherRulesWithPath(path) {
+			const uid = currentRuleUid();
+			if (uid === null) return [];
+			const keys = new Set([...(stored ? stored.keys() : []), ...saved.keys()]);
+			const labels = [];
+			for (const key of keys) {
+				if (key === selectedKey || keyRuleUid(key) !== uid) continue;
+				const rule = lastSaved(key);
+				if (!rule.enabled || !rule.paths.includes(path)) continue;
+				if (codec.isUidKey(key)) labels.push("UID " + uid);
+				else {
+					const app = entries.find(entry => draftKey(entry) === key);
+					labels.push(app?.label || key.replace(/^\d+:/, ""));
+				}
+			}
+			return labels;
+		}
+
+		// Paths the kernel could not resolve at the last load/apply.
+		function kernelSkippedPath(path) {
+			const uid = currentRuleUid();
+			if (uid === null || typeof kernelSkipped !== "function") return false;
+			const normalized = path.length > 1 ? path.replace(/\/+$/, "") || "/" : path;
+			return (kernelSkipped() || []).some(item => item.uid === uid && item.path === normalized);
+		}
+
 		function paintPaths() {
 			const { paths } = draft();
 			const fragment = document.createDocumentFragment();
@@ -605,6 +675,13 @@
 				main.append(node("code", "", path));
 				const badge = paintPathBadge(path);
 				if (badge) main.append(badge);
+				if (kernelSkippedPath(path)) {
+					const skippedBadge = node("span", "pathProbeBadge miss", t("内核已跳过"));
+					skippedBadge.title = t("内核无法解析此路径，加载时已跳过；对应应用本来就看不到它。");
+					main.append(skippedBadge);
+				}
+				const others = otherRulesWithPath(path);
+				if (others.length) main.append(node("span", "pathProbeBadge glob", t("也在 {0} 中生效", [others.join(", ")])));
 				const remove = node("button", "textButton", t("删"));
 				remove.type = "button";
 				remove.setAttribute("aria-label", t("删除路径") + ": " + path);
@@ -705,9 +782,9 @@
 			const extra = parseExtraUids(batchExtraUids?.value || "");
 			const targetTotal = new Set([...batchSelected, ...extra.uids.map(codec.uidKey)]).size;
 			if (batchSelectedCount) batchSelectedCount.textContent = t("已选 {0} 个", [targetTotal]);
-			const hasPath = batchPaths.length > 0 || !!(batchPathInput && batchPathInput.value.trim());
-			const hasTarget = batchSelected.size > 0 || !!(batchExtraUids && batchExtraUids.value.trim());
-			batchWriteBtn.disabled = applying || !stored || !hasPath || !hasTarget;
+			// Never grey out silently: a click explains what is missing
+			// (paths, targets, or an unreadable app_profiles.conf).
+			batchWriteBtn.disabled = applying;
 		}
 
 		function renderBatchExistingPaths() {
@@ -739,9 +816,11 @@
 			const fragment = document.createDocumentFragment();
 			batchPaths.forEach((path, index) => {
 				const li = node("li");
-				const remove = node("button", "textButton", t("删"));
+				// Only drops the path from this batch; rules change through
+				// "从所选目标移除" + "批量写入草稿".
+				const remove = node("button", "textButton", t("移出"));
 				remove.type = "button";
-				remove.setAttribute("aria-label", t("删除路径") + ": " + path);
+				remove.setAttribute("aria-label", t("从本次批量操作中移出路径") + ": " + path);
 				remove.addEventListener("click", () => {
 					batchPaths.splice(index, 1);
 					renderBatchPaths();
@@ -817,6 +896,7 @@
 			}
 			batchTargetList.replaceChildren(fragment);
 			batchTargetList.hidden = !shown.length;
+			if (!stored && storedError && batchStatus) batchStatus.textContent = storedErrorText();
 			if (batchMore) batchMore.hidden = shown.length === all.length;
 			if (batchTargetStatus) {
 				if (state === "loading") batchTargetStatus.textContent = t("正在加载应用...");
@@ -857,9 +937,22 @@
 			by("batchPathsTitle")?.focus({ preventScroll: true });
 		}
 
+		// Paths of this batch, including one typed but not yet added.
+		function pendingBatchPaths() {
+			const paths = batchPaths.slice();
+			const typed = batchPathInput ? batchPathInput.value.trim() : "";
+			if (typed && codec.validPath(typed) && !paths.includes(typed)) paths.push(typed);
+			return paths;
+		}
+
 		function commitBatchDrafts() {
-			if (!stored || applying) return;
+			if (applying) return;
 			batchStatus.textContent = "";
+			if (!stored) {
+				batchStatus.textContent = storedError ? storedErrorText()
+					: t("正在读取模块已有规则，请稍后再试；如持续出现请点列表页的刷新。");
+				return;
+			}
 			const paths = batchPaths.slice();
 			const pendingPath = batchPathInput ? batchPathInput.value.trim() : "";
 			if (pendingPath) {
@@ -1169,6 +1262,26 @@
 		by("batchSelectVisibleBtn")?.addEventListener("click", () => {
 			for (const item of batchTargetCandidates()) batchSelected.add(item.key);
 			renderBatchTargets();
+		});
+		// Removing applied paths: tick every target whose rule already has them.
+		by("batchSelectContainingBtn")?.addEventListener("click", () => {
+			const paths = pendingBatchPaths();
+			batchStatus.textContent = "";
+			if (!paths.length) {
+				batchStatus.textContent = t("请先添加至少一条隐藏路径。");
+				return;
+			}
+			let count = 0;
+			for (const item of batchTargetCandidates()) {
+				if (lastSaved(item.key).paths.some(path => paths.includes(path))) {
+					batchSelected.add(item.key);
+					count += 1;
+				}
+			}
+			renderBatchTargets();
+			batchStatus.textContent = count
+				? t("已选中 {0} 个包含这些路径的目标。", [count])
+				: t("当前结果中没有包含这些路径的目标。");
 		});
 		by("batchClearTargetsBtn")?.addEventListener("click", () => {
 			batchSelected.clear();

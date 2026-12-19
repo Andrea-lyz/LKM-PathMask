@@ -1201,6 +1201,55 @@ const EN_TEXT = {
 	"监视中": "Watching",
 	"触发 {0}/3 次": "Tripped {0}/3",
 	"{0} 项": "{0} check(s)",
+	// #24 follow-ups: per-app rule load reports and batch/detail editor hints.
+	"要删除已应用的路径：添加或点选这些路径，选择「从所选目标移除」，勾选目标（可用「选中包含这些路径的目标」），批量写入草稿后再「应用到模块」。路径列表里的「移出」只会把路径移出本次批量操作。":
+		"To delete applied paths: add or tap those paths, choose \"Remove from selected targets\", tick the targets (\"Select targets containing these paths\" helps), write the batch draft, then \"Apply to module\". \"Drop\" in the path list only takes a path out of this batch.",
+	"选中包含这些路径的目标": "Select targets containing these paths",
+	"内核无法解析以下 {0} 条路径，已跳过（对应应用本来就看不到它们）：{1}":
+		"The kernel could not resolve these {0} path(s) and skipped them (the apps cannot see them anyway): {1}",
+	"app_profiles.conf 中有 {0} 行被忽略，其余规则照常加载。{1}":
+		"{0} line(s) of app_profiles.conf were ignored; the other rules loaded normally. {1}",
+	"逐应用规则已加载，部分内容被跳过": "Per-app rules loaded, some entries skipped",
+	"逐应用规则未能加载": "Per-app rules failed to load",
+	"service.sh 未提供详情。": "service.sh gave no details.",
+	"路径无效（须以 / 开头，不超过 255 字节，不含逗号、分号或控制字符）":
+		"invalid path (must start with /, at most 255 bytes, no commas, semicolons or control characters)",
+	"app 行格式无效（应为 app <用户> <包名> <0|1> <0|1>）":
+		"invalid app line (expected app <user> <package> <0|1> <0|1>)",
+	"uid 行格式无效或不是普通应用 UID（尾号须在 10000–19999）":
+		"invalid uid line or not an ordinary app UID (last five digits must be 10000–19999)",
+	"同一应用的 app 行重复出现": "the same app appears in more than one app line",
+	"同一 UID 的 uid 行重复出现": "the same UID appears in more than one uid line",
+	"无法识别的行（只允许 app、uid、path 行和 # 注释）":
+		"unrecognized line (only app, uid and path lines and # comments are allowed)",
+	"app / uid 条目超过 1024 个": "more than 1024 app / uid entries",
+	"单个条目的路径超过 256 条": "more than 256 paths in one entry",
+	"已启用的路径总数超过 256 条": "more than 256 enabled paths in total",
+	"path 行前面没有 app / uid 行，不属于任何规则": "path line without a preceding app / uid line; it belongs to no rule",
+	"同一条目内重复的路径": "path repeated within the same entry",
+	"已忽略 app_profiles.conf 第 {0} 行（{1}）：{2}": "Ignored app_profiles.conf line {0} ({1}): {2}",
+	"app_profiles.conf 第 {0} 行无效：{1}。内容：{2}": "app_profiles.conf line {0} is invalid: {1}. Content: {2}",
+	"app_profiles.conf 超过 {0} 字节上限。": "app_profiles.conf exceeds the {0}-byte limit.",
+	"app_profiles.conf 含有 NUL 字节，无法读取。": "app_profiles.conf contains NUL bytes and cannot be read.",
+	"内核拒绝了 UID {0} 的路径 {1}（第 {2} 条），本次规则未生效。":
+		"The kernel rejected path {1} of UID {0} (#{2}); these rules were not applied.",
+	"{0} 的路径当前不存在：{1}": "A path of {0} does not exist right now: {1}",
+	"无法校验现有逐应用配置，未覆盖文件：{0}": "Could not verify the existing per-app config; the file was not overwritten: {0}",
+	"无法读取模块已有规则，不能写入或应用草稿：{0}": "Cannot read the module's existing rules, so drafts cannot be written or applied: {0}",
+	"app_profiles.conf 中有 {0} 行被忽略，其余规则照常生效；下次「应用到模块」会把它们从文件中移除。{1}":
+		"{0} line(s) of app_profiles.conf are ignored; the other rules work normally. The next \"Apply to module\" removes them from the file. {1}",
+	"另有 {0} 条路径内核无法解析，已跳过（对应应用本来就看不到它们）：{1}":
+		"{0} more path(s) could not be resolved by the kernel and were skipped (the apps cannot see them anyway): {1}",
+	"内核已跳过": "Skipped by kernel",
+	"内核无法解析此路径，加载时已跳过；对应应用本来就看不到它。":
+		"The kernel cannot resolve this path and skipped it when loading; the app cannot see it anyway.",
+	"也在 {0} 中生效": "Also active in {0}",
+	"移出": "Drop",
+	"从本次批量操作中移出路径": "Drop path from this batch",
+	"正在读取模块已有规则，请稍后再试；如持续出现请点列表页的刷新。":
+		"Still reading the module's existing rules; try again in a moment, or tap Refresh on the list if this persists.",
+	"已选中 {0} 个包含这些路径的目标。": "Selected {0} target(s) containing these paths.",
+	"当前结果中没有包含这些路径的目标。": "No target in the current results contains these paths.",
 };
 
 /*
@@ -3490,7 +3539,7 @@ function buildInsmodFailureCauseSuggestions(facts) {
 function computeVerdict(facts) {
 	if (["failed-app-profiles", "failed-rule-mode", "failed-upgrade-migration"].includes(facts.bootStateName)) {
 		return { level: FACT_BAD, headline: t(`service.sh 报告 {0}`, [facts.bootStateName]),
-			suggestions: [t(`详情：{0}`, [facts.bootStateDetail || t("无")])] };
+			suggestions: [t(`详情：{0}`, [(facts.bootStateDetail && localizeAppProfileError(facts.bootStateDetail)) || t("无")])] };
 	}
 	if (facts.intentionalEmpty) return { level: FACT_INFO,
 		headline: t("没有启用的应用路径，黑名单不会对任何应用生效。"), suggestions: [] };
@@ -4793,8 +4842,23 @@ function parseWaitSeconds(text) {
 	return DEFAULT_WAIT_SECONDS;
 }
 
+// "PATHMASK_APP_PROFILES_SKIPPED <uid> <path>" lines of a profile apply, or
+// "<uid> <path>" values of boot_state's profile_skipped.
+function parseSkippedProfilePath(text) {
+	const m = /^([0-9]+) (\/.*)$/.exec(String(text || ""));
+	return m ? { uid: Number(m[1]), path: m[2] } : null;
+}
+
+function parseSkippedProfilePaths(output) {
+	return String(output || "").split(/\r?\n/)
+		.map(line => /^PATHMASK_APP_PROFILES_SKIPPED (.*)$/.exec(line)?.[1])
+		.map(parseSkippedProfilePath)
+		.filter(Boolean);
+}
+
 function parseBootState(text) {
-	const out = { state: "", updated: 0, deadline: 0, detail: "", ruleMode: "" };
+	const out = { state: "", updated: 0, deadline: 0, detail: "", ruleMode: "",
+		profileIgnored: 0, profileIgnoredFirst: "", profileSkipped: [] };
 	if (!text) return out;
 	for (const rawLine of text.split(/\r?\n/)) {
 		const line = rawLine.trim();
@@ -4808,6 +4872,12 @@ function parseBootState(text) {
 		else if (key === "deadline") out.deadline = Number.parseInt(value, 10) || 0;
 		else if (key === "detail") out.detail = value;
 		else if (key === "rule_mode") out.ruleMode = value;
+		else if (key === "profile_ignored") out.profileIgnored = Number.parseInt(value, 10) || 0;
+		else if (key === "profile_ignored_first") out.profileIgnoredFirst = value;
+		else if (key === "profile_skipped") {
+			const item = parseSkippedProfilePath(value);
+			if (item) out.profileSkipped.push(item);
+		}
 	}
 	return out;
 }
@@ -4881,6 +4951,24 @@ function scheduleBootPolling(bootState) {
 	}, BOOT_POLL_INTERVAL_MS);
 }
 
+// Per-app rule warnings of a loaded module (boot_state profile_* lines).
+function describeProfileLoadNotes(boot) {
+	const notes = [];
+	if (boot?.profileSkipped?.length) {
+		notes.push(t("内核无法解析以下 {0} 条路径，已跳过（对应应用本来就看不到它们）：{1}", [
+			boot.profileSkipped.length,
+			boot.profileSkipped.map(item => `UID ${item.uid} ${item.path}`).join("；"),
+		]));
+	}
+	if (boot?.profileIgnored > 0) {
+		notes.push(t("app_profiles.conf 中有 {0} 行被忽略，其余规则照常加载。{1}", [
+			boot.profileIgnored,
+			localizeProfileLine(boot.profileIgnoredFirst, true) || boot.profileIgnoredFirst,
+		]));
+	}
+	return notes.join("\n");
+}
+
 function describeBootState(snapshot, moduleLoaded) {
 	const boot = snapshot.bootState;
 	if (!boot || !boot.state) return null;
@@ -4912,8 +5000,16 @@ function describeBootState(snapshot, moduleLoaded) {
 					? t(`还需等待最多 {0} 秒，超时未解析到 UID 会跳过加载。{1}`, [remaining, detailSuffix])
 					: t(`等待已超时，模块可能已跳过加载。{0}`, [detailSuffix]),
 			};
-		case "loaded":
-			return null;
+		case "loaded": {
+			const notes = describeProfileLoadNotes(boot);
+			return notes ? { level: "warn", title: t("逐应用规则已加载，部分内容被跳过"), body: notes } : null;
+		}
+		case "failed-app-profiles":
+			return {
+				level: "bad",
+				title: t("逐应用规则未能加载"),
+				body: boot.detail ? localizeAppProfileError(boot.detail) : t("service.sh 未提供详情。"),
+			};
 		case "already-loaded":
 			return moduleLoaded ? null : {
 				level: "warn",
@@ -5064,6 +5160,11 @@ async function validateConfig(options = {}) {
 	if (stored && savedRuleMode() === "deny") {
 		const result = await probeExec(`sh ${shellQuote(files.service)} --check-app-profiles ${shellQuote(files.appProfiles)}`);
 		if (!result.ok) errors.push(localizeAppProfileError((result.stderr || result.error || t("配置校验未通过")).trim()));
+		else {
+			for (const line of (result.stdout || "").split(/\r?\n/)) {
+				if (/^app profiles: ignored line /.test(line)) warnings.push(localizeAppProfileError(line));
+			}
+		}
 		return showValidation(errors, warnings, throwOnError);
 	}
 	const scope = stored ? configuredRuleScope() : ruleEditorScope();
@@ -6535,12 +6636,51 @@ profile_snapshot() {
 }`;
 }
 
+// Reasons of pm_parse_app_profiles (app-profiles.sh) and of the WebUI codec.
+function localizeProfileLineReason(reason) {
+	const known = {
+		"invalid path": t("路径无效（须以 / 开头，不超过 255 字节，不含逗号、分号或控制字符）"),
+		"invalid app line": t("app 行格式无效（应为 app <用户> <包名> <0|1> <0|1>）"),
+		"invalid uid line": t("uid 行格式无效或不是普通应用 UID（尾号须在 10000–19999）"),
+		"duplicate app entry": t("同一应用的 app 行重复出现"),
+		"duplicate uid entry": t("同一 UID 的 uid 行重复出现"),
+		"unrecognized line": t("无法识别的行（只允许 app、uid、path 行和 # 注释）"),
+		"more than 1024 app/uid entries": t("app / uid 条目超过 1024 个"),
+		"more than 256 paths in one entry": t("单个条目的路径超过 256 条"),
+		"more than 256 enabled paths": t("已启用的路径总数超过 256 条"),
+		"path without a preceding app/uid line": t("path 行前面没有 app / uid 行，不属于任何规则"),
+		"duplicate path": t("同一条目内重复的路径"),
+	};
+	return known[reason] || reason;
+}
+
+// "line <N>: <reason>: <line>" -> readable text, or null.
+function localizeProfileLine(text, ignored) {
+	const m = /^line (\d+): ([^:]+): (.*)$/.exec(String(text || "").trim());
+	if (!m) return null;
+	return ignored
+		? t("已忽略 app_profiles.conf 第 {0} 行（{1}）：{2}", [m[1], localizeProfileLineReason(m[2]), m[3]])
+		: t("app_profiles.conf 第 {0} 行无效：{1}。内容：{2}", [m[1], localizeProfileLineReason(m[2]), m[3]]);
+}
+
 // Turn the English "app profiles: ..." lines of service.sh (APP_PROFILE_ERROR
 // from app-profiles.sh) into readable text. Unknown lines pass through.
 function localizeAppProfileError(text) {
 	return String(text || "").split(/\r?\n/).map((line) => {
 		const body = line.trim().replace(/^app profiles:\s*/, "");
-		let m = /^(\S+) shares UID (\d+) with (.+); use a UID rule \(uid \d+\) instead$/.exec(body);
+		let m = /^invalid app profile configuration: (line .*)$/.exec(body);
+		if (m) return localizeProfileLine(m[1], false) || line;
+		m = /^ignored (line .*)$/.exec(body);
+		if (m) return localizeProfileLine(m[1], true) || line;
+		m = /^invalid app profile configuration: configuration exceeds (\d+) bytes$/.exec(body);
+		if (m) return t("app_profiles.conf 超过 {0} 字节上限。", [m[1]]);
+		if (body === "invalid app profile configuration: configuration contains NUL bytes")
+			return t("app_profiles.conf 含有 NUL 字节，无法读取。");
+		m = /^kernel did not accept path (\d+) for uid (\d+) \((.*)\)$/.exec(body);
+		if (m) return t("内核拒绝了 UID {0} 的路径 {1}（第 {2} 条），本次规则未生效。", [m[2], m[3], m[1]]);
+		m = /^configured path is not available for (\S+): (.*)$/.exec(body);
+		if (m) return t("{0} 的路径当前不存在：{1}", [m[1].replace(/^uid:/, "UID ").replace(/^\d+:/, ""), m[2]]);
+		m = /^(\S+) shares UID (\d+) with (.+); use a UID rule \(uid \d+\) instead$/.exec(body);
 		if (m) return t("{0} 与 {1} 共用 UID {2}，无法按应用单独隐藏。请改用手动黑名单 UID 规则（UID {2}）。", [m[1], m[3], m[2]]);
 		m = /^package (\S+) is not installed for user (\d+)$/.exec(body);
 		if (m) return t("应用 {0} 未在用户 {1} 中安装，无法解析其 UID。", [m[1], m[2]]);
@@ -6560,16 +6700,28 @@ profile_snapshot || exit 22
 printf '%s\n%s' "$fingerprint" "$encoded"`);
 	const match = /^(missing|[a-f0-9]{64})(?:\r?\n([\s\S]*))?$/.exec(output);
 	const codec = window.PathMaskProfileDrafts;
+	let report = null;
 	if (match && codec) {
 		try {
 			const bytes = Uint8Array.from(atob(match[2] || ""), ch => ch.charCodeAt(0));
-			const profiles = codec.decodeRules(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-			if (profiles) return { fingerprint: match[1], profiles };
+			report = codec.decodeRulesReport(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 		} catch (_) {
 			// Invalid encoding is not safe to replace with a newly saved file.
 		}
 	}
-	throw new Error(t("无法校验现有逐应用配置，未覆盖文件。"));
+	if (report?.profiles) {
+		// Ignored lines (orphan / repeated paths) are dropped by the next save.
+		const warnings = report.warnings.map(item => localizeProfileLine(`line ${item.line}: ${item.reason}: ${item.text}`, true));
+		return { fingerprint: match[1], profiles: report.profiles, warnings };
+	}
+	const detail = report?.error
+		? (report.error.line
+			? localizeProfileLine(`line ${report.error.line}: ${report.error.reason}: ${report.error.text}`, false)
+			: report.error.reason)
+		: "";
+	throw new Error(detail
+		? t("无法校验现有逐应用配置，未覆盖文件：{0}", [detail])
+		: t("无法校验现有逐应用配置，未覆盖文件。"));
 }
 
 async function applyAppProfileChanges(changes, baseline) {
@@ -6600,13 +6752,23 @@ async function applyAppProfileChanges(changes, baseline) {
 			if (!rule.enabled || rule.paths.length < 2) return false;
 			return new Set(rule.paths.map(normalizeRulePath)).size !== rule.paths.length;
 		});
+		// service.sh lists each path the kernel could not resolve (and left
+		// out) as PATHMASK_APP_PROFILES_SKIPPED before the receipt; the
+		// receipt then counts only the accepted paths.
+		const ackCountShell = `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+skipped=$(printf '%s\\n' "$output" | grep -c '^PATHMASK_APP_PROFILES_SKIPPED ' || true)`;
 		const ackShell = hasDynamicPaths
-			? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+			? `${ackCountShell}
 [ -n "$ack_count" ] && [ "$ack_count" -ge 0 ] && [ "$ack_count" -le ${codec.maxPaths} ] || exit 27`
 			: (hasUidProfiles || hasDuplicateAfterNorm) && result.pathCount > 0
-				? `ack_count=$(printf '%s\\n' "$output" | sed -n "s/^PATHMASK_APP_PROFILES_OK $request \\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
-[ -n "$ack_count" ] && [ "$ack_count" -ge 1 ] && [ "$ack_count" -le ${result.pathCount} ] || exit 27`
-				: `printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27`;
+				? `${ackCountShell}
+[ -n "$ack_count" ] && [ $((ack_count + skipped)) -ge 1 ] && [ "$ack_count" -le ${result.pathCount} ] || exit 27`
+				: `${ackCountShell}
+if [ "$skipped" = 0 ]; then
+	printf '%s\\n' "$output" | grep -Fxq "PATHMASK_APP_PROFILES_OK $request ${result.pathCount}" || exit 27
+else
+	[ -n "$ack_count" ] && [ $((ack_count + skipped)) -eq ${result.pathCount} ] || exit 27
+fi`;
 
 		const prefix = CONFIGDIR + "/.profile-write.";
 		const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
@@ -6663,16 +6825,17 @@ printf '%s\n' "$output"
 			});
 			const ackMatch = /^PATHMASK_APP_PROFILES_OK [0-9]+ ([0-9]+)$/m.exec(output);
 			const committed = ackMatch ? Number(ackMatch[1]) : -1;
+			const skipped = parseSkippedProfilePaths(output);
 			const ackOk = hasDynamicPaths
 				? (committed >= 0 && committed <= codec.maxPaths)
 				: (hasUidProfiles || hasDuplicateAfterNorm) && result.pathCount > 0
-					? (committed >= 1 && committed <= result.pathCount)
-					: committed === result.pathCount;
+					? (committed >= 0 && committed + skipped.length >= 1 && committed <= result.pathCount)
+					: committed >= 0 && committed + skipped.length === result.pathCount;
 			if (!ackOk)
 				throw new Error(t("没有收到内核生效确认。"));
 			setLogContent("kernel", output);
 			await refreshConfig().catch(() => {});
-			return { profiles, pathCount: committed };
+			return { profiles, pathCount: committed, skipped };
 		} finally {
 			if (!handedOff) await execShell(cleanup).catch(() => {});
 		}
@@ -6684,7 +6847,11 @@ appDirectory = window.PathMaskAppDirectory?.mount({
 	readApps: readInstalledApps,
 	matches: appMatchesQuery,
 	navigate: tab => switchTab(tab, { focus: false }),
-	readProfiles: async () => (await readAppProfileConfig()).profiles,
+	readProfiles: async () => {
+		const { profiles, warnings } = await readAppProfileConfig();
+		return { profiles, warnings };
+	},
+	kernelSkipped: () => lastSnapshot.bootState?.profileSkipped || [],
 	applyProfiles: applyAppProfileChanges,
 	canApplyProfiles: () => savedRuleMode() === "deny" && currentScope() === "deny",
 	probePaths: probePathStatusMap,

@@ -355,6 +355,7 @@
 						<span data-i18n>从所选目标移除</span>
 					</label>
 				</div>
+				<p class="hint" data-i18n>要删除已应用的路径：添加或点选这些路径，选择「从所选目标移除」，勾选目标（可用「选中包含这些路径的目标」），批量写入草稿后再「应用到模块」。路径列表里的「移出」只会把路径移出本次批量操作。</p>
 				<div id="batchAddOptions" class="directoryPanel">
 					<label class="switchRow directorySwitch"><span data-i18n>同时启用所选目标配置</span><input id="batchEnableTarget" type="checkbox" role="switch" checked></label>
 					<label class="switchRow directorySwitch"><span data-i18n>同时开启目录列表过滤</span><input id="batchFilterDir" type="checkbox" role="switch" checked></label>
@@ -369,6 +370,7 @@
 				<div class="batchTargetToolbar">
 					<label class="miniToggle"><input id="batchSystemInput" type="checkbox"><span data-i18n>包含系统应用</span></label>
 					<div class="inlineControls">
+						<button id="batchSelectContainingBtn" type="button" class="textButton" data-i18n>选中包含这些路径的目标</button>
 						<button id="batchSelectVisibleBtn" type="button" class="textButton" data-i18n>全选当前结果</button>
 						<button id="batchClearTargetsBtn" type="button" class="textButton" data-i18n>清空选择</button>
 					</div>
