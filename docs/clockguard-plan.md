@@ -1,0 +1,178 @@
+# ClockGuard（跨进程 POSIX CPU 时钟隔离）落地计划
+
+> 目标仓库：`F:\src\modules\lkm-build-OP13`（PathMask / `procguard` 多 KMI GKI LKM 工程）
+> 关联背景：对抗非特权应用利用 Linux `posix-cpu-timers` 跨进程 CPU 时钟侧信道（如 Zygisk Detector 1.3.11 的 `omk.Probe`）探测 Ommega `keymint` 等后台守护进程与 Keystore2 负载之间的同步 CPU 活动。
+
+---
+
+## 1. 问题与目标
+
+### 1.1 漏洞/侧信道根因
+在 Android GKI 内核的 `kernel/time/posix-cpu-timers.c` 中，动态进程/线程 CPU 时钟编码为有符号 32 位负整数：
+
+```c
+// include/linux/posix-timers.h
+#define CPUCLOCK_PID(clock)        ((pid_t)~((clock) >> 3))
+#define CPUCLOCK_PERTHREAD(clock)  (((clock) & 4) != 0)   // bit 2
+#define CPUCLOCK_WHICH(clock)      ((clock) & 3)          // 0=PROF, 1=VIRT, 2=SCHED, 3=CLOCKFD
+```
+
+当非特权应用调用 `clock_gettime(MAKE_PROCESS_CPUCLOCK(pid, which), &ts)` 或 `clock_getres(...)` 时：
+- Linux 主线对 `posix_cpu_clock_get()` **不做 `hidepid=2` 或 `ptrace_may_access()` 校验**，只要目标 `pid` 存活就返回真实 CPU 纳秒数；
+- 这绕过了 `/proc/<pid>` 的 SELinux 与 `hidepid` 隔离，使任意 App 可在 Keystore2 请求前后全量扫描 `1..32768`，定位与 Keystore2 同步活跃的第三方进程（例如 Ommega `keymint`、`soterta-svc` 等）。
+
+### 1.2 设计目标
+1. **收紧非特权应用的跨进程动态 CPU 时钟读取权限**：对普通应用（`app_id 10000..19999`）与隔离进程（`90000..99999`，含 App Zygote）默认仅放行自身进程与同进程线程的 CPU 时钟；跨进程动态 CPU 时钟返回统一错误码。
+2. **不污染用户态输出缓冲 `*tp`**：拦截必须在内核写入 `timespec` 之前生效，防止检测器通过哨兵值发现“返回错误但 `*tp` 被改写”。
+3. **零 vDSO 热路径影响**：标准 `CLOCK_MONOTONIC` / `CLOCK_REALTIME` / `CLOCK_BOOTTIME` 走用户态 vDSO，不进 syscall，避免出现类似 `faccessat` 的时序指纹。
+4. **复用现有多 KMI 构建与验证体系**：兼容 `android12-5.10` 至 `android17-6.18` 全矩阵，支持 WebUI「防护」页热加载/热开关，提供 `qemu-smoke` 自动化断言。
+
+---
+
+## 2. 模块形态决策：独立伴生模块 `clockguard.ko`
+
+参照 [procguard.c](../kernel/src/procguard.c) 与 [package_ksu.sh](../tools/package_ksu.sh) 的伴生模式，推荐作为**独立伴生模块 `clockguard.ko`**（而非塞进 `pathmask.ko` 或强耦合进 `procguard.ko`）：
+
+| 考量点 | 独立 `clockguard.ko`（推荐） | 合并进 `procguard.ko` |
+|---|---|---|
+| 故障隔离 | 加载/卸载独立，不影响 `in_group_p` 防护 | 任一 kprobe 失败牵连另一个 |
+| 符号依赖 | 若需 `KallRecon` 解析同线程组查询，只链接到 `clockguard.ko`，保持 `procguard.ko` 零外部依赖 | `procguard.ko` 体积与符号复杂度上升 |
+| 开关粒度 | WebUI「防护」页独立开关，无需重启 `pathmask` 或 `procguard` | 需通过参数热切，无法独立卸载 |
+| 打包方式 | 与 `procguard.ko` 走同一套自动发现与容错逻辑 | 少一个 `.ko` 文件 |
+
+---
+
+## 3. 内核实现方案（`kernel/src/clockguard.c`）
+
+### 3.1 Hook 点选择
+Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相同模式，避开 ThinLTO 静态函数内联与 `.llvm.<hash>` 重命名问题）：
+
+| 符号 | 必需性 | 作用 |
+|---|---|---|
+| `__arm64_sys_clock_gettime` | 必需 | 拦截 64 位 `clock_gettime(clk_id, tp)` |
+| `__arm64_sys_clock_getres` | 必需 | 拦截 64 位 `clock_getres(clk_id, res)`，保持与 `clock_gettime` 一致 |
+| `__arm64_sys_timer_create` | 建议（容错注册） | 堵住通过 `timer_create(MAKE_PROCESS_CPUCLOCK(pid, ...))` 探测 PID 存在性的旁路 |
+| `__arm64_compat_sys_clock_gettime` / `__arm64_compat_sys_clock_gettime32` | 可选（容错注册） | 覆盖 32 位 compat 进程（老内核缺其一时跳过不报错） |
+
+> 为什么不选 `posix_cpu_clock_get`：该函数为 `static`，在 GKI ThinLTO 下可能带有 `.llvm.*` 后缀或受跨版本签名变动影响；而 `__arm64_sys_clock_gettime` 直接位于 `sys_call_table`，全系 GKI 5.10–6.18 100% 存在且签名恒为 `(const struct pt_regs *regs)`。
+
+### 3.2 放行边界（防止触发检测器自检 `gate` 与自身时钟校验）
+读取 `user_regs = (struct pt_regs *)regs->regs[0]` 与 `clockid_t clk = (clockid_t)(s32)user_regs->regs[0]` 后，按顺序快速放行：
+
+1. **总开关关闭**：`!block_cross_proc` → 放行。
+2. **特权/系统调用者**：
+   - 仅限制普通应用与隔离进程：`app_id = uid % 100000` 满足 `(app_id >= 10000 && app_id <= 19999) || (app_id >= 90000 && app_id <= 99999)`（同时检查 `current_uid()` / `current_euid()`）。
+   - `root (0)`、`system (1000)`、`keystore (1017)`、`shell (2000)`、原厂 HAL 与系统服务默认一律放行，避免误伤 `perfetto` / `simpleperf` / `system_server` 诊断功能。
+3. **非动态 CPU 时钟**：
+   - `clk >= 0`（所有标准 POSIX 时钟，含 `CLOCK_PROCESS_CPUTIME_ID=2`、`CLOCK_THREAD_CPUTIME_ID=3`）→ 放行。
+   - `(clk & 3) == 3`（`CLOCKFD`，如 PTP / 动态 fd 时钟）→ 放行。
+4. **自身进程 / 自身线程别名**：
+   - `pid_t target = (pid_t)~(clk >> 3)`。
+   - `target <= 0`（`0` 为 POSIX 规定的“当前进程/线程”别名，负数为非法值交给内核原样返回 `-EINVAL`）→ 放行。
+   - 非 `PERTHREAD`（进程时钟）：`target == task_tgid_vnr(current)` → 放行。
+   - `PERTHREAD`（线程时钟）：
+     - `target == task_pid_vnr(current)` → 放行；
+     - 同进程其他线程：在 `rcu_read_lock()` 下调用经 `KallRecon` 解析的 `find_task_by_vpid(target)`（若不可用则回退仅放行自身线程），若找到且 `same_thread_group(task, current)` → 放行。
+     - 这样既满足检测器对自身多线程的 `self_clock_row` / `self_process_clock_alias_ids` / `self_process_clock_resolution` 校验，又彻底封死跨进程 TID 窥探。
+
+### 3.3 拦截执行机制（无缓冲污染、无休眠）
+
+提供两种返回码模式，通过模块参数 `deny_errno` 控制（默认 `-EINVAL` 或 `-EPERM`，推荐实测验证后固化默认值）：
+
+- **模式 1：返回 `-EINVAL`（最轻、纯 `kprobe`，无 `kretprobe` 返回跳板）**
+  - 在 `kprobe.pre_handler` 中命中跨进程动态时钟时，将 `user_regs->regs[0]` 改写为固定无效时钟 ID（例如 `MAKE_PROCESS_CPUCLOCK(INT_MAX, 0)`，或 `(clockid_t)-1` 中非 CLOCKFD 且不存在的超大 PID）。
+  - 随后原厂 `__arm64_sys_clock_gettime` 正常执行，立即走不存在 PID 的快速错误路径返回 `-EINVAL`，**完全不写用户态 `*tp` 缓冲**，且行为与检测器对照组 `absent_pid=2147483647` 完全同源。
+- **模式 2：返回 `-EPERM`（显式权限收紧语义）**
+  - 使用 `kretprobe`：`entry_handler` 先把 `user_regs->regs[0]` 改写为无效时钟 ID（防止内核提前写入 `*tp`）并标记 `d->matched = true`；`exit_handler` 中 `regs_set_return_value(regs, -EPERM)`。
+  - 更符合“内核安全加固拒绝跨进程时钟权限”的语义，对应检测器上报中的 `scan_permission_denied` 与 `cross_process_clock_support_is_kernel_dependent: true`。
+
+> 推荐：**默认同时支持两种模式**（采用 `kretprobe` 入口改写参数；当配置为 `einval` 时出口不做覆盖，配置为 `eperm` 时出口改写 `-EPERM`），便于真机实测比对检测器服务端的具体判定口径。
+
+### 3.4 可选扩展：精准 PID 模式 vs 通用隔离模式
+- **默认（`mode=all`，推荐）**：屏蔽调用者进程之外的所有跨进程动态 CPU 时钟。优点：无需感知 Ommega `keymint` 重启后的 PID 变化，一次性覆盖 `keymint`、`resetprop` helper、`soterta-svc`、`daemon` 及其他后台模块。
+- **可选保留接口（`mode=pids` + `hidden_pids`）**：仅当未来有实测证据表明检测器强制要求 `family_count > 0` 时再启用。由用户态把受保护 PID 列表写入只读/root 可写参数，命中时仅对指定 PID 返回 `-EINVAL`。注意该模式存在被 `process_vm_writev` / `pidfd_open` 交叉比对出存在性矛盾的风险，不作为默认项。
+
+### 3.5 模块参数与安全卫生
+所有 `/sys/module/clockguard/parameters/*` 参数权限统一使用 **`0600` / `0400`**（仅 root 可读写，普通 App 不可读）：
+
+| 参数 | 权限 | 默认值 | 说明 |
+|---|---|---|---|
+| `block_cross_proc` | `0600` | `1` | 热开关（无需 `rmmod`） |
+| `deny_mode` | `0600` | `"einval"`（可选 `"eperm"`） | 拦截返回码策略（v2.9.4 起默认 einval，见 §7） |
+| `scope_mode` | `0600` | `"apps"`（可选 `"deny"`） | `apps`=全部非特权 App+隔离进程；`deny`=仅针对指定 UID 列表 |
+| `deny_uids` | `0600` | `""` | `scope_mode=deny` 时的目标 UID 列表 |
+| `blocked_hits` | `0400` | 只读计数 | 累计拦截次数 |
+| `frozen_hits` | `0400` | 只读计数 | 累计冻结次数 |
+| `frozen_slots` | `0400` | 只读计数 | 当前快照槽数 |
+| `freeze_overflow` | `0400` | 只读计数 | 槽位被活目标占满时透传真实值的次数（Top3 告警 counters，见 §7） |
+| `missed` | `0400` | 只读计数 | `kretprobe.nmissed` 监控 |
+
+---
+
+## 4. 工程集成清单（`lkm-build-OP13` 改动点）
+
+| 序号 | 文件 | 改动说明 |
+|---|---|---|
+| 1 | `kernel/src/clockguard.c` | 新增内核模块源码（`__arm64_sys_clock_gettime` / `clock_getres` / 可选 `timer_create`，含 `KallRecon` 解析 `find_task_by_vpid`） |
+| 2 | `kernel/Makefile` | `obj-m` 增加 `clockguard.o`，`clockguard-y := src/clockguard.o $(DEPS_OBJS_ALL)` |
+| 3 | `.github/workflows/build-lkm.yml` & `ddk-lkm.yml` | 编译产物收集与上传增加 `<kmi>_clockguard.ko`，覆盖 5.10–6.18 全 KMI 矩阵 |
+| 4 | `tools/package_ksu.sh` | 参照 `PROCGUARD_KO` 逻辑新增可选 `CLOCKGUARD_KO` 自动发现与打包至 `clockguard.ko` |
+| 5 | `ksu-module/clockguard.conf` & `ksu-module/service.sh` | 新增持久化配置 `/data/adb/pathmask/clockguard.conf`（默认关闭，热加载/卸载逻辑与 `procguard.ko` 一致，不重启 `pathmask.ko`） |
+| 6 | `ksu-module/uninstall.sh` | 卸载时 `rmmod clockguard` |
+| 7 | `ksu-module/webroot/` | 在「防护」页新增「跨进程 CPU 时钟防护（ClockGuard）」开关卡片、拦截返回码模式选择、运行状态与 `blocked_hits` 展示 |
+| 8 | `tools/qemu-smoke/` | 在 `init` 冒烟脚本中增加 ClockGuard 断言用例 |
+
+---
+
+## 5. 验证计划
+
+### 5.1 QEMU 跨 KMI 自动化冒烟（`tools/qemu-smoke/`）
+编写一个极小的静态 C 测试程序（随 busybox initramfs 打包）在每个 KMI（5.10 / 5.15 / 6.1 / 6.6 / 6.12 / 6.18）上执行 6 项断言：
+1. **insmod / rmmod 健康**：正常加载、注册全部必需探针、卸载无 oops/泄漏；
+2. **root 放行**：`uid=0` 读子进程 `MAKE_PROCESS_CPUCLOCK(child_pid, 2)` 成功返回 `0`；
+3. **非特权自身放行**：`setuid(10123)` 后读 `CLOCK_MONOTONIC`、`CLOCK_PROCESS_CPUTIME_ID`、`MAKE_PROCESS_CPUCLOCK(0, 0/1/2)`、`MAKE_PROCESS_CPUCLOCK(getpid(), 0/1/2)`、同进程另一线程 `MAKE_THREAD_CPUCLOCK(sibling_tid, 2)` 均返回 `0` 且 `clock_getres` 正常；
+4. **跨进程拦截**：`uid=10123` 读父进程/PID 1/其他进程 `MAKE_PROCESS_CPUCLOCK(other_pid, 0/1/2)` 与 `clock_getres` 均返回 `-1`（`errno == EPERM` 或 `EINVAL`，匹配 `deny_mode`）；
+5. **无缓冲污染**：调用前将 `struct timespec ts = {0x55aa55aa, 0x12345678}`，跨进程调用失败后断言 `ts` 原封未动；
+6. **热开关生效**：写 `0` 到 `/sys/module/clockguard/parameters/block_cross_proc` 后再次跨进程读取恢复成功，写 `1` 再次拦截。
+
+### 5.2 A 端真机验证（不在 B 端执行）
+1. 在 OnePlus 13（A 端，KMI `android15-6.6`）加载 `clockguard.ko`，确认 `dmesg` 无 `nmissed` 激增、系统日常流畅度无回归；
+2. 确认正常应用、BiometricPrompt、Keystore2、Ommega 远程中继均不受影响；
+3. 分别测试 `deny_mode=eperm` 与 `deny_mode=einval` 在目标检测器下的表现，确认 Ommega `keymint` PID 不再出现在跨进程时钟活跃列表中，同时自身时钟校验与 `gate` 不报异常。
+
+---
+
+## 6. 分阶段实施里程碑
+
+- **M1（内核最小可用）**：实现 `kernel/src/clockguard.c` + `Makefile`，在本地/CI 编过 `android15-6.6` 与全 KMI 矩阵，通过 `qemu-smoke` 全部 6 项断言。
+- **M2（模块与 WebUI 集成）**：接入 `package_ksu.sh`、`service.sh`、`uninstall.sh` 与 WebUI「防护」页，支持零重启热开关与状态诊断。
+- **M3（真机回归与策略定型）**：在 A 端真机对比 `eperm` vs `einval` 表现，定型默认策略并补充发版说明。
+
+---
+
+## 7. 反检测加固（Top1–Top5，分支 `fix/clockguard-stealth-hardening`）
+
+依据"普通 App 检测者视角"评估报告（F1–F10 / B1–B3）实施的加固，均已在 QEMU 全 KMI 矩阵验证：
+
+| 加固项 | 改动位置 | 消除的检测面 |
+|---|---|---|
+| **Top1** 目标 uid 排除 | `cg_task_matches_target()` 开头：App/isolated uid 或与调用者同 uid 的进程一律不算目标 | F1（改名子进程探测）、F4 槽位制造 |
+| **Top2** timer/nanosleep 虚拟化 | `posix_cpu_timer_create` 入口把命中目标的定时器改指到永久睡眠 kthread `cg_sleeper` 的（恒定）CPU 时钟；`posix_cpu_timer_set` 入口对 TIMER_ABSTIME 按 `O = S − K` 归一化；`__arm64_sys_clock_nanosleep` **及 `__arm64_sys_clock_nanosleep_time32`**（32 位任务的实际入口，GKI arm64 没有 `__arm64_compat_sys_clock_*` 符号）入口改写用户 clockid（abstime 先换算成相对请求，含 old_timespec32 换算） | F2（timer 读真实 CPU 时间）、F3（nanosleep 旁路，含 32 位） |
+| **Top3** 快照槽只回收死槽 | `cg_get_freeze_slot_locked()`：活目标槽位永不 LRU 淘汰，只回收进程已退出/start_time 变化的死槽；全满时透传并计数 `freeze_overflow` + 限频告警 | F4（LRU 冲刷） |
+| **Top4** 命中/未命中同路径 | freeze 下受限调用者的跨进程读取统一安装返回探针；未命中走 `CG_DATA_NONE`，exit 里执行与命中快路径相同的"取锁 + hint 空探测"（B2 进一步拉平耗时）；槽位查找加 16 项 direct-mapped hint 缓存 | F5（计时预言机，大幅缩小差值）；F6 部分缓解 |
+| **B3** 取消跨时钟钳位 | `cg_freeze_init_clock_locked` 不再强制 VIRT≤PROF≤SCHED：每个时钟独立冻结在自己的首次采样真实值（旧钳位会强制出纳秒级完全相等的 PROF/SCHED，原生内核几乎不产生，是确定性指纹 F7） | F7（钳位数值异常） |
+| **Top5** block/syscall 后端收敛 | block 默认 `einval`；仅在"原生本应成功"时才 neutralize（不存在 PID、非 leader TID、同线程组、同 uid 一律走原生路径）；同 uid 目标放行；新增 `posix_cpu_clock_set` / `__arm64_sys_clock_settime` 钩子保持 settime 与 gettime 错误码一致；freeze 模式在 posix 探针不可用时拒绝加载、运行时禁止切回 syscall 后端；`maxactive` 提到 256；写回用户缓冲失败返回 `-EFAULT` | B1/B2/B3（errno 指纹与自相矛盾）、F9（用户缓冲区投毒/静默泄漏） |
+
+### 已知残余风险（已文档化，待真机评估）
+
+1. **Top2 降级路径**：TIMER_ABSTIME 在该目标**首次** `clock_gettime` 之前就被设置时，快照尚不存在，set 钩子跳过归一化（定时器仍被重定向，不泄漏真实值，但 `timer_gettime` 推出的"现在"与之后的冻结值差一个常量偏移）。相对定时器不受影响。
+2. **Top3 溢出策略为 fail-open**：128 个槽位全部被活目标占满时透传真实值并计数告警。Top1 后普通 App 无法制造槽位，实际不可达；误配置超宽 `target_comms` 时可能触发。
+3. **Top4 残余时序差**：未命中 exit 已改为与命中快路径相同的"取锁 + hint 空探测"，剩余差值主要来自命中路径的写回和首次读的建槽全扫描（约数十纳秒量级）；`maxactive` 耗尽（`missed` 计数）时命中调用仍会漏网透传真实值。注意空探测让 `cg_freeze_lock`覆盖所有受限跨进程读取（含 PID 扫描），锁竞争只发生在受限（App）调用者之间——正是被征税的攻击路径。
+4. **block 模式本质上仍可被 B1 一步检测**（读 PID 1 必然返回错误而非 0），不适合需要隐身的场景——已在 WebUI/文档中说明。
+5. 模式热切换时，freeze 期间创建的已重定向定时器不会被追溯修改（其时钟已指向 sleeper kthread，无真实值泄漏，仅与 block 策略不一致）。
+6. **已修复（本轮追加）**：32 位 `clock_nanosleep` 旁路——新增 `__arm64_sys_clock_nanosleep_time32` 探针（7 个 KMI 的 System.map 均确认符号存在，QEMU 全矩阵 `hooked=8` 注册成功）；F7 钳位数值异常——跨时钟钳位已移除。32 位任务的实际行为（_time32 入口的参数布局、old_timespec32 换算）因冒烟套件没有 32 位二进制而**待真机/32 位测试程序验证**。
+
+### 验证状态
+
+- **已验证**（QEMU `tools/qemu-smoke`，GKI 裸内核 + busybox）：全 7 个 KMI（android12-5.10 ~ android16-6.12）编译通过、insmod/ rmmod 健康、`missed=0`；原有 freeze/freeze-pid/full/expect-einval/scope-deny/toggle 用例全部通过；新增反向用例 `freeze-f1`（Top1）、`freeze-f2`（Top2相对+abstime 一致性）、`freeze-f4`（Top3 抗冲刷，overflow 计数符合预期）全部通过。过程中捕获并修复一处 CFI panic（`cg_sleeper_start` 间接调用缺 `__nocfi`）。第二轮（B2 空探测 / B3 去钳位 / compat nanosleep）后全矩阵再次全绿，`hooked=8`（6 个 posix + 2 个 nanosleep syscall 入口）。
+- **待真机验证**：F5/F6 的实际纳秒级时序差、SELinux 下 `/proc/modules`/`/sys/module` 等环境痕迹的可见性、`do_cpu_nanosleep` 内联情况（syscall 入口改写已不依赖它）、PROF/VIRT 计时粒度、32 位 compat 路径。
