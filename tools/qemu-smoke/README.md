@@ -1,0 +1,98 @@
+# PathMask QEMU 冒烟测试
+
+跨 KMI 验证 `pathmask.ko` 能否正常 insmod、解析 target_paths、过滤 getdents
+返回值的最小化测试。**不需要 Android userspace、KernelSU、刷机**，只用 GKI
+裸内核 + busybox initramfs，单轮 < 30 秒。
+
+## 用途
+
+- 改完代码后做"换 KMI 不会编译失败、不会 insmod 崩、hook 能挂上"的 30 秒
+  门槛验证。
+- CI 矩阵 build 完每个 KMI 自动跑一遍，发版前拦回归。
+- **不能**替代真机：FUSE/sdcardfs、SELinux、scope_mode=deny + UID 过滤、
+  OEM 私有挂载这些场景这里测不到。
+
+## 一次性环境准备
+
+需要 WSL2 (Ubuntu 推荐) 或裸 Linux。Windows 主机：
+
+```powershell
+wsl --install -d Ubuntu-24.04
+```
+
+然后在 WSL 里：
+
+```bash
+sudo apt update
+sudo apt install -y qemu-system-arm cpio gzip curl
+```
+
+## 目录布局
+
+```
+tools/qemu-smoke/
+├── README.md            ← 你正在看
+├── init                 ← initramfs 里的 PID 1 测试脚本
+├── setup.sh             ← 一次性准备 (拷 Image / 拉 busybox / 拉 .ko)
+├── build-initramfs.sh   ← 把 busybox + ko + init 打包成 initramfs
+├── run-qemu.sh          ← 起 QEMU 跑一个 KMI 的测试
+├── run-all.sh           ← 跑全部 KMI 的矩阵
+└── work/                ← 自动生成 (kernels/ modules/ initramfs / busybox)
+```
+
+`work/` 在 .gitignore 里，里面才放真正的内核镜像和模块，仓库本身不臃肿。
+
+## 第一次跑
+
+```bash
+cd tools/qemu-smoke
+
+# 把 Image 从 Windows 路径拷过来 + 下载 busybox + 拉对应 KMI 的 .ko
+./setup.sh /mnt/e/我开发的模块/Test
+
+# 跑单个 KMI
+./run-qemu.sh android13-5.15
+
+# 或者跑全部
+./run-all.sh
+```
+
+`setup.sh` 在第一次执行时：
+
+- 自动遍历你给的 Windows 目录，按子目录名识别 KMI，拷 Image 到
+  `work/kernels/<kmi>/Image`。
+- 下载 busybox-aarch64 静态二进制到 `work/busybox`（约 1.1 MB）。
+- 对每个 KMI 检查 `work/modules/<kmi>_pathmask.ko`：本地有就用，没有就
+  从 GitHub Release `pathmask-latest` 自动拉。
+
+后续你本地 build 出新 .ko 直接覆盖到 `work/modules/<kmi>_pathmask.ko` 即可。
+
+## 测试做了什么
+
+`init` 在 initramfs 里跑下面这套：
+
+1. mount /proc /sys /dev
+2. 创建 `/test/visible` 和 `/test/hidden` 两个目录
+3. `insmod pathmask.ko target_paths=/test/hidden`
+4. 读 `/sys/module/pathmask/parameters/resolved_count`，断言 = 1
+5. `ls /test/`，断言看不到 `hidden`、看得到 `visible`
+6. `stat /test/hidden`，断言 ENOENT
+7. `dmesg | grep pathmask:`，打印 hook 注册日志
+8. `poweroff -f` 让 QEMU 退出
+
+每一步 PASS / FAIL 都打到串口，run-qemu.sh 抓串口输出，按 `=== TEST EXIT 0 ===`
+判断成败。
+
+## 退出码
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 全部断言通过 |
+| 1 | 有断言失败（看输出确定哪一步） |
+| 124 | QEMU 60 秒超时（内核可能没起来或者死循环） |
+| 其它 | 环境问题 (qemu 没装、Image 找不到、busybox 缺) |
+
+## 调试
+
+启动 QEMU 时加 `-s -S` 让它停在 entry 等 gdb，配合 `vmlinux` 可以单步。
+本套件没默认开因为 `vmlinux` 一份 443 MB，按需自己加。
