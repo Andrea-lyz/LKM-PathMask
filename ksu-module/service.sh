@@ -153,6 +153,14 @@ log_e() {
 	log -p e -t "$LOG_TAG" "$*"
 }
 
+log_w() {
+	log -p w -t "$LOG_TAG" "$*"
+}
+
+# Extra "key=value" lines (already formatted, one per line) appended to the
+# next boot_state write; used for per-app rule warnings of a loaded module.
+BOOT_STATE_EXTRA=""
+
 write_boot_state() {
 	STATE="$1"
 	DETAIL="$2"
@@ -166,6 +174,7 @@ write_boot_state() {
 		[ -n "$DEADLINE" ] && printf 'deadline=%s\n' "$DEADLINE"
 		[ -n "$DETAIL" ] && printf 'detail=%s\n' "$DETAIL"
 		[ -n "$RULE_MODE" ] && printf 'rule_mode=%s\n' "$RULE_MODE"
+		[ -n "$BOOT_STATE_EXTRA" ] && printf '%s' "$BOOT_STATE_EXTRA"
 	} > "$BOOT_STATE_PATH" 2>/dev/null || true
 }
 
@@ -892,6 +901,7 @@ profile_cleanup() {
 	[ -n "$PROFILE_WORK" ] || return 0
 	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/raw-rules" \
 		"$PROFILE_WORK/rules" "$PROFILE_WORK/groups-seen" "$PROFILE_WORK/groups-ok" \
+		"$PROFILE_WORK/parse-diag" "$PROFILE_WORK/warnings" \
 		"$PROFILE_WORK"/user-* 2>/dev/null || true
 	rmdir "$PROFILE_WORK" 2>/dev/null || true
 	PROFILE_WORK=""
@@ -909,6 +919,45 @@ profile_compile() {
 	pm_compile_app_profiles "$1" "$PROFILE_WORK" "$2"
 }
 
+# Log the configuration lines the compiler ignored and remember them for
+# boot_state (profile_ignored=<count> plus the first one).
+profile_report_ignored() {
+	PROFILE_IGNORED_COUNT=0
+	PROFILE_IGNORED_FIRST=""
+	[ -s "${APP_PROFILE_WARNINGS:-}" ] || return 0
+	while IFS= read -r PROFILE_IGNORED_LINE; do
+		PROFILE_IGNORED_COUNT=$((PROFILE_IGNORED_COUNT + 1))
+		[ -n "$PROFILE_IGNORED_FIRST" ] || PROFILE_IGNORED_FIRST="$PROFILE_IGNORED_LINE"
+		log_w "app profiles: ignored $PROFILE_IGNORED_LINE"
+	done < "$APP_PROFILE_WARNINGS"
+}
+
+# boot_state lines describing ignored lines and kernel-skipped paths.
+profile_boot_extra() {
+	BOOT_STATE_EXTRA=""
+	if [ "${PROFILE_IGNORED_COUNT:-0}" -gt 0 ]; then
+		BOOT_STATE_EXTRA="profile_ignored=$PROFILE_IGNORED_COUNT
+profile_ignored_first=$PROFILE_IGNORED_FIRST
+"
+	fi
+	[ -n "${APP_PROFILE_SKIPPED:-}" ] || return 0
+	PROFILE_SKIPPED_REST="$APP_PROFILE_SKIPPED"
+	while [ -n "$PROFILE_SKIPPED_REST" ]; do
+		PROFILE_SKIPPED_LINE="${PROFILE_SKIPPED_REST%%
+*}"
+		case "$PROFILE_SKIPPED_REST" in
+			*'
+'*) PROFILE_SKIPPED_REST="${PROFILE_SKIPPED_REST#*
+}" ;;
+			*) PROFILE_SKIPPED_REST="" ;;
+		esac
+		[ -n "$PROFILE_SKIPPED_LINE" ] || continue
+		log_w "app profiles: kernel cannot resolve path for uid ${PROFILE_SKIPPED_LINE%% *}, skipped: ${PROFILE_SKIPPED_LINE#* }"
+		BOOT_STATE_EXTRA="${BOOT_STATE_EXTRA}profile_skipped=$PROFILE_SKIPPED_LINE
+"
+	done
+}
+
 profile_fail() {
 	log_e "app profiles: $PROFILE_FAILURE"
 	write_boot_state "failed-app-profiles" "$PROFILE_FAILURE" ""
@@ -919,6 +968,10 @@ profile_fail() {
 
 profile_ack() {
 	if [ -n "$PROFILE_REQUEST" ]; then
+		# One line per path the kernel could not resolve and left out.
+		if [ -n "${APP_PROFILE_SKIPPED:-}" ]; then
+			printf '%s' "$APP_PROFILE_SKIPPED" | sed 's/^/PATHMASK_APP_PROFILES_SKIPPED /'
+		fi
 		printf 'PATHMASK_APP_PROFILES_OK %s %s\n' "$PROFILE_REQUEST" "$APP_PROFILE_COUNT"
 	fi
 }
@@ -1479,10 +1532,12 @@ apply_clockguard() {
 }
 
 if [ "${1:-}" = "--check-app-profiles" ]; then
-	if [ "$#" -eq 2 ] && profile_compile "$2" 1; then
-		exit 0
-	fi
-	if [ "$#" -eq 3 ] && [ "$2" = "--no-path-check" ] && profile_compile "$3" 0; then
+	if { [ "$#" -eq 2 ] && profile_compile "$2" 1; } ||
+	   { [ "$#" -eq 3 ] && [ "$2" = "--no-path-check" ] && profile_compile "$3" 0; }; then
+		# Recoverable lines are ignored at boot too; let the caller show them.
+		if [ -s "${APP_PROFILE_WARNINGS:-}" ]; then
+			sed 's/^/app profiles: ignored /' "$APP_PROFILE_WARNINGS"
+		fi
 		exit 0
 	fi
 	printf 'app profiles: %s\n' "${APP_PROFILE_ERROR:-invalid arguments}" >&2
@@ -1970,6 +2025,7 @@ if [ "$RULE_MODE" = deny ]; then
 		[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
 		sleep 1
 	done
+	[ -n "$PROFILE_FAILURE" ] || profile_report_ignored
 fi
 
 if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ]; then
@@ -2041,6 +2097,7 @@ if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$H
 		profile_fail
 		exit 1
 	fi
+	profile_boot_extra
 	write_boot_state "loaded" "$TARGET_PATHS" ""
 	profile_ack
 	rule_mode_ack

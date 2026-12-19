@@ -86,12 +86,24 @@
 		return { packageName: row.packageName, userId: row.userId, ...base };
 	}
 
-	function decodeRules(text) {
-		if (typeof text !== "string" || text.length > maxConfigBytes || byteLength(text) > maxConfigBytes)
-			return null;
+	// Same reading as pm_parse_app_profiles in app-profiles.sh: a `path` line
+	// before any app/uid line and a repeated path of one rule are ignored with
+	// a warning; anything else that is malformed rejects the whole text.
+	// Returns { profiles, warnings: [{ line, reason, text }], error } where
+	// profiles is null exactly when error is set.
+	function decodeRulesReport(text) {
+		const warnings = [];
+		const fail = (line, reason, raw) => ({ profiles: null, warnings, error: { line, reason, text: shown(raw) } });
+		if (typeof text !== "string") return fail(0, "unreadable configuration", "");
+		if (text.length > maxConfigBytes || byteLength(text) > maxConfigBytes)
+			return fail(0, "configuration exceeds " + maxConfigBytes + " bytes", "");
 		const profiles = new Map();
 		let current = null;
-		for (const line of text.split(/\r?\n/)) {
+		const lines = text.split("\n");
+		if (lines.length && lines[lines.length - 1] === "") lines.pop();
+		for (let index = 0; index < lines.length; index += 1) {
+			const number = index + 1;
+			const line = lines[index].replace(/\r$/, "");
 			if (/^ *$|^#/.test(line)) continue;
 			const header = /^app +(0|[1-9][0-9]*) +([^ ]+) +([01]) +([01]) *$/.exec(line);
 			const uidHeader = header ? null : /^uid +([1-9][0-9]*) +([01]) +([01]) *$/.exec(line);
@@ -101,16 +113,33 @@
 						enabled: header[3] === "1", filterDirectory: header[4] === "1", paths: [] })
 					: cleanProfile({ uid: uidHeader[1],
 						enabled: uidHeader[2] === "1", filterDirectory: uidHeader[3] === "1", paths: [] });
-				if (!profile || profiles.size >= maxProfiles || profiles.has(keyOf(profile))) return null;
+				if (!profile) return fail(number, header ? "invalid app line" : "invalid uid line", line);
+				if (profiles.size >= maxProfiles) return fail(number, "more than " + maxProfiles + " app/uid entries", line);
+				if (profiles.has(keyOf(profile))) return fail(number, header ? "duplicate app entry" : "duplicate uid entry", line);
 				current = { enabled: profile.enabled, filterDirectory: profile.filterDirectory, paths: [] };
 				profiles.set(keyOf(profile), current);
-			} else if (line.startsWith("path ") && current) {
+			} else if (line.startsWith("path ")) {
 				const path = line.slice(5);
-				if (!validPath(path) || current.paths.length >= maxPaths || current.paths.includes(path)) return null;
-				current.paths.push(path);
-			} else return null;
+				if (!validPath(path)) return fail(number, "invalid path", line);
+				if (!current) warnings.push({ line: number, reason: "path without a preceding app/uid line", text: shown(line) });
+				else if (current.paths.includes(path)) warnings.push({ line: number, reason: "duplicate path", text: shown(line) });
+				else if (current.paths.length >= maxPaths) return fail(number, "more than " + maxPaths + " paths in one entry", line);
+				else current.paths.push(path);
+			} else if (/^(?:app|uid) /.test(line)) {
+				return fail(number, line.startsWith("app ") ? "invalid app line" : "invalid uid line", line);
+			} else return fail(number, "unrecognized line", line);
 		}
-		return profiles;
+		return { profiles, warnings, error: null };
+	}
+
+	// Printable, bounded copy of a configuration line for reports.
+	function shown(line) {
+		const text = String(line || "").replace(/[\x00-\x1f\x7f]/g, "?");
+		return text.length > 96 ? text.slice(0, 96) + "..." : text;
+	}
+
+	function decodeRules(text) {
+		return decodeRulesReport(text).profiles;
 	}
 
 	function encodeRules(profiles) {
@@ -178,6 +207,6 @@
 
 	window.PathMaskProfileDrafts = Object.freeze({
 		validPath, stripPathPrefixes, isDynamicPath, validAppUid, appKey, uidKey, isUidKey, uidFromKey,
-		decodeRules, encodeRules, byteLength, maxPaths, maxConfigBytes, parseUidOwners, sharedUidConflicts,
+		decodeRules, decodeRulesReport, encodeRules, byteLength, maxPaths, maxConfigBytes, parseUidOwners, sharedUidConflicts,
 	});
 })();

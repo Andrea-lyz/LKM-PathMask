@@ -78,57 +78,97 @@ pm_explain_resolve_failure() {
 # print one "user package filter path" (or "uid <uid> filter path") request
 # per path of an enabled profile. Supports literal paths as well as the same
 # `any:<group>:`, `dir:`, and `???`/glob syntax used by shared-path modes.
+#
+# $2 (optional) receives one diagnostic per line:
+#   warning line <N>: <reason>: <line>   a recoverable line that was ignored
+#   error line <N>: <reason>: <line>     the line that rejected the file
+#   error <reason>                       a whole-file failure
+# Only two well-formed but meaningless lines are recoverable: a `path` line
+# before any `app`/`uid` line (it belongs to no rule) and a repeated path of
+# the same rule. Anything malformed or unsafe still rejects the whole file.
+# The English reasons are parsed by the WebUI (localizeAppProfileError).
 pm_parse_app_profiles() {
+	PM_PARSE_DIAG="${2:-}"
+	[ -z "$PM_PARSE_DIAG" ] || : > "$PM_PARSE_DIAG" || return 1
 	PM_PARSE_SIZE=$(wc -c < "$1") || return 1
-	[ "$PM_PARSE_SIZE" -le "$APP_PROFILE_MAX_BYTES" ] || return 1
+	if [ "$PM_PARSE_SIZE" -gt "$APP_PROFILE_MAX_BYTES" ]; then
+		[ -z "$PM_PARSE_DIAG" ] || printf 'error configuration exceeds %s bytes\n' "$APP_PROFILE_MAX_BYTES" > "$PM_PARSE_DIAG"
+		return 1
+	fi
 	# Some awk implementations do not preserve embedded NUL bytes in records.
-	[ "$(LC_ALL=C tr -d '\000' < "$1" | wc -c)" -eq "$PM_PARSE_SIZE" ] || return 1
-	LC_ALL=C awk -v max_paths="$APP_PROFILE_MAX_PATHS" '
+	if [ "$(LC_ALL=C tr -d '\000' < "$1" | wc -c)" -ne "$PM_PARSE_SIZE" ]; then
+		[ -z "$PM_PARSE_DIAG" ] || printf 'error configuration contains NUL bytes\n' > "$PM_PARSE_DIAG"
+		return 1
+	fi
+	LC_ALL=C awk -v max_paths="$APP_PROFILE_MAX_PATHS" -v diag="$PM_PARSE_DIAG" '
+		# Printable, bounded copy of the offending line for the report.
+		function shown(text) {
+			gsub(/[[:cntrl:]]/, "?", text)
+			if (length(text) > 96) text = substr(text, 1, 96) "..."
+			return text
+		}
+		function fail(reason) {
+			if (diag != "") print "error line " NR ": " reason ": " shown($0) > diag
+			exit 1
+		}
+		function warn(reason) {
+			if (diag != "") print "warning line " NR ": " reason ": " shown($0) > diag
+		}
 		{ sub(/\r$/, "") }
 		/^ *$/ || /^#/ { next }
 		/^app / {
 			if ($0 ~ /[[:cntrl:]]/ || NF != 5 || $2 !~ /^(0|[1-9][0-9]*)$/ ||
 			    $2 > 21474 || length($3) > 255 ||
 			    $3 !~ /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$/ ||
-			    $4 !~ /^[01]$/ || $5 !~ /^[01]$/ || ++profile_count > 1024) exit 1
+			    $4 !~ /^[01]$/ || $5 !~ /^[01]$/) fail("invalid app line")
+			if (++profile_count > 1024) fail("more than 1024 app/uid entries")
 			kind = "app"; user = $2; name = $3; enabled = $4; filter = $5
 			key = user ":" name
-			if (profiles[key]++) exit 1
+			if (profiles[key]++) fail("duplicate app entry")
 			next
 		}
 		/^uid / {
 			if ($0 ~ /[[:cntrl:]]/ || NF != 4 || $2 !~ /^[1-9][0-9]*$/ ||
-			    $3 !~ /^[01]$/ || $4 !~ /^[01]$/ || ++profile_count > 1024) exit 1
+			    $3 !~ /^[01]$/ || $4 !~ /^[01]$/) fail("invalid uid line")
 			uid_num = $2 + 0
 			app_id = uid_num % 100000
-			if (uid_num > 2147483647 || app_id < 10000 || app_id > 19999) exit 1
+			if (uid_num > 2147483647 || app_id < 10000 || app_id > 19999) fail("invalid uid line")
+			if (++profile_count > 1024) fail("more than 1024 app/uid entries")
 			kind = "uid"; user = "uid"; name = $2; enabled = $3; filter = $4
 			key = "uid:" name
-			if (profiles[key]++) exit 1
+			if (profiles[key]++) fail("duplicate uid entry")
 			next
 		}
 		/^path / {
 			path = substr($0, 6)
-			if (!key || path ~ /[,;[:cntrl:]]/ || path ~ / $/ || length(path) > 255) exit 1
+			if (path ~ /[,;[:cntrl:]]/ || path ~ / $/ || length(path) > 255) fail("invalid path")
 			inner = path
 			if (inner ~ /^any:[A-Za-z0-9_-]+:/) sub(/^any:[A-Za-z0-9_-]+:/, "", inner)
 			parent = 0
 			if (inner ~ /^dir:/) { parent = 1; inner = substr(inner, 5) }
-			if (inner !~ /^\// || inner ~ /^\/+$/) exit 1
+			if (inner !~ /^\// || inner ~ /^\/+$/) fail("invalid path")
 			if (parent) {
 				tmp = inner
 				sub(/\/+$/, "", tmp)
-				if (tmp !~ /^\/[^\/]+\/.+/) exit 1
+				if (tmp !~ /^\/[^\/]+\/.+/) fail("invalid path")
 			}
-			if (++paths[key] > max_paths || unique[key SUBSEP path]++) exit 1
+			if (!key) { warn("path without a preceding app/uid line"); next }
+			if (unique[key SUBSEP path]++) { warn("duplicate path"); next }
+			if (++paths[key] > max_paths) fail("more than " max_paths " paths in one entry")
 			if (enabled == "1") {
-				if (++active_count > max_paths) exit 1
+				if (++active_count > max_paths) fail("more than " max_paths " enabled paths")
 				print user " " name " " filter " " path
 			}
 			next
 		}
-		{ exit 1 }
+		{ fail("unrecognized line") }
 	' "$1"
+}
+
+# First "error ..." diagnostic of pm_parse_app_profiles, without the tag.
+pm_parse_error_detail() {
+	[ -f "$1" ] || return 0
+	sed -n 's/^error //p' "$1" | head -n 1
 }
 
 pm_emit_profile_rule() {
@@ -245,7 +285,7 @@ pm_stage_profile_path() {
 	fi
 	if [ "$PM_STAGE_CHECK" != 0 ] && [ ! -e "$PM_STAGE_INNER" ]; then
 		if [ "$PM_STAGE_CHECK" = 1 ] && [ -z "$PM_STAGE_GROUP" ]; then
-			APP_PROFILE_ERROR="configured path is not available for $PM_STAGE_KEY"
+			APP_PROFILE_ERROR="configured path is not available for $PM_STAGE_KEY: $PM_STAGE_INNER"
 			return 1
 		fi
 		return 0
@@ -263,11 +303,12 @@ pm_compile_app_profiles() {
 	APP_PROFILE_ERROR=""
 	APP_PROFILE_RULES="$2/rules"
 	APP_PROFILE_RAW_RULES="$2/raw-rules"
+	APP_PROFILE_WARNINGS="$2/warnings"
 	APP_PROFILE_CONFIG_SOURCE="$1"
 	APP_PROFILE_WORK="$2"
 	APP_PROFILE_CHECK_MODE="${3:-0}"
 	APP_PROFILE_ERROR="cannot prepare rule transaction"
-	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES" &&
+	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES" && : > "$APP_PROFILE_WARNINGS" &&
 		: > "$APP_PROFILE_WORK/groups-seen" && : > "$APP_PROFILE_WORK/groups-ok"; } || return 1
 	if [ ! -e "$APP_PROFILE_CONFIG_SOURCE" ] && [ ! -L "$APP_PROFILE_CONFIG_SOURCE" ]; then
 		APP_PROFILE_ERROR=""
@@ -279,7 +320,14 @@ pm_compile_app_profiles() {
 		return 1
 	fi
 	APP_PROFILE_ERROR="invalid app profile configuration"
-	pm_parse_app_profiles "$APP_PROFILE_WORK/input" > "$APP_PROFILE_WORK/requests" || return 1
+	if ! pm_parse_app_profiles "$APP_PROFILE_WORK/input" "$APP_PROFILE_WORK/parse-diag" > "$APP_PROFILE_WORK/requests"; then
+		APP_PROFILE_PARSE_DETAIL=$(pm_parse_error_detail "$APP_PROFILE_WORK/parse-diag")
+		[ -z "$APP_PROFILE_PARSE_DETAIL" ] ||
+			APP_PROFILE_ERROR="invalid app profile configuration: $APP_PROFILE_PARSE_DETAIL"
+		return 1
+	fi
+	# Ignored lines are reported, one "line <N>: <reason>: <line>" per row.
+	sed -n 's/^warning //p' "$APP_PROFILE_WORK/parse-diag" > "$APP_PROFILE_WARNINGS" || return 1
 
 	APP_PROFILE_LAST=""
 	while IFS=' ' read -r APP_PROFILE_USER APP_PROFILE_PKG APP_PROFILE_FILTER APP_PROFILE_PATH; do
@@ -367,31 +415,52 @@ pm_write_app_profile() {
 	printf '%s' "$1" > "$APP_PROFILE_PARAM"
 }
 
+# Commit $APP_PROFILE_RULES as one kernel transaction.
+#
+# The kernel reports a path it cannot resolve (-ENOENT / -ENOTDIR, e.g.
+# KernelSU's /system/bin/su, which only exists for root through syscall
+# hooks) for that `add` without poisoning the generation. Such a path is
+# invisible to the app anyway, so it is skipped and listed in
+# APP_PROFILE_SKIPPED ("<uid> <path>" per line) instead of discarding every
+# other rule. Any other rejected `add` still poisons the generation, so the
+# commit fails and nothing changes; a kernel without this contract does the
+# same. A successful commit must then report exactly the rules it accepted.
 pm_apply_app_profiles() {
 	APP_PROFILE_GENERATION="$1"
+	APP_PROFILE_SKIPPED=""
+	APP_PROFILE_SKIPPED_COUNT=0
 	APP_PROFILE_ERROR="kernel app profile interface unavailable"
 	[ -r "$APP_PROFILE_PARAM" ] && [ -w "$APP_PROFILE_PARAM" ] || return 1
 	APP_PROFILE_ERROR="kernel rejected app profile transaction"
 	pm_write_app_profile "begin $APP_PROFILE_GENERATION" || return 1
 	APP_PROFILE_NEXT=0
+	APP_PROFILE_FIRST_REJECT=""
 	while IFS= read -r APP_PROFILE_RULE; do
 		APP_PROFILE_NEXT=$((APP_PROFILE_NEXT + 1))
-		APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE#* }"
-		APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE_PATH#* }"
-		APP_PROFILE_ERROR="kernel did not accept path $APP_PROFILE_NEXT ($APP_PROFILE_RULE_PATH)"
-		if ! pm_write_app_profile "add $APP_PROFILE_GENERATION $APP_PROFILE_RULE"; then
-			pm_write_app_profile "abort $APP_PROFILE_GENERATION" || true
-			return 1
+		# The shell's own "write error" line would only repeat the report below.
+		if ! pm_write_app_profile "add $APP_PROFILE_GENERATION $APP_PROFILE_RULE" 2>/dev/null; then
+			APP_PROFILE_RULE_UID="${APP_PROFILE_RULE%% *}"
+			APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE#* }"
+			APP_PROFILE_RULE_PATH="${APP_PROFILE_RULE_PATH#* }"
+			[ -n "$APP_PROFILE_FIRST_REJECT" ] ||
+				APP_PROFILE_FIRST_REJECT="kernel did not accept path $APP_PROFILE_NEXT for uid $APP_PROFILE_RULE_UID ($APP_PROFILE_RULE_PATH)"
+			APP_PROFILE_SKIPPED="$APP_PROFILE_SKIPPED$APP_PROFILE_RULE_UID $APP_PROFILE_RULE_PATH
+"
+			APP_PROFILE_SKIPPED_COUNT=$((APP_PROFILE_SKIPPED_COUNT + 1))
 		fi
 	done < "$APP_PROFILE_RULES"
-	APP_PROFILE_ERROR="kernel did not commit app profile transaction"
+	APP_PROFILE_ERROR="${APP_PROFILE_FIRST_REJECT:-kernel did not commit app profile transaction}"
 	if ! pm_write_app_profile "commit $APP_PROFILE_GENERATION"; then
 		pm_write_app_profile "abort $APP_PROFILE_GENERATION" || true
+		APP_PROFILE_SKIPPED=""
+		APP_PROFILE_SKIPPED_COUNT=0
 		return 1
 	fi
+	APP_PROFILE_ACCEPTED=$((APP_PROFILE_COUNT - APP_PROFILE_SKIPPED_COUNT))
 	APP_PROFILE_ERROR="kernel did not acknowledge the requested app rules"
 	APP_PROFILE_CONFIRMED=$(cat "$APP_PROFILE_PARAM") || return 1
-	[ "$APP_PROFILE_CONFIRMED" = "$APP_PROFILE_GENERATION $APP_PROFILE_COUNT" ] || return 1
+	[ "$APP_PROFILE_CONFIRMED" = "$APP_PROFILE_GENERATION $APP_PROFILE_ACCEPTED" ] || return 1
+	APP_PROFILE_COUNT=$APP_PROFILE_ACCEPTED
 	APP_PROFILE_ERROR=""
 }
 
@@ -437,7 +506,12 @@ pm_migrate_legacy_deny() {
 		APP_PROFILE_ERROR="unreadable app profile configuration"
 		{ [ -f "$1" ] && [ ! -L "$1" ] && cat "$1" > "$PM_MIG_WORK/existing"; } || return 1
 		APP_PROFILE_ERROR="invalid app profile configuration"
-		pm_parse_app_profiles "$PM_MIG_WORK/existing" > /dev/null || return 1
+		if ! pm_parse_app_profiles "$PM_MIG_WORK/existing" "$PM_MIG_WORK/parse-diag" > /dev/null; then
+			PM_MIG_PARSE_DETAIL=$(pm_parse_error_detail "$PM_MIG_WORK/parse-diag")
+			[ -z "$PM_MIG_PARSE_DETAIL" ] ||
+				APP_PROFILE_ERROR="invalid app profile configuration: $PM_MIG_PARSE_DETAIL"
+			return 1
+		fi
 	fi
 
 	# Same reading as the legacy loader's hide_dirents.conf.

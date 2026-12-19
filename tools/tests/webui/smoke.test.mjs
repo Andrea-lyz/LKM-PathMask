@@ -1053,7 +1053,13 @@ test("profile codec rejects ambiguous and overlong paths", async () => {
 			assert(codec.decodeRules(profile) === null, "invalid path in stored rule rejected");
 		}
 		assert(codec.validPath("/" + "a".repeat(254)), "255 bytes accepted");
-		assert(codec.decodeRules("path /fixture") === null, "orphan path is not an empty config");
+		const orphan = codec.decodeRulesReport("path /fixture");
+		assert(orphan.profiles?.size === 0 && orphan.warnings.length === 1 && orphan.warnings[0].line === 1
+			&& orphan.warnings[0].reason === "path without a preceding app/uid line", "orphan path is ignored with a warning");
+		assert(codec.decodeRules("path relative") === null, "malformed orphan path still rejects");
+		const bad = codec.decodeRulesReport("app 0 com.example.fixture 1 0\n# note\npath /a,b\n");
+		assert(bad.profiles === null && bad.error.line === 3 && bad.error.reason === "invalid path" && bad.error.text === "path /a,b",
+			"rejection names line, reason and content");
 		const profiles = codec.decodeRules("app 0 com.example.fixture 1 0\npath /fixture/owner\napp 10 com.example.fixture 0 1\npath /fixture/work\nuid 99910234 1 1\npath /fixture/dual\n");
 		assert(profiles?.has("0:com.example.fixture") && profiles.has("10:com.example.fixture") && profiles.has("uid:99910234"),
 			"Android users and manual UIDs remain distinct");
@@ -2526,10 +2532,299 @@ test("diagnostics report the package manager query and shared-UID app rules", as
 	} finally { await settle(page); page.close(); }
 });
 
+// A bridge whose app_profiles.conf follows the staged candidate after a
+// confirmed apply, like the device does (mv "$candidate" "$cfg").
+function liveProfileBridge(initial, { ack, extra } = {}) {
+	const state = { onDisk: initial, staged: "", applied: [] };
+	return {
+		state,
+		conf: {
+			"/data/adb/pathmask/rule_mode.conf": "deny",
+			"/data/adb/pathmask/boot_state": "state=loaded\nrule_mode=deny",
+		},
+		respond(command) {
+			const custom = extra ? extra(command, state) : undefined;
+			if (custom) return custom;
+			if (command.includes("profile_snapshot || exit 22")) {
+				return { stdout: state.onDisk === null ? "missing\n"
+					: "c".repeat(64) + "\n" + Buffer.from(state.onDisk).toString("base64") };
+			}
+			if (command.includes("mktemp -d '/data/adb/pathmask/.profile-write.XXXXXX'")) {
+				state.staged = "";
+				return { stdout: "/data/adb/pathmask/.profile-write.live00\n" };
+			}
+			const chunk = /^printf '%s' '([\s\S]*)' >> '\/data\/adb\/pathmask\/\.profile-write\.live00\/candidate'$/.exec(command);
+			if (chunk) {
+				state.staged += chunk[1].replace(/'\\''/g, "'");
+				return { stdout: "" };
+			}
+			if (command.includes("PATHMASK_APP_PROFILES_OK $request")) {
+				const reply = ack ? ack(state.staged, command) : null;
+				if (reply && (reply.errno || reply.stderr)) return reply;
+				const count = (reply && reply.count !== undefined) ? reply.count
+					: (state.staged.match(/^path /gm) || []).length;
+				state.onDisk = state.staged;
+				state.applied.push(state.staged);
+				return { stdout: "PATHMASK_APP_PROFILES_OK 12345 " + count + "\n" + (reply?.stdout || "") };
+			}
+		},
+	};
+}
+
+async function applyDrafts(page, expect) {
+	page.$("#applyProfilesBtn").click();
+	page.$("#applyProfilesBtn").click();
+	await waitFor(page, () => !page.pm().busy && page.$("#profileApplyState").textContent.includes(expect), "apply: " + expect);
+}
+
+test("applied app and UID paths can be deleted in the detail editor and stay deleted after apply", async () => {
+	const initial = [
+		"app 0 luna.safe.luna 1 1",
+		"path /data/local/tmp/keep",
+		"path /data/local/tmp/drop",
+		"uid 10571 1 1",
+		"path /data/local/tmp/uid-keep",
+		"path /data/local/tmp/uid-drop",
+		"",
+	].join("\n");
+	const bridge = liveProfileBridge(initial);
+	const page = await bootReady(await bootPage({ stub: bridge }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		const codes = () => page.$$("#draftPathList code").map(n => n.textContent);
+		const removeButton = path => page.$$("#draftPathList li").find(li => li.querySelector("code").textContent === path)
+			.querySelector("button");
+
+		// App rule that exists on disk and has no session draft yet.
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		removeButton("/data/local/tmp/drop").click();
+		assertEqual(JSON.stringify(codes()), JSON.stringify(["/data/local/tmp/keep"]), "app path removed from the editor");
+		assertEqual(page.$("#draftSaveState").textContent, "有未保存的更改（离开此页时自动暂存）", "deletion counts as an edit");
+		page.$("#directoryBackBtn").click();
+
+		// UID rule.
+		page.$("#manualUidList .directoryRow").click();
+		removeButton("/data/local/tmp/uid-drop").click();
+		assertEqual(JSON.stringify(codes()), JSON.stringify(["/data/local/tmp/uid-keep"]), "UID path removed from the editor");
+		page.$("#directoryBackBtn").click();
+		assert(!page.$("#applyProfilesBtn").disabled, "deletions are pending");
+
+		await applyDrafts(page, "内核已确认 2");
+		assert(!bridge.state.onDisk.includes("/data/local/tmp/drop"), "app path gone from app_profiles.conf");
+		assert(!bridge.state.onDisk.includes("/data/local/tmp/uid-drop"), "UID path gone from app_profiles.conf");
+
+		// A path added and applied in this session can be deleted again.
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		page.$("#draftPathInput").value = "/data/local/tmp/session";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		page.$("#directoryBackBtn").click();
+		await applyDrafts(page, "内核已确认 3");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		assertEqual(JSON.stringify(codes()), JSON.stringify(["/data/local/tmp/keep", "/data/local/tmp/session"]), "applied session path listed");
+		removeButton("/data/local/tmp/session").click();
+		assertEqual(JSON.stringify(codes()), JSON.stringify(["/data/local/tmp/keep"]), "applied session path removed");
+		removeButton("/data/local/tmp/keep").click();
+		assertEqual(codes().length, 0, "last path removed");
+		page.$("#directoryBackBtn").click();
+		await applyDrafts(page, "内核已确认 1");
+		assert(!/\/data\/local\/tmp\/(keep|session)/.test(bridge.state.onDisk), "deleted paths stay deleted on disk");
+		assert(!bridge.state.onDisk.includes("luna.safe.luna"), "an app left without paths is dropped, not kept as `app ... 1 1`");
+
+		// Batch-written then applied paths are removable too.
+		page.$("#openBatchPathsBtn").click();
+		page.$("#batchPathInput").value = "/data/local/tmp/batch";
+		page.$("#batchPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		const cb = page.$('input[data-batch-key="uid:10571"]');
+		cb.checked = true; fireChange(page, cb);
+		page.$("#batchWriteDraftBtn").click();
+		await applyDrafts(page, "内核已确认 2");
+		page.$("#manualUidList .directoryRow").click();
+		removeButton("/data/local/tmp/batch").click();
+		assertEqual(JSON.stringify(codes()), JSON.stringify(["/data/local/tmp/uid-keep"]), "batch path removed in the UID editor");
+		page.$("#directoryBackBtn").click();
+		await applyDrafts(page, "内核已确认 1");
+		assert(!bridge.state.onDisk.includes("/data/local/tmp/batch"), "batch path gone from disk");
+	} finally { await settle(page); page.close(); }
+});
+
+// #24: service.sh loads a hand-edited file with orphan / repeated path lines
+// (ignored with a warning). The WebUI used to refuse that file, leaving
+// `stored` null: "批量写入草稿" and "应用到模块" stayed grey with no reason.
+test("batch-by-path works on a hand-edited config that service.sh accepts", async () => {
+	const initial = [
+		"path /data/local/tmp/orphan-a",
+		"path /data/local/tmp/orphan-b",
+		"app 0 luna.safe.luna 1 1",
+		"uid 10135 1 1",
+		"path /data/local/tmp/gms",
+		"path /data/local/tmp/gms",
+		"app 0 com.chunqiunativecheck 1 0",
+		"path /data/local/tmp/native\r",
+	].join("\n");
+	const bridge = liveProfileBridge(initial);
+	const page = await bootReady(await bootPage({ stub: bridge }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		const notice = page.$("#profileApplyState").textContent;
+		assert(notice.includes("有 3 行被忽略") && notice.includes("第 1 行") && notice.includes("path 行前面没有 app / uid 行"),
+			`ignored lines are reported, got: ${notice}`);
+
+		page.$("#openBatchPathsBtn").click();
+		page.$("#batchPathInput").value = "/data/local/tmp/welab";
+		page.$("#batchPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		const cb = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cb.checked = true; fireChange(page, cb);
+		assert(!page.$("#batchWriteDraftBtn").disabled, "write batch draft enabled for an ordinary app");
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#profileApplyState").textContent.includes("已为 1 个目标写入 1 条路径草稿"), "batch draft written");
+		assert(!page.$("#applyProfilesBtn").disabled, "apply enabled");
+		await applyDrafts(page, "内核已确认 3");
+		assert(bridge.state.onDisk.includes("app 0 luna.safe.luna 1 1\npath /data/local/tmp/welab\n"), "new path saved under the app");
+		assert(!bridge.state.onDisk.includes("orphan") && bridge.state.onDisk.split("path /data/local/tmp/gms").length === 2
+			&& !bridge.state.onDisk.includes("\r"), "applying rewrites a clean file");
+	} finally { await settle(page); page.close(); }
+});
+
+test("batch write explains why it cannot run instead of staying grey", async () => {
+	const bridge = liveProfileBridge("app 0 luna.safe.luna 1 1\nbogus line\n");
+	const page = await bootReady(await bootPage({ stub: bridge }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		assert(page.$("#profileApplyState").textContent.includes("第 2 行无效"), "list page names the broken line");
+		page.$("#openBatchPathsBtn").click();
+		assert(!page.$("#batchWriteDraftBtn").disabled, "button is not silently disabled");
+		page.$("#batchPathInput").value = "/data/local/tmp/x";
+		page.$("#batchPathForm").dispatchEvent(new page.window.Event("submit", { cancelable: true }));
+		const cb = page.$('input[data-batch-key="0:luna.safe.luna"]');
+		cb.checked = true; fireChange(page, cb);
+		page.$("#batchWriteDraftBtn").click();
+		const text = page.$("#batchStatus").textContent;
+		assert(text.includes("无法读取模块已有规则") && text.includes("app_profiles.conf 第 2 行无效") && text.includes("bogus line"),
+			`unreadable config is explained on the batch page, got: ${text}`);
+		assert(page.$("#batchPathsPanel").classList.contains("active"), "stays on the batch page");
+	} finally { await settle(page); page.close(); }
+
+	const clean = await bootReady(await bootPage({ stub: liveProfileBridge("app 0 luna.safe.luna 1 1\n") }));
+	try {
+		clean.$("#dock-apps").click();
+		await waitFor(clean, () => clean.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		clean.$("#openBatchPathsBtn").click();
+		clean.$("#batchWriteDraftBtn").click();
+		assertEqual(clean.$("#batchStatus").textContent, "请先添加至少一条隐藏路径。", "missing path explained");
+		clean.$("#batchPathInput").value = "/data/local/tmp/x";
+		clean.$("#batchWriteDraftBtn").click();
+		assertEqual(clean.$("#batchStatus").textContent, "请至少选择一个应用或填写一个手动 UID。", "missing target explained");
+	} finally { await settle(clean); clean.close(); }
+});
+
+test("an unresolvable path is skipped and reported instead of rolling back the batch", async () => {
+	const initial = "app 0 luna.safe.luna 1 1\npath /data/local/tmp/keep\n";
+	const bridge = liveProfileBridge(initial, {
+		ack: staged => staged.includes("/system/bin/su") ? { count: 1 } : null,
+	});
+	// The receipt lists the skipped path before the accepted count.
+	const respond = bridge.respond;
+	bridge.respond = (command) => {
+		const reply = respond(command);
+		if (reply && command.includes("PATHMASK_APP_PROFILES_OK $request") && bridge.state.onDisk.includes("/system/bin/su")) {
+			assert(command.includes("PATHMASK_APP_PROFILES_SKIPPED") && command.includes("$((ack_count + skipped))"),
+				"receipt check accounts for skipped paths");
+			bridge.conf["/data/adb/pathmask/boot_state"] = "state=loaded\nrule_mode=deny\nprofile_skipped=10125 /system/bin/su\n";
+			return { stdout: "PATHMASK_APP_PROFILES_SKIPPED 10125 /system/bin/su\n" + reply.stdout };
+		}
+		return reply;
+	};
+	const page = await bootReady(await bootPage({ stub: bridge }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		page.$("#draftPathInput").value = "/system/bin/su";
+		page.$("#draftPathForm").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+		page.$("#directoryBackBtn").click();
+		await applyDrafts(page, "内核已确认 1");
+		const state = page.$("#profileApplyState").textContent;
+		assert(state.includes("另有 1 条路径内核无法解析，已跳过") && state.includes("UID 10125 /system/bin/su"),
+			`skipped path is reported, got: ${state}`);
+		assert(bridge.state.onDisk.includes("path /system/bin/su"), "the rule itself is kept in app_profiles.conf");
+		await waitFor(page, () => page.pm().lastSnapshot.bootState?.profileSkipped?.length === 1, "boot_state re-read");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		const row = page.$$("#draftPathList li").find(li => li.querySelector("code").textContent === "/system/bin/su");
+		assert(row.textContent.includes("内核已跳过"), "detail marks the skipped path");
+		page.$("#directoryBackBtn").click();
+		page.$("#dock-home").click();
+		const health = page.$$("#healthList li").map(li => li.textContent).join("\n");
+		assert(health.includes("逐应用规则已加载，部分内容被跳过") && health.includes("UID 10125 /system/bin/su"),
+			`home health lists skipped paths, got: ${health}`);
+	} finally { await settle(page); page.close(); }
+});
+
+test("a rejected app_profiles.conf names the offending line on home and in English", async () => {
+	for (const lang of ["zh", "en"]) {
+		const page = await bootPage({ lang, stub: { conf: {
+			"/data/adb/pathmask/rule_mode.conf": "deny",
+			"/data/adb/pathmask/boot_state": "state=failed-app-profiles\nrule_mode=deny\n"
+				+ "detail=invalid app profile configuration: line 42: invalid path: path relative/typo\n",
+		} } });
+		try {
+			await waitFor(page, () => !page.pm().busy && page.$$("#healthList li").length > 0, "home health list");
+			const health = page.$$("#healthList li").map(li => li.textContent).join("\n");
+			const want = lang === "en"
+				? ["Per-app rules failed to load", "app_profiles.conf line 42 is invalid", "path relative/typo"]
+				: ["逐应用规则未能加载", "app_profiles.conf 第 42 行无效", "path relative/typo"];
+			for (const piece of want) assert(health.includes(piece), `${lang}: health contains "${piece}", got: ${health}`);
+		} finally { await settle(page); page.close(); }
+	}
+});
+
+test("batch remove can select every target that holds the paths; overlapping rules are flagged", async () => {
+	const initial = [
+		"app 0 luna.safe.luna 1 1",
+		"path /data/local/tmp/shared",
+		"app 0 com.eltavine.duckdetector 1 1",
+		"path /data/local/tmp/shared",
+		"path /data/local/tmp/duck",
+		"uid 10125 1 1",
+		"path /data/local/tmp/shared",
+		"",
+	].join("\n");
+	const bridge = liveProfileBridge(initial);
+	const page = await bootReady(await bootPage({ stub: bridge }));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList .directoryRow").length === 3, "directory loaded");
+		page.$(".directoryRow[data-directory-key='0:luna.safe.luna']").click();
+		const sharedRow = page.$$("#draftPathList li").find(li => li.querySelector("code").textContent === "/data/local/tmp/shared");
+		assert(sharedRow.textContent.includes("也在 UID 10125 中生效"), "same-UID manual rule is flagged");
+		page.$("#directoryBackBtn").click();
+
+		page.$("#openBatchPathsBtn").click();
+		const chip = page.$$("#batchExistingPaths .batchChip").find(c => c.textContent === "/data/local/tmp/shared");
+		chip.click();
+		const drop = page.$("#batchPathList button");
+		assertEqual(drop.textContent, "移出", "the batch list button only drops the path from the batch");
+		const removeRadio = page.$('input[name="batchAction"][value="remove"]');
+		removeRadio.checked = true; fireChange(page, removeRadio);
+		page.$("#batchSelectContainingBtn").click();
+		assert(page.$("#batchStatus").textContent.includes("已选中 3 个"), "selects the three holders");
+		page.$("#batchWriteDraftBtn").click();
+		assert(page.$("#profileApplyState").textContent.includes("已从 3 个目标移除 1 条路径草稿"), "removal drafted");
+		await applyDrafts(page, "内核已确认 1");
+		assert(!bridge.state.onDisk.includes("/data/local/tmp/shared"), "removed from every rule on disk");
+		assert(bridge.state.onDisk.includes("path /data/local/tmp/duck"), "other paths stay");
+	} finally { await settle(page); page.close(); }
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;
-for (const { name, fn } of results) {
+// SMOKE_FILTER=<substring> runs only the matching checks (local debugging).
+const only = process.env.SMOKE_FILTER || "";
+const selected = only ? results.filter(({ name }) => name.includes(only)) : results;
+for (const { name, fn } of selected) {
 	try {
 		await fn();
 		console.log(`  ok    ${name}`);
@@ -2540,5 +2835,5 @@ for (const { name, fn } of results) {
 	}
 }
 
-console.log(`\n${results.length - failed}/${results.length} WebUI smoke checks passed`);
+console.log(`\n${selected.length - failed}/${selected.length} WebUI smoke checks passed`);
 process.exit(failed === 0 ? 0 : 1);
