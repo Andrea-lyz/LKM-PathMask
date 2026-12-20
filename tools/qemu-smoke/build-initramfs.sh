@@ -92,10 +92,17 @@ done
 cp "$KO" "$STAGE/pathmask.ko"
 
 find_cc_bin() {
-	local cc_candidates=(
-		"${NDK_CC:-}"
-		"/home/andrea-tb/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
-		"/home/andrea-tb/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+	local cc_candidates=()
+	if [[ -n "${NDK_CC:-}" ]]; then
+		cc_candidates+=("$NDK_CC")
+	fi
+	if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+		cc_candidates+=(
+			"$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android*-clang
+		)
+	fi
+	cc_candidates+=(
+		"$HOME"/android-ndk-*/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android*-clang
 		"aarch64-linux-gnu-gcc"
 	)
 	local c

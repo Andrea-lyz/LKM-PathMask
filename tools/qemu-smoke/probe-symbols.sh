@@ -4,7 +4,7 @@
 # __ksymtab_strings section (raw grep -- crude but accurate for
 # presence/absence checks; we don't care about address/version here).
 set -u
-BASE="${1:-/mnt/e/我开发的模块/Test}"
+BASE="${1:-$(cd "$(dirname "$0")" && pwd)/work/kernels}"
 
 SYMS=(
 	register_kprobe

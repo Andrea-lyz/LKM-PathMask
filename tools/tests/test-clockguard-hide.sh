@@ -41,6 +41,8 @@ case "$1" in
 	*/clockguard.ko)
 		printf '%s\n' 'clockguard 4096 0 - Live' >> "$TEST_BOOT/modules"
 		printf '%s\n' "$@" > "$TEST_BOOT/clockguard-insmod-args" ;;
+	*/procguard.ko)
+		printf '%s\n' 'procguard 4096 0 - Live' >> "$TEST_BOOT/modules" ;;
 	*/pathmask.ko)
 		printf '%s\n' 'pathmask 4096 0 - Live' >> "$TEST_BOOT/modules"
 		printf '%s\n' "$@" > "$TEST_BOOT/insmod-args" ;;
@@ -102,9 +104,9 @@ boot_service() {
 # Default-on hide makes an otherwise empty blacklist load pathmask.
 reset_runtime
 boot_service > "$BOOT/output"
-grep -Fq 'app_hide_path=/sys/module/clockguard' "$BOOT/insmod-args"
+grep -Fq 'app_hide_path=/sys/module/clockguard,/sys/module/pathmask' "$BOOT/insmod-args"
 grep -Fxq 'PATHMASK_RELOAD_OK active' "$BOOT/output"
-grep -Fxq '/sys/module/clockguard' "$BOOT/app-hide-writes"
+grep -Fxq '/sys/module/clockguard,/sys/module/pathmask' "$BOOT/app-hide-writes"
 grep -q '^pathmask ' "$BOOT/modules"
 printf '  ok empty deny loads pathmask with the default ClockGuard hide\n'
 
@@ -125,7 +127,7 @@ printf '%s\n' 1 > "$BOOT/config/clockguard_hide_sysfs.conf"
 printf '%s\n' 'pathmask 4096 0 - Live' 'clockguard 4096 0 - Live' > "$BOOT/modules"
 sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output"
 grep -Fxq 'PATHMASK_CLOCKGUARD_OK enabled freeze einval' "$BOOT/output"
-grep -Fxq '/sys/module/clockguard' "$BOOT/app-hide-writes"
+grep -Fxq '/sys/module/clockguard,/sys/module/pathmask' "$BOOT/app-hide-writes"
 [ ! -s "$BOOT/rmmod-log" ]
 printf '%s\n' 0 > "$BOOT/config/clockguard.conf"
 sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output"
@@ -149,14 +151,47 @@ printf '  ok degraded notifier state has an explicit service receipt\n'
 # Enabling with no pathmask instance takes the normal service route once and
 # returns both the reload and ClockGuard receipts.
 reset_runtime
+rm -f "$BOOT/config/boot_state"
 printf '%s\n' 1 > "$BOOT/config/clockguard.conf"
 sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output"
 grep -Fxq 'PATHMASK_RELOAD_OK active' "$BOOT/output"
 grep -Fxq 'PATHMASK_CLOCKGUARD_OK enabled freeze einval' "$BOOT/output"
 grep -q '^pathmask ' "$BOOT/modules"
 grep -q '^clockguard ' "$BOOT/modules"
-grep -Fxq '/sys/module/clockguard' "$BOOT/app-hide-writes"
+grep -Fxq '/sys/module/clockguard,/sys/module/pathmask' "$BOOT/app-hide-writes"
 printf '  ok hot enable loads a missing pathmask through the normal service route\n'
+
+# Paused PathMask must never be silently resumed by a ClockGuard apply.
+reset_runtime
+printf '%s\n' 1 > "$BOOT/config/clockguard.conf"
+printf '%s\n' 1 > "$BOOT/config/clockguard_hide_sysfs.conf"
+printf '%s\n' 'state=paused' > "$BOOT/config/boot_state"
+sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output"
+grep -Fxq 'PATHMASK_CLOCKGUARD_OK enabled freeze einval' "$BOOT/output"
+grep -Fxq 'PATHMASK_CLOCKGUARD_HIDE_PAUSED pathmask-paused' "$BOOT/output"
+grep -q '^clockguard ' "$BOOT/modules"
+! grep -q '^pathmask ' "$BOOT/modules"
+[ ! -s "$BOOT/app-hide-writes" ]
+rm -f "$BOOT/config/boot_state"
+printf '  ok paused pathmask defers sysfs hide without silently resuming\n'
+
+# When procguard loads/unloads while ClockGuard hide is active, include and
+# then pre-trim /sys/module/procguard before rmmod procguard.
+reset_runtime
+: > "$BOOT/module/procguard.ko"
+printf '%s\n' 1 > "$BOOT/config/clockguard.conf"
+printf '%s\n' 1 > "$BOOT/config/clockguard_hide_sysfs.conf"
+printf '%s\n' 1 > "$BOOT/config/procguard.conf"
+printf '%s\n' 'pathmask 4096 0 - Live' 'clockguard 4096 0 - Live' > "$BOOT/modules"
+sh "$BOOT/module/service.sh" --apply-procguard > "$BOOT/output"
+grep -Fxq 'PATHMASK_PROCGUARD_OK enabled' "$BOOT/output"
+[ "$(tail -n 1 "$BOOT/app-hide-writes")" = "/sys/module/clockguard,/sys/module/pathmask,/sys/module/procguard" ]
+printf '%s\n' 0 > "$BOOT/config/procguard.conf"
+sh "$BOOT/module/service.sh" --apply-procguard > "$BOOT/output"
+grep -Fxq 'PATHMASK_PROCGUARD_OK disabled' "$BOOT/output"
+[ "$(tail -n 1 "$BOOT/app-hide-writes")" = "/sys/module/clockguard,/sys/module/pathmask" ]
+grep -Fxq 'procguard' "$BOOT/rmmod-log"
+printf '  ok procguard toggle extends and pre-trims app_hide_path\n'
 
 # Opt-out clears the rule without unloading ClockGuard; a failed clear blocks
 # disable rather than leaving a stale inode rule behind.
@@ -171,7 +206,7 @@ grep -q '^clockguard ' "$BOOT/modules"
 [ ! -s "$BOOT/rmmod-log" ]
 printf '%s\n' 1 > "$BOOT/config/clockguard_hide_sysfs.conf"
 sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output"
-grep -Fxq '/sys/module/clockguard' "$BOOT/app-hide-writes"
+grep -Fxq '/sys/module/clockguard,/sys/module/pathmask' "$BOOT/app-hide-writes"
 printf '%s\n' 0 > "$BOOT/config/clockguard.conf"
 : > "$BOOT/rmmod-log"
 if MOCK_HIDE_FAIL=1 sh "$BOOT/module/service.sh" --apply-clockguard > "$BOOT/output" 2>&1; then
@@ -192,7 +227,7 @@ PATHMASK_CLOCKGUARD_SYNC=1
 export PATHMASK_CLOCKGUARD_SYNC
 boot_service > "$BOOT/output"
 grep -Fxq 'PATHMASK_RELOAD_OK active' "$BOOT/output"
-grep -Fxq '/sys/module/clockguard' "$BOOT/app-hide-writes"
+grep -Fxq '/sys/module/clockguard,/sys/module/pathmask' "$BOOT/app-hide-writes"
 printf '%s\n' 'pathmask 4096 0 - Live' 'clockguard 4096 0 - Live' > "$BOOT/modules"
 : > "$BOOT/app-hide-writes"
 MOCK_HIDE_FAIL=1
@@ -235,23 +270,23 @@ set -eu
 CLOCKGUARD_HIDE_DEGRADED=0
 log_w() { printf '%s\n' "$*" >> "$TEST_BOOT/warnings"; }
 . "$TEST_BOOT/real-writer.sh"
-pathmask_app_hide_write /sys/module/clockguard
-[ "$(cat "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_path")" = /sys/module/clockguard ]
+pathmask_app_hide_write /sys/module/clockguard,/sys/module/pathmask
+[ "$(cat "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_path")" = /sys/module/clockguard,/sys/module/pathmask ]
 [ "$CLOCKGUARD_HIDE_DEGRADED" = 0 ]
 printf '%s\n' 0 > "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_resolved"
-if pathmask_app_hide_write /sys/module/clockguard; then
+if pathmask_app_hide_write /sys/module/clockguard,/sys/module/pathmask; then
 	exit 1
 fi
 printf '%s\n' 1 > "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_resolved"
 printf '%s\n' 0 > "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_notifier"
-pathmask_app_hide_write /sys/module/clockguard
+pathmask_app_hide_write /sys/module/clockguard,/sys/module/pathmask
 [ "$CLOCKGUARD_HIDE_DEGRADED" = 1 ]
 [ -s "$TEST_BOOT/warnings" ]
 pathmask_app_hide_write ""
 [ -z "$(cat "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_path")" ]
 rm -f "$TEST_BOOT/sys/module/pathmask/parameters/app_hide_path"
 pathmask_app_hide_write ""
-if pathmask_app_hide_write /sys/module/clockguard; then
+if pathmask_app_hide_write /sys/module/clockguard,/sys/module/pathmask; then
 	exit 1
 fi
 SH

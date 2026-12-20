@@ -553,7 +553,7 @@
 						<span data-i18n-lead>
 							隐藏 ClockGuard sysfs 痕迹 <em class="immediateTag" data-i18n>默认开启</em>
 							<small class="hint" data-i18n-html>
-								ClockGuard 启用时，通过 pathmask 的独立 App 规则隐藏 <code>/sys/module/clockguard</code>，普通 App 与 isolated UID 不能再 stat 或读取其参数；root/system 不受影响。目录列表跟随现有的 hide_dirents 设置。需要新版 pathmask.ko，关闭 ClockGuard 时只保存此偏好。若内核无法注册 module notifier，stat 遮罩仍可用，但 direct rmmod 不会自动清理，界面会明确显示降级状态。
+								ClockGuard 启用时，通过 pathmask 的独立 App 规则一并隐藏 <code>/sys/module/clockguard</code> 与 <code>/sys/module/pathmask</code>（若 procguard 已加载则含 <code>/sys/module/procguard</code>），普通 App、SDK 沙箱与 isolated UID 不能再 stat 或读取其参数；root/system 不受影响。目录列表跟随现有的 hide_dirents 设置。需要新版 pathmask.ko，关闭 ClockGuard 时只保存此偏好。若内核无法注册 module notifier，stat 遮罩仍可用，但 direct rmmod 不会自动清理，界面会明确显示降级状态。
 							</small>
 						</span>
 						<input id="clockguardHideSysfsInput" type="checkbox" role="switch" checked>

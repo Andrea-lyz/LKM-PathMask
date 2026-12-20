@@ -161,8 +161,8 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 
 | 加固项 | 改动位置 | 消除的检测面 |
 |---|---|---|
-| **Top1** 目标 uid 排除 | `cg_task_matches_target()` 开头：App/isolated uid 或与调用者同 uid 的进程一律不算目标 | F1（改名子进程探测）、F4 槽位制造 |
-| **Top2** timer/nanosleep 虚拟化 | `posix_cpu_timer_create` 入口把命中目标的定时器改指到永久睡眠 kthread `cg_sleeper` 的（恒定）CPU 时钟；`posix_cpu_timer_set` 入口对 TIMER_ABSTIME 按 `O = S − K` 归一化；`__arm64_sys_clock_nanosleep` **及 `__arm64_sys_clock_nanosleep_time32`**（32 位任务的实际入口，GKI arm64 没有 `__arm64_compat_sys_clock_*` 符号）入口改写用户 clockid（abstime 先换算成相对请求，含 old_timespec32 换算） | F2（timer 读真实 CPU 时间）、F3（nanosleep 旁路，含 32 位） |
+| **Top1** 目标 uid 排除 | `cg_task_matches_target()` 开头：显式排除 `cg_sleeper`，且 App/SDK 沙箱（20000–29999）/isolated uid 或与调用者同 uid 的进程一律不算目标 | F1（改名子进程探测）、F4 槽位制造 |
+| **Top2** timer/nanosleep 虚拟化 | `posix_cpu_timer_create` 入口仅对 `ti.matched && ti.native_ok` 的目标改指到永久睡眠 kthread `cg_sleeper` 的（恒定）CPU 时钟；`posix_cpu_timer_set` 入口保护 `{0,0}` 撤防语义、将非零过去时间保持在 `1 ns` 并对 `T > S` 按 `K + (T - S)` 饱和映射；`posix_cpu` 后端改挂 `posix_cpu_nsleep`（同时覆盖 64 位与 32 位 `_time32`，在内核拷贝校验 `rqtp` 且清零 `TIMER_ABSTIME` 的 `rmtp` 之后执行，不篡改用户缓冲，并放行 `perthread` / 非 leader TID 让原生返回 `-EINVAL`） | F2（timer 读真实 CPU 时间）、F3（nanosleep 旁路、`.rodata`、`rmtp` 与 `perthread` 指纹） |
 | **Top3** 快照槽只回收死槽 | `cg_get_freeze_slot_locked()`：活目标槽位永不 LRU 淘汰，只回收进程已退出/start_time 变化的死槽；全满时透传并计数 `freeze_overflow` + 限频告警 | F4（LRU 冲刷） |
 | **Top4** 命中/未命中同路径 | freeze 下受限调用者的跨进程读取统一安装返回探针；未命中走 `CG_DATA_NONE`，exit 里执行与命中快路径相同的"取锁 + hint 空探测"（B2 进一步拉平耗时）；槽位查找加 16 项 direct-mapped hint 缓存 | F5（计时预言机，大幅缩小差值）；F6 部分缓解 |
 | **B3** 取消跨时钟钳位 | `cg_freeze_init_clock_locked` 不再强制 VIRT≤PROF≤SCHED：每个时钟独立冻结在自己的首次采样真实值（旧钳位会强制出纳秒级完全相等的 PROF/SCHED，原生内核几乎不产生，是确定性指纹 F7） | F7（钳位数值异常） |
@@ -171,15 +171,15 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 ### 7.1 ClockGuard sysfs 痕迹默认遮罩（本轮追加）
 
 - 新增 `clockguard_hide_sysfs.conf`，默认 `1`；WebUI「防护」页提供同名开关和内核确认状态。关闭 ClockGuard 时只保存偏好，下次启用时统一应用。
-- **不写入也不改动用户的 `target_path.conf` / `app_profiles.conf`**。pathmask 新增 root 可写的 `app_hide_path` 和只读的 `app_hide_resolved`，使用独立的 App 规则类：普通 App UID（10000–19999）及 isolated/App-Zygote UID（90000–99999）隐藏，root/system 豁免，且不受 global/allow/deny 模式影响；空 Deny 规则也能仅为该目标加载 pathmask。
-- 启动时 service 在 pathmask insmod 参数中传入 `/sys/module/clockguard`。热启用直接写运行时参数，热停用先清规则再 `rmmod clockguard`，普通热切换不重载 pathmask、不清零探针统计；若 pathmask 尚未加载，则通过正常 service 路径加载一次。
-- pathmask 通过 `symres` 动态解析 module notifier，并在发布 insmod 时的 app-hide 目标前注册。notifier 注册成功时，即使 root 绕过 service 直接 `rmmod clockguard`，也会在 sysfs inode 可回收前清除规则，避免陈旧 `(dev, inode)` 误伤后续 unrelated 模块。直接重新 insmod ClockGuard 不会自动重新隐藏，需通过 service/WebUI 再启用。
+- **不写入也不改动用户的 `target_path.conf` / `app_profiles.conf`**。pathmask 新增 root 可写的逗号分隔 `app_hide_path`（最多 4 项）和只读的 `app_hide_resolved`，使用独立的 App 规则类：普通 App UID（10000–19999）、SDK 沙箱 UID（20000–29999）及 isolated/App-Zygote UID（90000–99999）隐藏，root/system 豁免，且不受 global/allow/deny 模式影响；空 Deny 规则也能仅为该目标加载 pathmask。VFS `path_lookupat` / `do_filp_open` 探针的 `maxactive` 提升至 512，且对仅命中 `app_hide` 的未配置 App 在双 VFS hook 生效且无 `ino=0` 路径规则时跳过读路径 `*at` 的 `strncpy_from_user()`。
+- 启动时 service 在 pathmask insmod 参数中传入 `/sys/module/clockguard,/sys/module/pathmask`（若 `procguard` 已加载则一并包含 `/sys/module/procguard`）。`apply_procguard` 也会同步扩展/卸载前裁剪 `/sys/module/procguard`。热启用直接写运行时参数，热停用先清规则再 `rmmod clockguard`，普通热切换不重载 pathmask、不清零探针统计；若 pathmask 尚未加载且非 `state=paused`，则通过正常 service 路径加载一次（处于暂停状态时只提示 `PATHMASK_CLOCKGUARD_HIDE_PAUSED` 而不静默恢复）。insmod 成功后先提交 `app_profiles` 再写 `app_hide_path`，避免出现 `profile_mode=1` 却零规则提交的状态。
+- pathmask 通过 `symres` 动态解析 module notifier，并在发布 insmod 时的 app-hide 目标前注册。notifier 注册成功时，即使 root 绕过 service 直接 `rmmod` 某个被隐藏模块，也会仅从 `app_hide_path` 中移除退出的 `/sys/module/<name>`，保留其他规则（如 `/sys/module/pathmask`），避免陈旧 `(dev, inode)` 误伤后续 unrelated 模块。直接重新 insmod ClockGuard 不会自动重新隐藏，需通过 service/WebUI 再启用。
 - 新增只读 `app_hide_notifier` 状态参数。某些 GKI 分支无法解析 notifier 符号时，pathmask 仍可加载、stat 遮罩仍生效，但 direct rmmod **不会**自动清理；service 会记录警告并输出 `PATHMASK_CLOCKGUARD_HIDE_DEGRADED`，WebUI 也显示降级状态，不会假报为完整确认。正常 service 停用仍先清规则，清理失败时拒绝卸载 ClockGuard。
 - 必须成对升级 `pathmask.ko` 与 `service.sh`。旧 pathmask 没有 `app_hide_path` 时无法确认遮罩，启用操作会返回错误，不会假报成功。
 
 ### 7.2 逐命中诊断日志（默认关闭）
 
-`hit_log` 是 root 可写的运行时诊断开关，默认 `0`，不持久化，模块重新加载后恢复关闭。它只记录 `block_cross_proc=1` 且 caller 命中当前 `scope_mode` 的受限跨进程动态时钟解析；root、调用者自身及其他未进入该分类的原生放行路径不会产生记录。需要定位检测器读取了哪些目标时，可在模块已加载后执行：
+`hit_log` 是 root 可写的运行时诊断开关，默认 `0`，不持久化，模块重新加载后恢复关闭。它只记录 `block_cross_proc=1` 且 caller 命中当前 `scope_mode` 的受限跨进程动态时钟解析；root、调用者自身、同进程兄弟线程（`same_thread_group`）及其他未进入该分类的原生放行路径不会产生记录。需要定位检测器读取了哪些目标时，可在模块已加载后执行：
 
 ```sh
 echo 1 > /sys/module/clockguard/parameters/hit_log
@@ -204,8 +204,8 @@ echo 0 > /sys/module/clockguard/parameters/hit_log
 3. **Top4 残余时序差**：未命中 exit 已改为与命中快路径相同的"取锁 + hint 空探测"，剩余差值主要来自命中路径的写回和首次读的建槽全扫描（约数十纳秒量级）；`maxactive` 耗尽（`missed` 计数）时命中调用仍会漏网透传真实值。注意空探测让 `cg_freeze_lock`覆盖所有受限跨进程读取（含 PID 扫描），锁竞争只发生在受限（App）调用者之间——正是被征税的攻击路径。
 4. **block 模式本质上仍可被 B1 一步检测**（读 PID 1 必然返回错误而非 0），不适合需要隐身的场景——已在 WebUI/文档中说明。
 5. 模式热切换时，freeze 期间创建的已重定向定时器不会被追溯修改（其时钟已指向 sleeper kthread，无真实值泄漏，仅与 block 策略不一致）。
-6. **已修复（本轮追加）**：32 位 `clock_nanosleep` 旁路——新增 `__arm64_sys_clock_nanosleep_time32` 探针（7 个 KMI 的 System.map 均确认符号存在，QEMU 全矩阵 `hooked=8` 注册成功）；F7 钳位数值异常——跨时钟钳位已移除。32 位任务的实际行为（_time32 入口的参数布局、old_timespec32 换算）因冒烟套件没有 32 位二进制而**待真机/32 位测试程序验证**。
-7. **sysfs 遮罩的边界**：`app_hide_path` 只覆盖指定目录及其后代，不处理 `/proc/modules`、kallsyms、dmesg、探针时序或其他环境痕迹；目录项过滤遵循现有 `hide_dirents`，若用户设为 `0`，stat/read 已隐藏但 readdir 仍可能泄漏。当前 getdents hook 只有 `__arm64_sys_*` 入口，32 位 compat 进程的 readdir 仍可能泄漏（VFS stat/open hooks 仍覆盖），这是该 hook 系列原有的边界。直接手工重新 insmod ClockGuard 不会自动重新应用规则。`runas_app` 与 `untrusted_app` 的 SELinux 结果不能互相外推，仍需按目标 App 域验证。
+6. **已修复（审查复核追加）**：`posix_cpu` 后端已改挂 `posix_cpu_nsleep`（`hooked=7`：6 个必需 + 1 个可选 `posix_cpu_clock_set`），消除用户态 `rqtp` 改写、`.rodata` 失败、`rmtp` 契约破坏及 `perthread`/非 leader TID 指纹；`cg_aux_probes` 仅在 legacy syscall fallback（`block` 模式）下注册。32 位 `_time32` 的实际运行表现仍待有 32 位测试程序的设备进一步验证。
+7. **sysfs 遮罩的边界**：`app_hide_path` 现支持最多 4 条逗号分隔路径，service 默认同时遮罩 `/sys/module/clockguard,/sys/module/pathmask`（及已加载的 `/sys/module/procguard`），但不处理 `/proc/modules`、kallsyms、dmesg、探针时序或其他环境痕迹；目录项过滤遵循现有 `hide_dirents`，若用户设为 `0`，stat/read 已隐藏但 readdir 仍可能泄漏。当前 getdents hook 只有 `__arm64_sys_*` 入口，32 位 compat 进程的 readdir 仍可能泄漏（VFS stat/open hooks 仍覆盖），这是该 hook 系列原有的边界。直接手工重新 insmod ClockGuard 不会自动重新应用规则。`runas_app` 与 `untrusted_app` 的 SELinux 结果不能互相外推，仍需按目标 App 域验证。
 8. **notifier 降级时的 root 直接卸载风险**：若 `app_hide_notifier=0`，普通 App 的 stat/read 遮罩仍有效，但 root 直接 `rmmod clockguard` 后可能留下陈旧 `(dev, inode)` 规则，后续 sysfs inode 复用时误伤无关模块。该状态会通过只读参数、service 警告/receipt 和 WebUI 明示；应通过 service/WebUI 停用或升级内核模块，不能把降级状态当作完整加固。
 9. **启动失败保护的失败方向**：若 pathmask 的连续加载失败保护已触发，启动流程仍可能先加载 ClockGuard、再因保护跳过 pathmask，此时 sysfs 遮罩不会生效；`boot_state` 会保留失败原因。此路径需要后续把 companion 依赖检查前移，不能仅依赖 WebUI 状态发现。
 

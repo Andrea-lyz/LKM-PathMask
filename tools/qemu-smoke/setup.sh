@@ -45,7 +45,7 @@ KMI_LIST=(
 # Debian rolls a new revision.
 DEB_INDEX_URLS=(
 	"https://deb.debian.org/debian/pool/main/b/busybox/"
-	"http://ftp.debian.org/debian/pool/main/b/busybox/"
+	"https://mirrors.kernel.org/debian/pool/main/b/busybox/"
 )
 
 RELEASE_BASE="https://github.com/Andrea-lyz/LKM-PathMask/releases/download/pathmask-latest"

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -25,6 +26,13 @@
 #define RES_SENTINEL_NSEC ((long)0x55667788L)
 
 static int g_failed;
+static volatile sig_atomic_t g_sigusr1_count;
+
+static void sigusr1_handler(int signo)
+{
+	(void)signo;
+	g_sigusr1_count++;
+}
 /* ARM64 Bionic static startup requires PT_TLS alignment >= 64. */
 __attribute__((aligned(64))) static _Thread_local uint64_t g_bionic_tls_align = 1;
 
@@ -537,13 +545,55 @@ static int child_freeze_pid_check(void *raw_ctx)
 	return g_failed ? -1 : 0;
 }
 
-/* Generate one matched and one unmatched read for hit_log testing. */
+/* Generate one matched and one unmatched read for hit_log testing, plus an
+ * intra-process sibling thread read that must NOT pollute hit_log. */
 static int child_log_check(void *raw_ctx)
 {
 	struct freeze_args *fa = (struct freeze_args *)raw_ctx;
+	int ready[2], stop[2];
+	struct sibling_ctx sctx;
+	pthread_t th;
+	pid_t sibling_tid = 0;
 	struct timespec ts;
 
 	g_failed = 0;
+	if (pipe(ready) != 0 || pipe(stop) != 0) {
+		report_fail("log sibling pipe failed");
+		return -1;
+	}
+	sctx.ready_pipe_w = ready[1];
+	sctx.stop_pipe_r = stop[0];
+	if (pthread_create(&th, NULL, sibling_thread_fn, &sctx) != 0) {
+		close(ready[0]);
+		close(ready[1]);
+		close(stop[0]);
+		close(stop[1]);
+		report_fail("log sibling pthread_create failed");
+		return -1;
+	}
+	if (read(ready[0], &sibling_tid, sizeof(sibling_tid)) != sizeof(sibling_tid) ||
+	    sibling_tid <= 0) {
+		close(ready[0]);
+		close(ready[1]);
+		close(stop[1]);
+		pthread_join(th, NULL);
+		close(stop[0]);
+		report_fail("log sibling tid read failed");
+		return -1;
+	}
+	close(ready[0]);
+	close(ready[1]);
+	if (raw_clock_gettime(MAKE_THREAD_CPUCLOCK(sibling_tid, 2), &ts) != 0) {
+		close(stop[1]);
+		pthread_join(th, NULL);
+		close(stop[0]);
+		report_fail("log sibling clock_gettime failed");
+		return -1;
+	}
+	close(stop[1]);
+	pthread_join(th, NULL);
+	close(stop[0]);
+
 	if (raw_clock_gettime(MAKE_PROCESS_CPUCLOCK(fa->target->pid, 2),
 			      &ts) != 0) {
 		report_fail("log target clock_gettime failed");
@@ -693,6 +743,23 @@ static int child_app_full(void *raw_ctx)
 			  MAKE_THREAD_CPUCLOCK(args->helper_pid, 2),
 			  args->expected_errno);
 
+	{
+		struct timespec zero_ts = { 0, 0 };
+
+		errno = 0;
+		rc = raw_clock_nanosleep(
+			MAKE_THREAD_CPUCLOCK(args->helper_pid, 2), 0,
+			&zero_ts, NULL);
+		err = errno;
+		if (rc != -1 || err != EINVAL) {
+			char buf[160];
+			snprintf(buf, sizeof(buf),
+				 "uid=10123 thread clock_nanosleep rc=%d errno=%d (expected -1/%d)",
+				 rc, err, EINVAL);
+			report_fail(buf);
+		}
+	}
+
 	errno = 0;
 	rc = raw_timer_create(MAKE_PROCESS_CPUCLOCK(args->helper_pid, 2), NULL,
 			      &timer_id);
@@ -837,25 +904,160 @@ out:
  */
 struct f2_args {
 	struct helper_proc *target;
+	struct helper_proc *mt_target;
+	pid_t worker_tid;
 };
+
+static int spawn_mt_helper_named(struct helper_proc *h, const char *comm,
+				 pid_t *worker_tid_out)
+{
+	int pfd[2];
+	int done[2];
+	pid_t worker_tid = -1;
+	pid_t pid;
+
+	if (pipe(pfd) != 0 || pipe(done) != 0)
+		return -1;
+
+	pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		close(done[0]);
+		close(done[1]);
+		return -1;
+	}
+
+	if (pid == 0) {
+		struct sibling_ctx sctx;
+		pthread_t th;
+		int wready[2], wstop[2];
+		pid_t tid = -1;
+		char b = 0;
+
+		close(pfd[1]);
+		close(done[0]);
+		if (comm && comm[0])
+			prctl(PR_SET_NAME, comm, 0, 0, 0);
+		if (pipe(wready) != 0 || pipe(wstop) != 0)
+			_exit(1);
+		sctx.ready_pipe_w = wready[1];
+		sctx.stop_pipe_r = wstop[0];
+		if (pthread_create(&th, NULL, sibling_thread_fn, &sctx) != 0)
+			_exit(1);
+		if (read(wready[0], &tid, sizeof(tid)) != sizeof(tid) || tid <= 0)
+			_exit(1);
+		close(wready[0]);
+		close(wready[1]);
+		if (write(done[1], &tid, sizeof(tid)) != sizeof(tid))
+			_exit(1);
+		while (read(pfd[0], &b, 1) > 0) {
+			if (b == 'Q')
+				break;
+		}
+		close(wstop[1]);
+		pthread_join(th, NULL);
+		close(wstop[0]);
+		_exit(0);
+	}
+
+	close(pfd[0]);
+	close(done[1]);
+	if (read(done[0], &worker_tid, sizeof(worker_tid)) != sizeof(worker_tid) ||
+	    worker_tid <= 0) {
+		close(done[0]);
+		close(pfd[1]);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	h->pid = pid;
+	h->pipe_w = pfd[1];
+	h->done_r = done[0];
+	*worker_tid_out = worker_tid;
+	return 0;
+}
 
 static int child_f2_check(void *raw_ctx)
 {
 	struct f2_args *fa = (struct f2_args *)raw_ctx;
 	pid_t pid = fa->target->pid;
 	clockid_t clk = MAKE_PROCESS_CPUCLOCK(pid, 2);
-	struct timespec s1, s2, s3;
-	struct itimerspec it;
+	clockid_t vclk = MAKE_PROCESS_CPUCLOCK(pid, 1);
+	struct timespec s1, s2, s3, v1, zero_ts = { 0, 0 };
+	struct timespec req, req_copy, rem, bad_ts;
+	struct itimerspec it, disarm;
+	struct sigaction sa, old_sa;
+	struct sigevent sev;
+	void *ro_page = MAP_FAILED;
 	uint64_t rem1_ns, rem2_ns, implied_ns, frozen_ns, abstime_ns;
-	int timer_id = -1;
+	int timer_id = -1, vtimer_id = -1, sig_timer_id = -1, mt_timer = -1;
+	int err, r;
+	pid_t killer;
 	int rc = -1;
 
 	g_failed = 0;
 
-	/* Establish the frozen snapshot first (normal detector flow). */
-	if (raw_clock_gettime(clk, &s1) != 0) {
+	/* Establish the frozen snapshots first (normal detector flow). */
+	if (raw_clock_gettime(clk, &s1) != 0 ||
+	    raw_clock_gettime(vclk, &v1) != 0) {
 		report_fail("f2 initial clock_gettime failed");
 		return -1;
+	}
+	(void)v1;
+
+	/* P1 #1a: per-thread clock_nanosleep must still return EINVAL. */
+	errno = 0;
+	r = raw_clock_nanosleep(MAKE_THREAD_CPUCLOCK(pid, 2), 0, &zero_ts, NULL);
+	err = errno;
+	if (r != -1 || err != EINVAL) {
+		char buf[160];
+		snprintf(buf, sizeof(buf),
+			 "f2 thread clock_nanosleep rc=%d errno=%d (expected -1/EINVAL)",
+			 r, err);
+		report_fail(buf);
+		return -1;
+	}
+
+	/* P1 #1b: non-leader TID encoded as PROCESS_CPUCLOCK must return
+	 * EINVAL consistently across gettime/timer_create/nanosleep, while
+	 * THREAD_CPUCLOCK on that TID still freezes normally. */
+	if (fa->worker_tid > 0) {
+		clockid_t bad_proc = MAKE_PROCESS_CPUCLOCK(fa->worker_tid, 2);
+		clockid_t good_thr = MAKE_THREAD_CPUCLOCK(fa->worker_tid, 2);
+		struct timespec ta, tb;
+
+		errno = 0;
+		r = raw_clock_gettime(bad_proc, &ta);
+		if (r != -1 || errno != EINVAL) {
+			report_fail("f2 non-leader proc clock_gettime did not return EINVAL");
+			return -1;
+		}
+		errno = 0;
+		r = raw_timer_create(bad_proc, NULL, &mt_timer);
+		if (r != -1 || errno != EINVAL) {
+			if (r == 0)
+				raw_timer_delete(mt_timer);
+			report_fail("f2 non-leader proc timer_create did not return EINVAL");
+			return -1;
+		}
+		errno = 0;
+		r = raw_clock_nanosleep(bad_proc, 0, &zero_ts, NULL);
+		if (r != -1 || errno != EINVAL) {
+			report_fail("f2 non-leader proc clock_nanosleep did not return EINVAL");
+			return -1;
+		}
+		if (raw_clock_gettime(good_thr, &ta) != 0 ||
+		    raw_clock_gettime(good_thr, &tb) != 0 ||
+		    ts_cmp(&ta, &tb) != 0) {
+			report_fail("f2 worker thread clock did not freeze consistently");
+			return -1;
+		}
+		if (raw_timer_create(good_thr, NULL, &mt_timer) != 0) {
+			report_fail("f2 worker thread timer_create failed");
+			return -1;
+		}
+		raw_timer_delete(mt_timer);
+		mt_timer = -1;
 	}
 
 	/* Part 1: a relative timer must not track the target's real burn. */
@@ -932,8 +1134,140 @@ static int child_f2_check(void *raw_ctx)
 		goto out;
 	}
 
+	/* P1 #3a: TIMER_ABSTIME with it_value={0,0} must disarm on both SCHED
+	 * and VIRT (even when S <= K). */
+	memset(&disarm, 0, sizeof(disarm));
+	if (raw_timer_settime(timer_id, TIMER_ABSTIME, &disarm, NULL) != 0 ||
+	    raw_timer_gettime(timer_id, &it) != 0 ||
+	    it.it_value.tv_sec != 0 || it.it_value.tv_nsec != 0) {
+		report_fail("f2 TIMER_ABSTIME {0,0} did not disarm SCHED timer");
+		goto out;
+	}
+	if (raw_timer_create(vclk, NULL, &vtimer_id) != 0) {
+		report_fail("f2 virt timer_create failed");
+		goto out;
+	}
+	memset(&it, 0, sizeof(it));
+	it.it_value.tv_sec = 10;
+	if (raw_timer_settime(vtimer_id, 0, &it, NULL) != 0 ||
+	    raw_timer_settime(vtimer_id, TIMER_ABSTIME, &disarm, NULL) != 0 ||
+	    raw_timer_gettime(vtimer_id, &it) != 0 ||
+	    it.it_value.tv_sec != 0 || it.it_value.tv_nsec != 0) {
+		report_fail("f2 TIMER_ABSTIME {0,0} did not disarm VIRT timer");
+		goto out;
+	}
+
+	/* P1 #2: read-only rqtp page + invalid timespec + EINTR invariance. */
+	ro_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ro_page == MAP_FAILED) {
+		report_fail("f2 mmap ro_page failed");
+		goto out;
+	}
+	*(struct timespec *)ro_page = s2;
+	if (mprotect(ro_page, 4096, PROT_READ) != 0) {
+		report_fail("f2 mprotect ro_page failed");
+		goto out;
+	}
+	if (raw_clock_nanosleep(clk, TIMER_ABSTIME,
+				(const struct timespec *)ro_page, NULL) != 0) {
+		report_fail("f2 read-only TIMER_ABSTIME clock_nanosleep failed");
+		goto out;
+	}
+
+	bad_ts.tv_sec = s2.tv_sec;
+	bad_ts.tv_nsec = 1000000005L;
+	errno = 0;
+	r = raw_clock_nanosleep(clk, TIMER_ABSTIME, &bad_ts, NULL);
+	if (r != -1 || errno != EINVAL) {
+		report_fail("f2 invalid timespec clock_nanosleep did not return EINVAL");
+		goto out;
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sigusr1_handler;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGUSR1, &sa, &old_sa) != 0) {
+		report_fail("f2 sigaction failed");
+		goto out;
+	}
+
+	req = s2;
+	req.tv_sec += 5;
+	req_copy = req;
+	rem.tv_sec = TS_SENTINEL_SEC;
+	rem.tv_nsec = TS_SENTINEL_NSEC;
+	g_sigusr1_count = 0;
+	killer = fork();
+	if (killer < 0) {
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail("f2 killer fork failed");
+		goto out;
+	}
+	if (killer == 0) {
+		pid_t parent = getppid();
+
+		usleep(30000);
+		kill(parent, SIGUSR1);
+		_exit(0);
+	}
+	errno = 0;
+	r = raw_clock_nanosleep(clk, TIMER_ABSTIME, &req, &rem);
+	err = errno;
+	waitpid(killer, NULL, 0);
+	if (r != -1 || err != EINTR) {
+		char buf[160];
+		snprintf(buf, sizeof(buf),
+			 "f2 EINTR clock_nanosleep rc=%d errno=%d", r, err);
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail(buf);
+		goto out;
+	}
+	if (memcmp(&req, &req_copy, sizeof(req)) != 0 ||
+	    rem.tv_sec != TS_SENTINEL_SEC || rem.tv_nsec != TS_SENTINEL_NSEC) {
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail("f2 TIMER_ABSTIME clock_nanosleep mutated req or rem");
+		goto out;
+	}
+
+	/* P1 #3b: non-zero past TIMER_ABSTIME on SCHED must fire immediately
+	 * rather than silently disarming. */
+	memset(&sev, 0, sizeof(sev));
+	sev.sigev_notify = SIGEV_SIGNAL;
+	sev.sigev_signo = SIGUSR1;
+	g_sigusr1_count = 0;
+	if (raw_timer_create(clk, &sev, &sig_timer_id) != 0) {
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail("f2 sig timer_create failed");
+		goto out;
+	}
+	memset(&it, 0, sizeof(it));
+	it.it_value.tv_sec = 0;
+	it.it_value.tv_nsec = 1;
+	if (raw_timer_settime(sig_timer_id, TIMER_ABSTIME, &it, NULL) != 0) {
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail("f2 past TIMER_ABSTIME timer_settime failed");
+		goto out;
+	}
+	if (!g_sigusr1_count)
+		usleep(1000);
+	if (raw_timer_gettime(sig_timer_id, &it) != 0 ||
+	    it.it_value.tv_sec != 0 || it.it_value.tv_nsec != 0 ||
+	    g_sigusr1_count == 0) {
+		sigaction(SIGUSR1, &old_sa, NULL);
+		report_fail("f2 past TIMER_ABSTIME did not fire immediately");
+		goto out;
+	}
+	sigaction(SIGUSR1, &old_sa, NULL);
+
 	rc = 0;
 out:
+	if (ro_page != MAP_FAILED)
+		munmap(ro_page, 4096);
+	if (sig_timer_id >= 0)
+		raw_timer_delete(sig_timer_id);
+	if (vtimer_id >= 0)
+		raw_timer_delete(vtimer_id);
 	if (timer_id >= 0)
 		raw_timer_delete(timer_id);
 	return (rc != 0 || g_failed) ? -1 : 0;
@@ -1159,15 +1493,24 @@ int main(int argc, char **argv)
 
 	if (strcmp(mode, "freeze-f2") == 0) {
 		struct helper_proc target = { -1, -1, -1 };
+		struct helper_proc mt_target = { -1, -1, -1 };
 		struct f2_args fa;
+		pid_t worker_tid = -1;
 
-		if (spawn_helper_named(&target, "zn-daemon") != 0) {
-			report_fail("freeze-f2 spawn helper failed");
+		if (spawn_helper_named(&target, "zn-daemon") != 0 ||
+		    trigger_helper_burn(&target) != 0 ||
+		    spawn_mt_helper_named(&mt_target, "zn-mt", &worker_tid) != 0) {
+			report_fail("freeze-f2 spawn/prep helper failed");
+			stop_helper(&target);
+			stop_helper(&mt_target);
 			return 1;
 		}
 		fa.target = &target;
+		fa.mt_target = &mt_target;
+		fa.worker_tid = worker_tid;
 		if (run_as_uid(10123, child_f2_check, &fa) == 0)
-			report_pass("freeze-f2 timer virtualized consistently");
+			report_pass("freeze-f2 timer/nanosleep virtualized consistently");
+		stop_helper(&mt_target);
 		stop_helper(&target);
 		return g_failed ? 1 : 0;
 	}
@@ -1239,6 +1582,8 @@ int main(int argc, char **argv)
 			report_pass("uid=2000 shell exempt allowed");
 
 		run_as_uid(10123, child_app_full, &args);
+		if (run_as_uid(20123, child_expect_block_simple, &args) == 0)
+			report_pass("uid=20123 SDK sandbox self allowed & cross-proc blocked");
 		run_as_uid(99001, child_isolated_check, &args);
 	} else if (strcmp(mode, "expect-einval") == 0) {
 		args.expected_errno = EINVAL;

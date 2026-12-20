@@ -587,7 +587,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 				runningComms = conf[root + "clockguard_target_comms.conf"];
 			}
 			loaded = enabled;
-			hidePath = enabled && conf[root + "clockguard_hide_sysfs.conf"] !== "0" ? "/sys/module/clockguard" : "";
+			hidePath = enabled && conf[root + "clockguard_hide_sysfs.conf"] !== "0" ? "/sys/module/clockguard,/sys/module/pathmask" : "";
 			hideResolved = hidePath ? "1" : "0";
 			const degraded = enabled && hidePath && hideNotifier === "0" ? "PATHMASK_CLOCKGUARD_HIDE_DEGRADED direct-rmmod-auto-cleanup-unavailable\n" : "";
 			return { stdout: enabled ? `PATHMASK_CLOCKGUARD_OK enabled ${runningAction} ${runningMode}\n${degraded}` : "PATHMASK_CLOCKGUARD_OK disabled\n" };
@@ -635,7 +635,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 		assert(loaded && page.$("#clockguardStats").textContent.includes("精确冻结 25 次"), "clockguard defaults to freeze mode");
 		assert(!page.$("#clockguardFreezeOptions").hidden && page.$("#clockguardBlockOptions").hidden, "freeze options shown");
 		assertEqual(page.$("#moduleState").textContent, "未加载", "empty PathMask is not reloaded");
-		assertEqual(hidePath, "/sys/module/clockguard", "default sysfs hide is applied with ClockGuard");
+		assertEqual(hidePath, "/sys/module/clockguard,/sys/module/pathmask", "default sysfs hide is applied with ClockGuard");
 		assert(page.$("#clockguardHideStats").textContent.includes("内核已确认隐藏"), "kernel hide acknowledgment is displayed");
 
 		page.$("#clockguardHideSysfsInput").click();
@@ -647,7 +647,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 		hideNotifier = "0";
 		page.$("#clockguardHideSysfsInput").click();
 		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("ClockGuard sysfs 隐藏已开启"), "sysfs hide re-enable");
-		assertEqual(hidePath, "/sys/module/clockguard", "re-enable restores the runtime rule");
+		assertEqual(hidePath, "/sys/module/clockguard,/sys/module/pathmask", "re-enable restores the runtime rule");
 		assert(page.$("#clockguardHideStats").textContent.includes("direct rmmod 自动清理不可用"), "degraded notifier state is visible");
 		assert(page.$("#toast").textContent.includes("direct rmmod"), "degraded receipt produces an immediate warning toast");
 		hideNotifier = "1";
@@ -678,7 +678,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 		// A hand-edited conf can diverge from the loaded module.  Changing only
 		// the hide preference must not infer a disable intent and unload it.
 		loaded = true;
-		hidePath = "/sys/module/clockguard";
+		hidePath = "/sys/module/clockguard,/sys/module/pathmask";
 		hideResolved = "1";
 		conf[root + "clockguard.conf"] = "0";
 		const applyBeforeDivergentToggle = applyCalls;
@@ -687,6 +687,16 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 		assertEqual(applyCalls, applyBeforeDivergentToggle, "divergent hide toggle does not call apply-clockguard");
 		assert(loaded, "divergent hide toggle leaves ClockGuard loaded");
 		assertEqual(conf[root + "clockguard_hide_sysfs.conf"], "0", "divergent hide preference is still saved");
+
+		// Paused PathMask with ClockGuard enabled and hide preference on must
+		// report paused status in both the card and health diagnostics.
+		conf[root + "clockguard_hide_sysfs.conf"] = "1";
+		conf[root + "boot_state"] = "state=paused\nupdated=1792000000\ndetail=paused via WebUI";
+		hidePath = "";
+		hideResolved = "0";
+		page.$("#refreshBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$("#clockguardHideStats").textContent.includes("已暂停；恢复 PathMask 隐藏后自动生效"), "paused hide status rendered");
+		assert(page.$("#healthList").textContent.includes("ClockGuard sysfs 隐藏已随 PathMask 暂停"), "paused hide health warning rendered");
 	} finally { await settle(page); page.close(); }
 });
 

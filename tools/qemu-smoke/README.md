@@ -86,16 +86,16 @@ cd tools/qemu-smoke
 
 ## ClockGuard / app-hide 扩展
 
-`init` 在 ClockGuard 加载后还会用 `app-hide-smoke` 验证独立的 `app_hide_path`：
-空 Deny 规则仅靠该目标加载、Global 下 root/system 仍可见、普通 App、App-Zygote
+`init` 在 ClockGuard 加载后还会用 `app-hide-smoke` 验证独立的 `app_hide_path`（支持最多 4 条逗号分隔路径）：
+空 Deny 规则仅靠该目标加载、Global 下 root/system 仍可见、普通 App、SDK 沙箱 `20123`、App-Zygote
 UID、普通 isolated UID 和多用户 App 的 `stat` / 后代访问 / 参数 open/read /
 `/sys/module` 目录项隐藏，以及运行时清除、重新设置后的可见性恢复。脚本还明确检查
-`app_hide_notifier=1`；最后直接 `rmmod` 并重新 insmod ClockGuard，确认 module
-notifier 清除了旧规则，不会发生陈旧 inode 误匹配。这些是裸内核结果；Android
+`app_hide_notifier=1`；最后直接 `rmmod` 并重新 insmod ClockGuard，分别在单路径与多路径（同时隐藏 `clockguard` 与 `pathmask`）下确认 module
+notifier 仅清除了退出的 `clockguard` 规则（保留 `pathmask` 隐藏），不会发生陈旧 inode 误匹配。这些是裸内核结果；Android
 SELinux 对 `readdir` 的额外限制仍需真机分别验证。若某个内核无法解析 notifier，
 模块会降级运行并通过该参数暴露状态，不能把 direct rmmod 自动清理当作已保证。
 
-ClockGuard 还提供默认关闭的 `hit_log` 诊断开关和只读 `hit_log_seq`。QEMU 中的 `log`、`log-timer`、`log-nanosleep` 模式分别覆盖普通读取、定时器重定向和 nanosleep；`log-priority` 先制造 64 次未匹配读取、再制造 1 次匹配读取，验证匹配与未匹配独立限频，避免低 PID 扫描淹没目标记录。`init` 会验证关闭时无日志、基础记录恰好两条、timer 重定向恰好一条、字段与目标名、限频优先级，以及不出现 sleeper 内部假目标。真机排查时可按 `docs/clockguard-plan.md` 的说明临时开启，但限频、KMI 探针路径和 printk 开销会影响记录数量与时序测量。`init` 还会直接读取并断言内核默认 `target_comms` 包含 `sui,daemon,busybox`，防止内核与包装默认值漂移。
+ClockGuard 还提供默认关闭的 `hit_log` 诊断开关和只读 `hit_log_seq`。QEMU 中的 `log`、`log-timer`、`log-nanosleep` 模式分别覆盖普通读取（含同进程兄弟线程放行且不污染日志）、定时器重定向和 `posix_cpu_nsleep`；`log-priority` 先制造 64 次未匹配读取、再制造 1 次匹配读取，验证匹配与未匹配独立限频，避免低 PID 扫描淹没目标记录。`init` 会验证关闭时无日志、基础记录恰好两条、timer 重定向恰好一条、字段与目标名、限频优先级，以及不出现 sleeper 内部假目标。`freeze-f2` 额外覆盖 `perthread` / 非 leader TID `EINVAL` 一致性、只读 `rqtp` 页、`EINTR` 不改写 `req`/`rem`、非法 `timespec` 校验、`TIMER_ABSTIME {0,0}` 撤防及非零过去时间立即到期。真机排查时可按 `docs/clockguard-plan.md` 的说明临时开启，但限频、KMI 探针路径和 printk 开销会影响记录数量与时序测量。`init` 还会直接读取并断言内核默认 `target_comms` 包含 `sui,daemon,busybox`，防止内核与包装默认值漂移。
 
 ## 退出码
 

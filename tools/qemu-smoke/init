@@ -568,6 +568,49 @@ if [ -f /clockguard.ko ]; then
 				fail "app-hide notifier setup insmod returned $?"
 			fi
 		fi
+
+		# Multi-path app_hide_path: hide both clockguard and pathmask,
+		# and verify direct rmmod clockguard trims only clockguard while
+		# leaving pathmask hidden.
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard,/sys/module/pathmask; then
+				pass "app-hide multi-path insmod"
+				if /bin/app-hide-smoke --mode=hidden --also-hide-pathmask; then
+					pass "app-hide multi-path hides clockguard and pathmask"
+				else
+					fail "app-hide multi-path hides clockguard and pathmask"
+				fi
+				if rmmod clockguard; then
+					pass "app-hide multi-path direct clockguard rmmod"
+				else
+					fail "app-hide multi-path direct clockguard rmmod returned $?"
+				fi
+				AH_PATH=$(cat /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || echo X)
+				AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+				if [ "$AH_PATH" = "/sys/module/pathmask" ] && [ "$AH_RESOLVED" = "1" ]; then
+					pass "app-hide multi-path trims only departing clockguard"
+				else
+					fail "app-hide multi-path left path=$AH_PATH resolved=$AH_RESOLVED"
+				fi
+				if insmod /clockguard.ko; then
+					pass "app-hide multi-path clockguard re-insmod"
+					if /bin/app-hide-smoke --only-hide-pathmask; then
+						pass "app-hide multi-path leaves clockguard visible and pathmask hidden"
+					else
+						fail "app-hide multi-path leaves clockguard visible and pathmask hidden"
+					fi
+				else
+					fail "app-hide multi-path clockguard re-insmod returned $?"
+				fi
+				if rmmod pathmask; then
+					pass "app-hide multi-path cleanup rmmod"
+				else
+					fail "app-hide multi-path cleanup rmmod returned $?"
+				fi
+			else
+				fail "app-hide multi-path insmod returned $?"
+			fi
+		fi
 	else
 		fail "app-hide-smoke binary missing"
 	fi

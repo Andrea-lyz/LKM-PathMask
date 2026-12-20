@@ -73,6 +73,8 @@
 #define ANDROID_USER_OFFSET 100000u
 #define ANDROID_APP_START 10000u
 #define ANDROID_APP_END 19999u
+#define ANDROID_SDK_SANDBOX_START 20000u
+#define ANDROID_SDK_SANDBOX_END 29999u
 #define ANDROID_ISOLATED_START 90000u
 #define ANDROID_ISOLATED_END 99999u
 
@@ -233,9 +235,6 @@ static u64 cg_freeze_lru_seq;
 #define CG_SLOT_HINTS 16
 struct cg_slot_hint {
 	struct cg_freeze_slot *slot;
-	pid_t pid;
-	u64 start_time;
-	bool perthread;
 };
 static struct cg_slot_hint cg_slot_hints[CG_SLOT_HINTS];
 
@@ -303,6 +302,8 @@ static int cg_posix_timer_del_entry(struct kretprobe_instance *ri,
 				    struct pt_regs *regs);
 static int cg_posix_clock_set_entry(struct kretprobe_instance *ri,
 				    struct pt_regs *regs);
+static int cg_posix_nsleep_entry(struct kretprobe_instance *ri,
+				 struct pt_regs *regs);
 static int cg_nanosleep_entry(struct kretprobe_instance *ri,
 			      struct pt_regs *regs);
 static int cg_compat_nanosleep_entry(struct kretprobe_instance *ri,
@@ -332,6 +333,11 @@ static struct cg_posix_probe cg_posix_probes[] = {
 	{
 		.symbol = "posix_cpu_timer_del",
 		.entry = cg_posix_timer_del_entry,
+		.required = true,
+	},
+	{
+		.symbol = "posix_cpu_nsleep",
+		.entry = cg_posix_nsleep_entry,
 		.required = true,
 	},
 	{
@@ -396,16 +402,11 @@ static struct cg_syscall_probe cg_probes[] = {
 };
 
 /*
- * Auxiliary syscall probes registered in BOTH backends.  clock_nanosleep
- * must be intercepted at the syscall entry even when the posix_cpu backend
- * is active: do_cpu_nanosleep() may inline posix_cpu_timer_create(), so a
- * posix-level probe cannot be relied on (Top2/F3).
- *
- * 32-bit tasks do not reach __arm64_sys_clock_nanosleep: the arm64 compat
- * syscall table routes them to the _time32 variant (there are no
- * __arm64_compat_sys_clock_* symbols on GKI arm64), so both entries are
- * hooked.  The _time32 probe is optional because 64-bit-only kernels
- * (CONFIG_COMPAT=n) lack the symbol.
+ * Auxiliary syscall probes registered only on the legacy syscall fallback
+ * backend (block mode only).  On the posix_cpu backend, posix_cpu_nsleep
+ * covers both 64-bit and 32-bit (_time32) clock_nanosleep callers after
+ * the kernel has copied and validated rqtp onto the kernel stack and
+ * cleared rmtp for TIMER_ABSTIME.
  */
 static struct cg_syscall_probe cg_aux_probes[] = {
 	{
@@ -1230,6 +1231,8 @@ static inline bool cg_uid_is_app_or_isolated(uid_t uid)
 	uid_t app_id = uid % ANDROID_USER_OFFSET;
 
 	return (app_id >= ANDROID_APP_START && app_id <= ANDROID_APP_END) ||
+	       (app_id >= ANDROID_SDK_SANDBOX_START &&
+		app_id <= ANDROID_SDK_SANDBOX_END) ||
 	       (app_id >= ANDROID_ISOLATED_START &&
 		app_id <= ANDROID_ISOLATED_END);
 }
@@ -1326,7 +1329,14 @@ static bool cg_task_matches_target(struct task_struct *task)
 	const struct cg_comm_table *ctbl;
 	struct task_struct *leader;
 	char comm[TASK_COMM_LEN];
+	pid_t sleeper_pid;
 	uid_t task_uid;
+
+	sleeper_pid = READ_ONCE(cg_sleeper_pid);
+	if (task == READ_ONCE(cg_sleeper_task) ||
+	    (sleeper_pid > 0 &&
+	     (task->pid == sleeper_pid || task->tgid == sleeper_pid)))
+		return false;
 
 	/*
 	 * Top1 anti-detection: never treat app/isolated-uid processes or
@@ -1412,7 +1422,8 @@ static void cg_log_hit(u32 raw, const struct cg_target_info *ti,
 		return;
 	/* Redirected timers/nanosleep can re-enter probes on our sleeper
 	 * clock.  Those are internal artifacts, not app target reads. */
-	if (cg_sleeper_pid > 0 && ti->target == cg_sleeper_pid)
+	if (READ_ONCE(cg_sleeper_pid) > 0 &&
+	    ti->target == READ_ONCE(cg_sleeper_pid))
 		return;
 
 	seq = (unsigned long long)atomic64_inc_return(&cg_hit_log_seq);
@@ -1489,16 +1500,17 @@ static bool cg_resolve_target(u32 raw, struct cg_target_info *ti)
 	rcu_read_lock();
 	task = cg_find_task_by_vpid(target);
 	if (task) {
+		if (same_thread_group(task, current)) {
+			rcu_read_unlock();
+			return false;
+		}
 		if (ti->log_enabled) {
-			task_lock(task);
 			ti->uid = __kuid_val(__task_cred(task)->uid);
 			cg_log_copy_comm(ti->comm, task->comm);
-			task_unlock(task);
 		}
 		ti->task_found = true;
-		ti->same_tg = same_thread_group(task, current);
 		ti->start_time = task->start_time;
-		if (!ti->same_tg) {
+		{
 			uid_t tu = __kuid_val(__task_cred(task)->uid);
 
 			ti->same_uid = tu == __kuid_val(current_uid()) ||
@@ -1634,10 +1646,8 @@ static bool cg_freeze_peek_value(pid_t pid, bool perthread,
 				 s64 *sec, s64 *nsec);
 static void cg_freeze_dummy_probe(pid_t pid, bool perthread,
 				  u64 start_time);
-static bool cg_nanosleep_fixup_abstime(struct pt_regs *user_regs,
-				       const struct cg_target_info *ti,
-				       bool compat32);
-static void cg_ts_add_ns(struct timespec64 *ts, s64 delta_ns);
+static struct timespec64 cg_ts_add_saturated(struct timespec64 a,
+					     struct timespec64 b);
 
 static int cg_posix_timer_create_entry(struct kretprobe_instance *ri,
 				       struct pt_regs *regs)
@@ -1659,8 +1669,9 @@ static int cg_posix_timer_create_entry(struct kretprobe_instance *ri,
 	 * TIMER_ABSTIME values consistent with the frozen snapshot.
 	 */
 	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE &&
-	    cg_sleeper_pid > 0 &&
-	    cg_resolve_target((u32)new_timer->it_clock, &ti) && ti.matched) {
+	    READ_ONCE(cg_sleeper_pid) > 0 &&
+	    cg_resolve_target((u32)new_timer->it_clock, &ti) &&
+	    ti.matched && ti.native_ok) {
 		cg_log_hit((u32)new_timer->it_clock, &ti, CG_PROBE_OTHER,
 			   "timer_redirect");
 		new_timer->it_clock = cg_sleeper_clock(ti.which);
@@ -1682,12 +1693,17 @@ static int cg_posix_timer_set_entry(struct kretprobe_instance *ri,
 	int flags = (int)regs->regs[1];
 	struct itimerspec64 *val = (struct itimerspec64 *)regs->regs[2];
 	struct cg_timer_map_entry e;
+	struct timespec64 snap, k_ts, delta;
 	unsigned long lock_flags;
 	s64 ssec, snsec;
-	s64 offset_ns;
 
 	/* Entry-only probe: never install the return probe. */
 	if (!timer || !val || !(flags & TIMER_ABSTIME))
+		return 1;
+
+	/* POSIX: it_value == {0, 0} always disarms the timer regardless of
+	 * TIMER_ABSTIME.  Never shift it into an armed expiry when S < K. */
+	if (val->it_value.tv_sec == 0 && val->it_value.tv_nsec == 0)
 		return 1;
 
 	raw_spin_lock_irqsave(&cg_timer_map_lock, lock_flags);
@@ -1703,11 +1719,14 @@ static int cg_posix_timer_set_entry(struct kretprobe_instance *ri,
 		return 1;
 
 	/*
-	 * Normalize the absolute expiry onto the sleeper timebase by
-	 * subtracting O = S - K, so timer_gettime reports T - S and thus
-	 * agrees with the frozen snapshot S.  Relative timers need no
-	 * adjustment: the sleeper clock never advances, so their remaining
-	 * time stays constant exactly like a frozen clock.
+	 * Normalize the absolute expiry onto the sleeper timebase by mapping
+	 * T -> K + (T - S), so timer_gettime reports T - S and thus agrees
+	 * with the frozen snapshot S.  Relative timers need no adjustment:
+	 * the sleeper clock never advances, so their remaining time stays
+	 * constant exactly like a frozen clock.
+	 *
+	 * Note: TIMER_RETRY in do_timer_settime() cannot re-enter here with
+	 * a double-subtracted value because cg_sleeper never runs CPU ticks.
 	 *
 	 * S comes from a read-only peek at the snapshot cache and K from
 	 * the init-time cached sleeper readings; if no snapshot exists yet
@@ -1722,9 +1741,21 @@ static int cg_posix_timer_set_entry(struct kretprobe_instance *ri,
 				  e.which, &ssec, &snsec))
 		return 1;
 
-	offset_ns = (ssec - cg_sleeper_sec[e.which]) * 1000000000LL +
-		    (snsec - cg_sleeper_nsec[e.which]);
-	cg_ts_add_ns(&val->it_value, -offset_ns);
+	snap.tv_sec = ssec;
+	snap.tv_nsec = (long)snsec;
+	k_ts.tv_sec = cg_sleeper_sec[e.which];
+	k_ts.tv_nsec = (long)cg_sleeper_nsec[e.which];
+	if (timespec64_compare(&val->it_value, &snap) <= 0) {
+		/* Non-zero past/present expiry: keep armed at 1 ns instead of
+		 * clamping to {0, 0} (which would silently disarm).  On
+		 * SCHED/PROF where K >= 1 ns this fires immediately; on VIRT
+		 * (K == 0 on a kthread) it remains armed without disarming. */
+		val->it_value.tv_sec = 0;
+		val->it_value.tv_nsec = 1;
+		return 1;
+	}
+	delta = timespec64_sub(val->it_value, snap);
+	val->it_value = cg_ts_add_saturated(k_ts, delta);
 	return 1;
 }
 
@@ -1758,6 +1789,83 @@ static int cg_posix_clock_set_entry(struct kretprobe_instance *ri,
 	return rc;
 }
 
+static int cg_posix_nsleep_entry(struct kretprobe_instance *ri,
+				 struct pt_regs *regs)
+{
+	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
+	u32 raw = (u32)regs->regs[0];
+	int flags = (int)regs->regs[1];
+	struct timespec64 *kt = (struct timespec64 *)regs->regs[2];
+	struct cg_target_info ti;
+	bool neutralize = false;
+	int rc;
+
+	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE) {
+		if (READ_ONCE(cg_sleeper_pid) <= 0)
+			return 1;
+		if (!cg_resolve_target(raw, &ti))
+			return 1;
+		cg_log_hit(raw, &ti, CG_PROBE_OTHER, "nanosleep");
+		/* Native posix_cpu_nsleep() rejects per-thread clocks and
+		 * non-leader process clocks with -EINVAL; never redirect them
+		 * to the leader-only cg_sleeper clock. */
+		if (!ti.matched || ti.perthread || !ti.native_ok)
+			return 1;
+
+		if ((flags & TIMER_ABSTIME) && kt) {
+			s64 ssec, snsec;
+
+			if (!cg_sleeper_time_valid ||
+			    !cg_freeze_peek_value(ti.target, false,
+						  ti.start_time, ti.which,
+						  &ssec, &snsec)) {
+				pr_warn_ratelimited(CG_LOG_PREFIX
+					"nanosleep abstime fixup skipped; redirecting without conversion\n");
+			} else {
+				struct timespec64 snap = {
+					.tv_sec = ssec,
+					.tv_nsec = (long)snsec,
+				};
+				struct timespec64 k_ts = {
+					.tv_sec = cg_sleeper_sec[ti.which],
+					.tv_nsec = (long)cg_sleeper_nsec[ti.which],
+				};
+
+				if (timespec64_compare(kt, &snap) <= 0) {
+					if (!signal_pending(current)) {
+						kt->tv_sec = 0;
+						kt->tv_nsec = 0;
+						regs->regs[1] &= ~(unsigned long)TIMER_ABSTIME;
+					}
+				} else {
+					struct timespec64 delta =
+						timespec64_sub(*kt, snap);
+
+					*kt = cg_ts_add_saturated(k_ts, delta);
+				}
+			}
+		}
+
+		regs->regs[0] = (u64)(u32)cg_sleeper_clock(ti.which);
+		return 1;
+	}
+
+	/* Block mode: native posix_cpu_nsleep() returns -EINVAL for every
+	 * per-thread clock; leave those untouched so deny_mode=eperm cannot
+	 * contradict native errno. */
+	if ((raw & 4u) != 0) {
+		if (cg_resolve_target(raw, &ti))
+			cg_log_hit(raw, &ti, CG_PROBE_OTHER, "classify");
+		return 1;
+	}
+
+	rc = cg_classify_cpu_clock(raw, CG_PROBE_OTHER, d, NULL, NULL,
+				   &neutralize);
+	if (neutralize)
+		regs->regs[0] = CG_INVALID_CPUCLOCK;
+	return rc;
+}
+
 static int cg_nanosleep_entry_common(struct kretprobe_instance *ri,
 				     struct pt_regs *regs, bool compat32)
 {
@@ -1768,33 +1876,17 @@ static int cg_nanosleep_entry_common(struct kretprobe_instance *ri,
 	u32 raw;
 	int rc;
 
+	(void)compat32;
 	if (!user_regs)
 		return 1;
 
 	raw = (u32)user_regs->regs[0];
 
-	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE) {
-		if (cg_sleeper_pid <= 0)
-			return 1;
-		if (!cg_resolve_target(raw, &ti))
-			return 1;
-		cg_log_hit(raw, &ti, CG_PROBE_OTHER, "nanosleep");
-		if (!ti.matched)
-			return 1;
-
-		/*
-		 * Top2: redirect the sleep to the sleeper kthread's CPU
-		 * clock.  Relative sleeps then never complete (matching a
-		 * frozen clock) and report a constant rmtp; absolute sleeps
-		 * are first converted to the equivalent relative request
-		 * against the frozen snapshot.
-		 */
-		if ((user_regs->regs[1] & TIMER_ABSTIME) &&
-		    !cg_nanosleep_fixup_abstime(user_regs, &ti, compat32))
-			pr_warn_ratelimited(CG_LOG_PREFIX
-				"nanosleep abstime fixup failed; redirecting without conversion\n");
-
-		user_regs->regs[0] = (u64)(u32)cg_sleeper_clock(ti.which);
+	/* Legacy syscall fallback runs in block mode only.  Leave per-thread
+	 * clocks untouched so native posix_cpu_nsleep() returns -EINVAL. */
+	if ((raw & 4u) != 0) {
+		if (cg_resolve_target(raw, &ti))
+			cg_log_hit(raw, &ti, CG_PROBE_OTHER, "classify");
 		return 1;
 	}
 
@@ -1853,45 +1945,6 @@ static int cg_clock_entry_other(struct kretprobe_instance *ri,
 				struct pt_regs *regs)
 {
 	return cg_clock_entry_common(ri, regs, CG_PROBE_OTHER);
-}
-
-/*
- * Read a user timespec request buffer (old_timespec32 for compat32).
- * Used only by the nanosleep abstime fixup to rewrite the caller's own
- * request - never as a snapshot source (Top5/F9 applies to cg_clock_exit).
- */
-static bool cg_read_user_ts(void __user *uptr, bool compat32,
-			    s64 *sec, s64 *nsec)
-{
-	unsigned long rem;
-
-	if (compat32) {
-		struct cg_compat_timespec32 ts32;
-
-		if (!access_ok(uptr, sizeof(ts32)))
-			return false;
-		pagefault_disable();
-		rem = raw_copy_from_user(&ts32, uptr, sizeof(ts32));
-		pagefault_enable();
-		if (rem)
-			return false;
-		*sec = ts32.tv_sec;
-		*nsec = ts32.tv_nsec;
-		return true;
-	} else {
-		struct cg_timespec64 ts64;
-
-		if (!access_ok(uptr, sizeof(ts64)))
-			return false;
-		pagefault_disable();
-		rem = raw_copy_from_user(&ts64, uptr, sizeof(ts64));
-		pagefault_enable();
-		if (rem)
-			return false;
-		*sec = ts64.tv_sec;
-		*nsec = ts64.tv_nsec;
-		return true;
-	}
 }
 
 /*
@@ -2001,9 +2054,6 @@ static struct cg_freeze_slot *cg_get_freeze_slot_locked(pid_t pid,
 		if (s->pid == pid && s->perthread == perthread) {
 			if (s->start_time == start_time) {
 				hint->slot = s;
-				hint->pid = pid;
-				hint->perthread = perthread;
-				hint->start_time = start_time;
 				return s;
 			}
 			reuse_pid = s;
@@ -2037,9 +2087,6 @@ static struct cg_freeze_slot *cg_get_freeze_slot_locked(pid_t pid,
 	s->perthread = perthread;
 	s->start_time = start_time;
 	hint->slot = s;
-	hint->pid = pid;
-	hint->perthread = perthread;
-	hint->start_time = start_time;
 	return s;
 }
 
@@ -2184,15 +2231,16 @@ static void __nocfi cg_sleeper_start(void)
 	if (IS_ERR(task)) {
 		pr_warn(CG_LOG_PREFIX "failed to start sleeper kthread: %ld\n",
 			PTR_ERR(task));
-		cg_sleeper_task = NULL;
-		cg_sleeper_pid = 0;
+		WRITE_ONCE(cg_sleeper_task, NULL);
+		WRITE_ONCE(cg_sleeper_pid, 0);
 		return;
 	}
-	cg_sleeper_task = task;
+	WRITE_ONCE(cg_sleeper_task, task);
 	if (cg_task_pid_nr_ns_fn)
-		cg_sleeper_pid = cg_task_pid_nr_ns_fn(task, PIDTYPE_PID, NULL);
+		WRITE_ONCE(cg_sleeper_pid,
+			   cg_task_pid_nr_ns_fn(task, PIDTYPE_PID, NULL));
 	else
-		cg_sleeper_pid = task->pid;
+		WRITE_ONCE(cg_sleeper_pid, task->pid);
 
 	/*
 	 * Let the kthread run once and fall asleep, then cache its CPU
@@ -2204,7 +2252,8 @@ static void __nocfi cg_sleeper_start(void)
 	msleep(20);
 	cg_sleeper_time_valid = true;
 	for (w = 0; w < 3; w++) {
-		if (!cg_sample_target_cpu_clock(cg_sleeper_pid, false, w,
+		if (!cg_sample_target_cpu_clock(READ_ONCE(cg_sleeper_pid),
+						false, w,
 						&cg_sleeper_sec[w],
 						&cg_sleeper_nsec[w])) {
 			cg_sleeper_time_valid = false;
@@ -2218,16 +2267,17 @@ static void __nocfi cg_sleeper_start(void)
 
 static void cg_sleeper_stop(void)
 {
-	if (cg_sleeper_task) {
-		kthread_stop(cg_sleeper_task);
-		cg_sleeper_task = NULL;
-	}
-	cg_sleeper_pid = 0;
+	struct task_struct *task = READ_ONCE(cg_sleeper_task);
+
+	WRITE_ONCE(cg_sleeper_pid, 0);
+	WRITE_ONCE(cg_sleeper_task, NULL);
+	if (task)
+		kthread_stop(task);
 }
 
 static clockid_t cg_sleeper_clock(u8 which)
 {
-	u32 clk = (~(u32)cg_sleeper_pid << 3) | (which & 3u);
+	u32 clk = (~(u32)READ_ONCE(cg_sleeper_pid) << 3) | (which & 3u);
 
 	return (clockid_t)(s32)clk;
 }
@@ -2258,14 +2308,17 @@ static bool __nocfi cg_sample_target_cpu_clock(pid_t pid, bool perthread,
 	return true;
 }
 
-static void cg_ts_add_ns(struct timespec64 *ts, s64 delta_ns)
+static struct timespec64 cg_ts_add_saturated(struct timespec64 a,
+					     struct timespec64 b)
 {
-	s64 total = (s64)ts->tv_sec * 1000000000LL + ts->tv_nsec + delta_ns;
-
-	if (total < 0)
-		total = 0;
-	ts->tv_sec = total / 1000000000LL;
-	ts->tv_nsec = total % 1000000000LL;
+	if (b.tv_sec > S64_MAX - a.tv_sec - 1) {
+		struct timespec64 sat = {
+			.tv_sec = S64_MAX - 1,
+			.tv_nsec = NSEC_PER_SEC - 1,
+		};
+		return sat;
+	}
+	return timespec64_add(a, b);
 }
 
 static bool cg_timer_map_find_locked(struct k_itimer *timer,
@@ -2275,6 +2328,7 @@ static bool cg_timer_map_find_locked(struct k_itimer *timer,
 
 	for (i = 0; i < CG_TIMER_MAP_SIZE; i++) {
 		if (cg_timer_map[i].timer == timer) {
+			cg_timer_map[i].last_used = ++cg_timer_map_seq;
 			*out = cg_timer_map[i];
 			return true;
 		}
@@ -2399,48 +2453,6 @@ static bool cg_freeze_peek_value(pid_t pid, bool perthread,
 out:
 	raw_spin_unlock_irqrestore(&cg_freeze_lock, flags);
 	return found;
-}
-
-/*
- * Convert a TIMER_ABSTIME clock_nanosleep request on a frozen target into
- * the equivalent relative request against the frozen snapshot, so the
- * sleeper-clock redirect stays consistent (rmtp included).  compat32
- * selects the old_timespec32 layout used by 32-bit tasks.  Returns false
- * when the conversion could not be applied; the caller still redirects
- * the clock (no real-value leak, only a residual rmtp offset).
- */
-static bool cg_nanosleep_fixup_abstime(struct pt_regs *user_regs,
-				       const struct cg_target_info *ti,
-				       bool compat32)
-{
-	void __user *rqtp = (void __user *)user_regs->regs[2];
-	s64 ssec, snsec, req_sec, req_nsec;
-	s64 rel_ns, sec, nsec;
-
-	if (!cg_freeze_peek_value(ti->target, ti->perthread, ti->start_time,
-				  ti->which, &ssec, &snsec))
-		return false;
-
-	if (!cg_read_user_ts(rqtp, compat32, &req_sec, &req_nsec))
-		return false;
-
-	rel_ns = (req_sec - ssec) * 1000000000LL + (req_nsec - snsec);
-	if (rel_ns < 0)
-		rel_ns = 0;
-	sec = rel_ns / 1000000000LL;
-	nsec = rel_ns % 1000000000LL;
-	if (compat32 && sec > S32_MAX) {
-		/* old_timespec32 cannot express it; saturate. */
-		sec = S32_MAX;
-		nsec = 999999999L;
-	}
-
-	if (!cg_write_user_ts(rqtp, compat32, sec, nsec))
-		return false;
-
-	/* Clear TIMER_ABSTIME so the kernel treats the request as relative. */
-	user_regs->regs[1] &= ~(unsigned long)TIMER_ABSTIME;
-	return true;
 }
 
 static void cg_unregister_probes(void)
@@ -2599,35 +2611,13 @@ static int __init clockguard_init(void)
 		&cg_symres, "posix_cpu_clock_get", CG_LOG_PREFIX);
 
 	if (use_posix_cpu_hooks) {
-		bool posix_ok = false;
-
 		/* The sleeper kthread must exist before any probe goes live
 		 * so the Top2 timer redirect never has a gap. */
 		cg_sleeper_start();
-		if (cg_sleeper_pid > 0 && cg_register_posix_probes() == 0) {
-			posix_ok = true;
-			/* clock_nanosleep needs the syscall-entry hook even on
-			 * the posix backend (do_cpu_nanosleep may inline
-			 * posix_cpu_timer_create). */
-			for (i = 0; i < ARRAY_SIZE(cg_aux_probes); i++) {
-				ret = cg_register_syscall_probe(&cg_aux_probes[i]);
-				if (ret) {
-					if (cg_aux_probes[i].required) {
-						pr_err(CG_LOG_PREFIX
-						       "register_kretprobe(%s) failed: %d\n",
-						       cg_aux_probes[i].symbol, ret);
-						posix_ok = false;
-						break;
-					}
-					pr_info(CG_LOG_PREFIX
-						"skip optional %s: %d\n",
-						cg_aux_probes[i].symbol, ret);
-				}
-			}
-			if (posix_ok)
-				goto loaded;
-			cg_unregister_probes();
-		}
+		if (READ_ONCE(cg_sleeper_pid) > 0 &&
+		    cg_register_posix_probes() == 0)
+			goto loaded;
+		cg_unregister_probes();
 		cg_sleeper_stop();
 	}
 

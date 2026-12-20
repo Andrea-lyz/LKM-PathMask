@@ -1431,8 +1431,18 @@ apply_procguard() {
 			printf 'procguard did not load\n' >&2
 			return 1
 		fi
+		if clockguard_enabled && clockguard_hide_sysfs_enabled &&
+		   grep -q '^clockguard ' /proc/modules 2>/dev/null &&
+		   grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+			pathmask_app_hide_write "$(clockguard_hide_paths)" 2>/dev/null || true
+		fi
 		printf 'PATHMASK_PROCGUARD_OK enabled\n'
 	else
+		if clockguard_enabled && clockguard_hide_sysfs_enabled &&
+		   grep -q '^clockguard ' /proc/modules 2>/dev/null &&
+		   grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+			pathmask_app_hide_write "/sys/module/clockguard,/sys/module/pathmask" 2>/dev/null || true
+		fi
 		if grep -q '^procguard ' /proc/modules 2>/dev/null; then
 			rmmod procguard || return 1
 		fi
@@ -1456,6 +1466,14 @@ clockguard_hide_sysfs_enabled() {
 		0|false|False|no|No) return 1 ;;
 		*) return 0 ;;
 	esac
+}
+
+clockguard_hide_paths() {
+	_cg_paths="/sys/module/clockguard,/sys/module/pathmask"
+	if grep -q '^procguard ' /proc/modules 2>/dev/null; then
+		_cg_paths="$_cg_paths,/sys/module/procguard"
+	fi
+	printf '%s\n' "$_cg_paths"
 }
 
 # Write and verify the independent app-class path in pathmask.  Clearing is
@@ -1582,12 +1600,19 @@ apply_clockguard() {
 		fi
 		if clockguard_hide_sysfs_enabled; then
 			if ! grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+				if [ -f "$BOOT_STATE_PATH" ] &&
+				   grep -q '^state=paused$' "$BOOT_STATE_PATH" 2>/dev/null; then
+					log_w "PathMask is paused; deferring ClockGuard sysfs hide until resume"
+					printf 'PATHMASK_CLOCKGUARD_OK enabled %s %s\n' "$(clockguard_action_mode)" "$(clockguard_deny_mode)"
+					printf 'PATHMASK_CLOCKGUARD_HIDE_PAUSED pathmask-paused\n'
+					return 0
+				fi
 				_cg_reload_output="$(reload_pathmask_for_clockguard 2>&1)"
 				_cg_reload_rc=$?
 				[ -z "$_cg_reload_output" ] || printf '%s\n' "$_cg_reload_output"
 				[ "$_cg_reload_rc" -eq 0 ] || return 1
 			fi
-			if ! pathmask_app_hide_write "$CLOCK_GUARD_HIDE_PATH"; then
+			if ! pathmask_app_hide_write "$(clockguard_hide_paths)"; then
 				printf 'clockguard loaded but app sysfs hide was not confirmed\n' >&2
 				return 1
 			fi
@@ -1609,7 +1634,7 @@ apply_clockguard() {
 		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
 			if ! rmmod clockguard; then
 				if clockguard_hide_sysfs_enabled; then
-					pathmask_app_hide_write "$CLOCK_GUARD_HIDE_PATH" 2>/dev/null || true
+					pathmask_app_hide_write "$(clockguard_hide_paths)" 2>/dev/null || true
 				fi
 				return 1
 			fi
@@ -1873,7 +1898,7 @@ if clockguard_enabled; then
 fi
 APP_HIDE_PATH=""
 if [ "$CLOCKGUARD_HIDE_ACTIVE" = "1" ]; then
-	APP_HIDE_PATH="$CLOCK_GUARD_HIDE_PATH"
+	APP_HIDE_PATH="$(clockguard_hide_paths)"
 fi
 
 if [ -n "${PATHMASK_LOAD_FAIL_LIMIT:-}" ]; then
@@ -2205,11 +2230,6 @@ INSMOD_ERR=""
 if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE" app_hide_path="$APP_HIDE_PATH" symres="$SYMRES" 2>&1)"; then
 	reset_load_failure_guard
 	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE app_hide_path=$APP_HIDE_PATH symres=$SYMRES"
-	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
-		log_e "could not synchronize ClockGuard app sysfs hide"
-		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
-		exit 1
-	fi
 	if [ "$PROFILE_MODE" = "1" ] || [ -n "$PROFILE_REQUEST" ]; then
 		PROFILE_GENERATION="${PROFILE_REQUEST:-$(date +%s)$$}"
 		if ! pm_apply_app_profiles "$PROFILE_GENERATION"; then
@@ -2218,6 +2238,11 @@ if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$H
 	fi
 	if [ -n "$PROFILE_FAILURE" ]; then
 		profile_fail
+		exit 1
+	fi
+	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
+		log_e "could not synchronize ClockGuard app sysfs hide"
+		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
 		exit 1
 	fi
 	profile_boot_extra

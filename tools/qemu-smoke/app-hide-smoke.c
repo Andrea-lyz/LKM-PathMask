@@ -138,7 +138,7 @@ static void check_listing(const char *label, int expect_hidden)
 	report_fail(label, detail);
 }
 
-static int run_child(uid_t uid, int expect_hidden)
+static int run_child(uid_t uid, int expect_hidden, int check_pathmask_mode)
 {
 	pid_t pid = fork();
 	int status;
@@ -149,6 +149,8 @@ static int run_child(uid_t uid, int expect_hidden)
 	}
 	if (pid == 0) {
 		char label[128];
+		int expect_pm_hidden = (check_pathmask_mode == 2) ? 1 :
+				       (check_pathmask_mode == 1) ? expect_hidden : 0;
 
 		if (setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) {
 			fprintf(stderr, "setresuid/gid(%u): %s\n", uid,
@@ -164,9 +166,16 @@ static int run_child(uid_t uid, int expect_hidden)
 		check_parameter_open(label, expect_hidden);
 		snprintf(label, sizeof(label), "uid=%u module listing", uid);
 		check_listing(label, expect_hidden);
-		/* The pathmask module itself is the non-hidden control. */
-		snprintf(label, sizeof(label), "uid=%u pathmask control", uid);
-		check_stat_result(label, PM_PATH, 0);
+		if (check_pathmask_mode) {
+			snprintf(label, sizeof(label), "uid=%u pathmask stat", uid);
+			check_stat_result(label, PM_PATH, expect_pm_hidden);
+			snprintf(label, sizeof(label), "uid=%u kernel control", uid);
+			check_stat_result(label, "/sys/module/kernel", 0);
+		} else {
+			/* The pathmask module itself is the non-hidden control. */
+			snprintf(label, sizeof(label), "uid=%u pathmask control", uid);
+			check_stat_result(label, PM_PATH, 0);
+		}
 		fflush(NULL);
 		_exit(g_failed ? 1 : 0);
 	}
@@ -181,37 +190,53 @@ static int run_child(uid_t uid, int expect_hidden)
 int main(int argc, char **argv)
 {
 	int expect_hidden = 1;
+	int check_pathmask_mode = 0;
+	int i;
 	int rc = 0;
 
 	(void)g_bionic_tls_align;
-	if (argc == 2 && !strncmp(argv[1], "--mode=", 7)) {
-		if (!strcmp(argv[1] + 7, "visible"))
+	for (i = 1; i < argc; i++) {
+		if (!strncmp(argv[i], "--mode=", 7)) {
+			if (!strcmp(argv[i] + 7, "visible"))
+				expect_hidden = 0;
+			else if (!strcmp(argv[i] + 7, "hidden"))
+				expect_hidden = 1;
+			else {
+				fprintf(stderr, "usage: %s [--mode=hidden|visible] [--also-hide-pathmask|--only-hide-pathmask]\n", argv[0]);
+				return 2;
+			}
+		} else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+			i++;
+			if (!strcmp(argv[i], "visible"))
+				expect_hidden = 0;
+			else if (!strcmp(argv[i], "hidden"))
+				expect_hidden = 1;
+			else {
+				fprintf(stderr, "usage: %s [--mode=hidden|visible] [--also-hide-pathmask|--only-hide-pathmask]\n", argv[0]);
+				return 2;
+			}
+		} else if (!strcmp(argv[i], "--also-hide-pathmask")) {
+			check_pathmask_mode = 1;
+		} else if (!strcmp(argv[i], "--only-hide-pathmask")) {
 			expect_hidden = 0;
-		else if (strcmp(argv[1] + 7, "hidden")) {
-			fprintf(stderr, "usage: %s --mode=hidden|visible\n", argv[0]);
+			check_pathmask_mode = 2;
+		} else {
+			fprintf(stderr, "usage: %s [--mode=hidden|visible] [--also-hide-pathmask|--only-hide-pathmask]\n", argv[0]);
 			return 2;
 		}
-	} else if (argc == 3 && !strcmp(argv[1], "--mode")) {
-		if (!strcmp(argv[2], "visible"))
-			expect_hidden = 0;
-		else if (strcmp(argv[2], "hidden")) {
-			fprintf(stderr, "usage: %s --mode=hidden|visible\n", argv[0]);
-			return 2;
-		}
-	} else if (argc != 1) {
-		fprintf(stderr, "usage: %s --mode=hidden|visible\n", argv[0]);
-		return 2;
 	}
 
 	/* Root must never be hidden by the app-class rule. */
 	check_stat_result("root clockguard control", CG_PATH, 0);
+	check_stat_result("root pathmask control", PM_PATH, 0);
 	check_root_parameter_read();
-	rc |= run_child(10123, expect_hidden);
-	rc |= run_child(90123, expect_hidden);
-	rc |= run_child(99000, expect_hidden);
-	rc |= run_child(1010123, expect_hidden);
+	rc |= run_child(10123, expect_hidden, check_pathmask_mode);
+	rc |= run_child(20123, expect_hidden, check_pathmask_mode);
+	rc |= run_child(90123, expect_hidden, check_pathmask_mode);
+	rc |= run_child(99000, expect_hidden, check_pathmask_mode);
+	rc |= run_child(1010123, expect_hidden, check_pathmask_mode);
 	/* A system UID is the negative control in both modes. */
-	rc |= run_child(1000, 0);
+	rc |= run_child(1000, 0, check_pathmask_mode ? 1 : 0);
 	if (!g_failed && !rc)
 		report_pass("all UID and listing checks");
 	return g_failed || rc ? 1 : 0;

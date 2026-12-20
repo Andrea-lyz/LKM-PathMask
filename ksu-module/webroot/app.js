@@ -942,12 +942,19 @@ const EN_TEXT = {
 	"启用跨进程 CPU 时钟防护(clockguard)": "Enable cross-process CPU clock guard (clockguard)",
 	"隐藏 ClockGuard sysfs 痕迹": "Hide ClockGuard sysfs traces",
 	"默认开启": "On by default",
-	"ClockGuard 启用时，通过 pathmask 的独立 App 规则隐藏 <code>/sys/module/clockguard</code>，普通 App 与 isolated UID 不能再 stat 或读取其参数；root/system 不受影响。目录列表跟随现有的 hide_dirents 设置。需要新版 pathmask.ko，关闭 ClockGuard 时只保存此偏好。若内核无法注册 module notifier，stat 遮罩仍可用，但 direct rmmod 不会自动清理，界面会明确显示降级状态。":
-		"When ClockGuard is enabled, an independent pathmask app rule hides <code>/sys/module/clockguard</code> from regular apps and isolated UIDs, including stat and parameter reads. root/system are unaffected. Directory listings follow the existing hide_dirents setting. A current pathmask.ko is required; while ClockGuard is off, this switch only saves the preference. If the kernel cannot register the module notifier, the stat mask still works but direct rmmod will not clean it up automatically; the UI reports this degraded state.",
+	"ClockGuard 启用时，通过 pathmask 的独立 App 规则一并隐藏 <code>/sys/module/clockguard</code> 与 <code>/sys/module/pathmask</code>（若 procguard 已加载则含 <code>/sys/module/procguard</code>），普通 App、SDK 沙箱与 isolated UID 不能再 stat 或读取其参数；root/system 不受影响。目录列表跟随现有的 hide_dirents 设置。需要新版 pathmask.ko，关闭 ClockGuard 时只保存此偏好。若内核无法注册 module notifier，stat 遮罩仍可用，但 direct rmmod 不会自动清理，界面会明确显示降级状态。":
+		"When ClockGuard is enabled, an independent pathmask app rule hides <code>/sys/module/clockguard</code> and <code>/sys/module/pathmask</code> (plus <code>/sys/module/procguard</code> when loaded) from regular apps, SDK sandboxes, and isolated UIDs, including stat and parameter reads. root/system are unaffected. Directory listings follow the existing hide_dirents setting. A current pathmask.ko is required; while ClockGuard is off, this switch only saves the preference. If the kernel cannot register the module notifier, the stat mask still works but direct rmmod will not clean it up automatically; the UI reports this degraded state.",
 	"内核已确认隐藏 {0}": "Kernel confirmed hiding {0}",
 	"偏好已关闭，但内核仍残留隐藏规则：{0}": "The preference is off, but the kernel still has a hide rule: {0}",
 	"已隐藏 {0}，但 direct rmmod 自动清理不可用": "Hidden {0}, but direct-rmmod automatic cleanup is unavailable",
+	"已暂停；恢复 PathMask 隐藏后自动生效": "Paused; resumes automatically when PathMask hiding is resumed",
 	"已开启但内核未确认隐藏，请查看诊断": "On, but the kernel has not confirmed hiding; check diagnostics",
+	"ClockGuard sysfs 隐藏已随 PathMask 暂停": "ClockGuard sysfs hiding is paused with PathMask",
+	"PathMask 当前处于暂停状态，sysfs 模块目录暂未对普通应用隐藏；点击「恢复」后自动生效。":
+		"PathMask is currently paused, so module sysfs directories are not hidden from apps yet; click Resume to re-apply them automatically.",
+	"ClockGuard sysfs 隐藏未确认": "ClockGuard sysfs hiding not confirmed",
+	"偏好已开启，但内核尚未确认隐藏规则；请尝试保存并热重载，或确认 pathmask.ko 已同步升级。":
+		"The preference is enabled, but the kernel has not confirmed the hide rule yet; try Save & Hot Reload or confirm pathmask.ko is up to date.",
 	"ClockGuard sysfs 隐藏处于降级状态": "ClockGuard sysfs hiding is degraded",
 	"stat 遮罩已生效，但 direct rmmod clockguard 不会自动清理规则；请通过 WebUI/service 停用，或升级 pathmask.ko。":
 		"The stat mask is active, but direct rmmod clockguard will not clear the rule automatically; disable it through WebUI/service or upgrade pathmask.ko.",
@@ -2640,6 +2647,7 @@ function updateHealthList() {
 		items.push({ level: "ok", title: t("跨进程 CPU 时钟防护已停用"), body: t("普通应用仍可读取跨进程 CPU 时钟；需要时到「防护」页启用。") });
 	}
 
+	const pmPaused = !(snapshot.moduleText || "").trim() && snapshot.bootState?.state === "paused";
 	if (cgLoaded && clockguardHideStatus.enabled && clockguardHideStatus.path &&
 		clockguardHideStatus.resolved === "1" && clockguardHideStatus.notifier !== "1") {
 		items.push({
@@ -2647,6 +2655,18 @@ function updateHealthList() {
 			title: t("ClockGuard sysfs 隐藏处于降级状态"),
 			body: t("stat 遮罩已生效，但 direct rmmod clockguard 不会自动清理规则；请通过 WebUI/service 停用，或升级 pathmask.ko。"),
 		});
+	} else if (cgLoaded && clockguardHideStatus.enabled && (!clockguardHideStatus.path || clockguardHideStatus.resolved !== "1")) {
+		items.push(pmPaused
+			? {
+				level: "warn",
+				title: t("ClockGuard sysfs 隐藏已随 PathMask 暂停"),
+				body: t("PathMask 当前处于暂停状态，sysfs 模块目录暂未对普通应用隐藏；点击「恢复」后自动生效。"),
+			}
+			: {
+				level: "warn",
+				title: t("ClockGuard sysfs 隐藏未确认"),
+				body: t("偏好已开启，但内核尚未确认隐藏规则；请尝试保存并热重载，或确认 pathmask.ko 已同步升级。"),
+			});
 	}
 
 	const autoSceneEnabled = managed !== "deny" && !!$("#autoSceneDebugfsInput")?.checked;
@@ -4547,6 +4567,7 @@ async function refreshClockguardHideSysfs() {
 	const notifier = (notifierText || "").trim();
 	const koPresent = (lastSnapshot.clockguardKoInfo || "").trim() === "present";
 	const cgLoaded = !!(lastSnapshot.clockguardModuleText || "").trim();
+	const pmPaused = !(lastSnapshot.moduleText || "").trim() && lastSnapshot.bootState?.state === "paused";
 	clockguardHideStatus = { enabled, path, resolved, notifier };
 	if (input) {
 		input.checked = enabled;
@@ -4561,6 +4582,8 @@ async function refreshClockguardHideSysfs() {
 		stats.textContent = t("已隐藏 {0}，但 direct rmmod 自动清理不可用", [path]);
 	} else if (path) {
 		stats.textContent = t("规则已写入，但内核尚未确认：{0}", [path]);
+	} else if (enabled && cgLoaded && pmPaused) {
+		stats.textContent = t("已暂停；恢复 PathMask 隐藏后自动生效");
 	} else if (enabled && cgLoaded) {
 		stats.textContent = t("已开启但内核未确认隐藏，请查看诊断");
 	} else if (enabled) {
