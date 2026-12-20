@@ -1806,17 +1806,19 @@ static int cg_posix_nsleep_entry(struct kretprobe_instance *ri,
 		if (!cg_resolve_target(raw, &ti))
 			return 1;
 		cg_log_hit(raw, &ti, CG_PROBE_OTHER, "nanosleep");
-		/* Native posix_cpu_nsleep() rejects per-thread clocks and
-		 * non-leader process clocks with -EINVAL; never redirect them
-		 * to the leader-only cg_sleeper clock. */
-		if (!ti.matched || ti.perthread || !ti.native_ok)
+		/* Native posix_cpu_nsleep() allows cross-process per-thread
+		 * clocks (it only rejects self-thread with -EINVAL) and
+		 * rejects non-leader process clocks (!native_ok) with -EINVAL.
+		 * Redirect valid matched clocks to cg_sleeper and let
+		 * non-leader process clocks fall through to native -EINVAL. */
+		if (!ti.matched || !ti.native_ok)
 			return 1;
 
 		if ((flags & TIMER_ABSTIME) && kt) {
 			s64 ssec, snsec;
 
 			if (!cg_sleeper_time_valid ||
-			    !cg_freeze_peek_value(ti.target, false,
+			    !cg_freeze_peek_value(ti.target, ti.perthread,
 						  ti.start_time, ti.which,
 						  &ssec, &snsec)) {
 				pr_warn_ratelimited(CG_LOG_PREFIX
@@ -1850,15 +1852,6 @@ static int cg_posix_nsleep_entry(struct kretprobe_instance *ri,
 		return 1;
 	}
 
-	/* Block mode: native posix_cpu_nsleep() returns -EINVAL for every
-	 * per-thread clock; leave those untouched so deny_mode=eperm cannot
-	 * contradict native errno. */
-	if ((raw & 4u) != 0) {
-		if (cg_resolve_target(raw, &ti))
-			cg_log_hit(raw, &ti, CG_PROBE_OTHER, "classify");
-		return 1;
-	}
-
 	rc = cg_classify_cpu_clock(raw, CG_PROBE_OTHER, d, NULL, NULL,
 				   &neutralize);
 	if (neutralize)
@@ -1871,7 +1864,6 @@ static int cg_nanosleep_entry_common(struct kretprobe_instance *ri,
 {
 	struct cg_probe_data *d = (struct cg_probe_data *)ri->data;
 	struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
-	struct cg_target_info ti;
 	bool neutralize = false;
 	u32 raw;
 	int rc;
@@ -1881,14 +1873,6 @@ static int cg_nanosleep_entry_common(struct kretprobe_instance *ri,
 		return 1;
 
 	raw = (u32)user_regs->regs[0];
-
-	/* Legacy syscall fallback runs in block mode only.  Leave per-thread
-	 * clocks untouched so native posix_cpu_nsleep() returns -EINVAL. */
-	if ((raw & 4u) != 0) {
-		if (cg_resolve_target(raw, &ti))
-			cg_log_hit(raw, &ti, CG_PROBE_OTHER, "classify");
-		return 1;
-	}
 
 	rc = cg_classify_cpu_clock(raw, CG_PROBE_OTHER, d, NULL, NULL,
 				   &neutralize);

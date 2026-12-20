@@ -95,7 +95,7 @@ notifier 仅清除了退出的 `clockguard` 规则（保留 `pathmask` 隐藏）
 SELinux 对 `readdir` 的额外限制仍需真机分别验证。若某个内核无法解析 notifier，
 模块会降级运行并通过该参数暴露状态，不能把 direct rmmod 自动清理当作已保证。
 
-ClockGuard 还提供默认关闭的 `hit_log` 诊断开关和只读 `hit_log_seq`。QEMU 中的 `log`、`log-timer`、`log-nanosleep` 模式分别覆盖普通读取（含同进程兄弟线程放行且不污染日志）、定时器重定向和 `posix_cpu_nsleep`；`log-priority` 先制造 64 次未匹配读取、再制造 1 次匹配读取，验证匹配与未匹配独立限频，避免低 PID 扫描淹没目标记录。`init` 会验证关闭时无日志、基础记录恰好两条、timer 重定向恰好一条、字段与目标名、限频优先级，以及不出现 sleeper 内部假目标。`freeze-f2` 额外覆盖 `perthread` / 非 leader TID `EINVAL` 一致性、只读 `rqtp` 页、`EINTR` 不改写 `req`/`rem`、非法 `timespec` 校验、`TIMER_ABSTIME {0,0}` 撤防及非零过去时间立即到期。真机排查时可按 `docs/clockguard-plan.md` 的说明临时开启，但限频、KMI 探针路径和 printk 开销会影响记录数量与时序测量。`init` 还会直接读取并断言内核默认 `target_comms` 包含 `sui,daemon,busybox`，防止内核与包装默认值漂移。
+ClockGuard 还提供默认关闭的 `hit_log` 诊断开关和只读 `hit_log_seq`。QEMU 中的 `log`、`log-timer`、`log-nanosleep` 模式分别覆盖普通读取（含同进程兄弟线程放行且不污染日志）、定时器重定向和 `posix_cpu_nsleep`；`log-priority` 先制造 64 次未匹配读取、再制造 1 次匹配读取，验证匹配与未匹配独立限频，避免低 PID 扫描淹没目标记录。`init` 会验证关闭时无日志、基础记录恰好两条、timer 重定向恰好一条、字段与目标名、限频优先级，以及不出现 sleeper 内部假目标。`freeze-f2` 额外覆盖跨进程 `MAKE_THREAD_CPUCLOCK` 睡眠虚拟化（及 `block` 下自身线程 `EINVAL`、跨进程拦截）、非 leader TID `EINVAL` 一致性、只读 `rqtp` 页、`EINTR` 不改写 `req`/`rem`、非法 `timespec` 校验、`TIMER_ABSTIME {0,0}` 撤防及非零过去时间立即到期。真机排查时可按 `docs/clockguard-plan.md` 的说明临时开启，但限频、KMI 探针路径和 printk 开销会影响记录数量与时序测量。`init` 还会直接读取并断言内核默认 `target_comms` 包含 `sui,daemon,busybox`，防止内核与包装默认值漂移。
 
 ## 退出码
 
