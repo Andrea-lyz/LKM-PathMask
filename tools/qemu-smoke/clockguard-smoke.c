@@ -49,6 +49,12 @@ static int raw_clock_getres(clockid_t clk, struct timespec *res)
 	return (int)syscall(__NR_clock_getres, clk, res);
 }
 
+static int raw_clock_nanosleep(clockid_t clk, int flags,
+			       const struct timespec *req, struct timespec *rem)
+{
+	return (int)syscall(__NR_clock_nanosleep, clk, flags, req, rem);
+}
+
 static int raw_timer_create(clockid_t clk, struct sigevent *sev, int *tid)
 {
 	return (int)syscall(__NR_timer_create, clk, sev, tid);
@@ -531,6 +537,83 @@ static int child_freeze_pid_check(void *raw_ctx)
 	return g_failed ? -1 : 0;
 }
 
+/* Generate one matched and one unmatched read for hit_log testing. */
+static int child_log_check(void *raw_ctx)
+{
+	struct freeze_args *fa = (struct freeze_args *)raw_ctx;
+	struct timespec ts;
+
+	g_failed = 0;
+	if (raw_clock_gettime(MAKE_PROCESS_CPUCLOCK(fa->target->pid, 2),
+			      &ts) != 0) {
+		report_fail("log target clock_gettime failed");
+		return -1;
+	}
+	if (raw_clock_gettime(MAKE_PROCESS_CPUCLOCK(fa->normal->pid, 2),
+			      &ts) != 0) {
+		report_fail("log normal clock_gettime failed");
+		return -1;
+	}
+	return 0;
+}
+
+/* Exhaust the miss printk budget before generating one matched read. */
+static int child_log_priority_check(void *raw_ctx)
+{
+	struct freeze_args *fa = (struct freeze_args *)raw_ctx;
+	struct timespec ts;
+	int i;
+
+	g_failed = 0;
+	for (i = 0; i < 64; i++) {
+		if (raw_clock_gettime(MAKE_PROCESS_CPUCLOCK(fa->normal->pid, 2),
+				      &ts) != 0) {
+			report_fail("log priority normal clock_gettime failed");
+			return -1;
+		}
+	}
+	if (raw_clock_gettime(MAKE_PROCESS_CPUCLOCK(fa->target->pid, 2),
+			      &ts) != 0) {
+		report_fail("log priority target clock_gettime failed");
+		return -1;
+	}
+	return 0;
+}
+
+static int child_log_timer_check(void *raw_ctx)
+{
+	struct freeze_args *fa = (struct freeze_args *)raw_ctx;
+	int timer_id = -1;
+
+	g_failed = 0;
+	if (raw_timer_create(MAKE_PROCESS_CPUCLOCK(fa->target->pid, 2),
+			     NULL, &timer_id) != 0) {
+		report_fail("log timer_create failed");
+		return -1;
+	}
+	if (raw_timer_delete(timer_id) != 0) {
+		report_fail("log timer_delete failed");
+		return -1;
+	}
+	return 0;
+}
+
+static int child_log_nanosleep_check(void *raw_ctx)
+{
+	struct freeze_args *fa = (struct freeze_args *)raw_ctx;
+	struct timespec req = { 0, 0 };
+
+	g_failed = 0;
+	/* An unmatched zero-length sleep returns immediately and exercises
+	 * the nanosleep logging branch without redirecting to the sleeper. */
+	if (raw_clock_nanosleep(MAKE_PROCESS_CPUCLOCK(fa->normal->pid, 2),
+				0, &req, NULL) != 0) {
+		report_fail("log clock_nanosleep failed");
+		return -1;
+	}
+	return 0;
+}
+
 static int child_app_full(void *raw_ctx)
 {
 	struct test_args *args = (struct test_args *)raw_ctx;
@@ -1002,6 +1085,44 @@ int main(int argc, char **argv)
 		stop_helper(&normal);
 		if (exe_link_path[0])
 			unlink(exe_link_path);
+		return g_failed ? 1 : 0;
+	}
+
+	if (strcmp(mode, "log") == 0 || strcmp(mode, "log-timer") == 0 ||
+	    strcmp(mode, "log-nanosleep") == 0 ||
+	    strcmp(mode, "log-priority") == 0) {
+		struct helper_proc target = { -1, -1, -1 };
+		struct helper_proc normal = { -1, -1, -1 };
+		struct freeze_args fa;
+		const char *target_name;
+		const char *normal_name;
+		int priority = strcmp(mode, "log-priority") == 0;
+		int rc;
+
+		target_name = priority ? "zn-priority" : "zn-daemon";
+		normal_name = priority ? "normal-priority" : "normal-svc";
+		if (spawn_helper_named(&target, target_name) != 0 ||
+		    spawn_helper_named(&normal, normal_name) != 0) {
+			report_fail("log spawn helper failed");
+			stop_helper(&target);
+			stop_helper(&normal);
+			return 1;
+		}
+		fa.target = &target;
+		fa.exe_target = NULL;
+		fa.normal = &normal;
+		if (priority)
+			rc = run_as_uid(10123, child_log_priority_check, &fa);
+		else if (strcmp(mode, "log-timer") == 0)
+			rc = run_as_uid(10123, child_log_timer_check, &fa);
+		else if (strcmp(mode, "log-nanosleep") == 0)
+			rc = run_as_uid(10123, child_log_nanosleep_check, &fa);
+		else
+			rc = run_as_uid(10123, child_log_check, &fa);
+		if (rc == 0)
+			report_pass("log workload reads completed (assert records in init)");
+		stop_helper(&target);
+		stop_helper(&normal);
 		return g_failed ? 1 : 0;
 	}
 

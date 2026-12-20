@@ -101,11 +101,16 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 | `deny_mode` | `0600` | `"einval"`（可选 `"eperm"`） | 拦截返回码策略（v2.9.4 起默认 einval，见 §7） |
 | `scope_mode` | `0600` | `"apps"`（可选 `"deny"`） | `apps`=全部非特权 App+隔离进程；`deny`=仅针对指定 UID 列表 |
 | `deny_uids` | `0600` | `""` | `scope_mode=deny` 时的目标 UID 列表 |
+| `target_comms` | `0600` | `keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox` | 精准冻结目标；匹配 comm、leader comm 和 exe 基名，末尾 `*` 表示前缀匹配 |
 | `blocked_hits` | `0400` | 只读计数 | 累计拦截次数 |
 | `frozen_hits` | `0400` | 只读计数 | 累计冻结次数 |
 | `frozen_slots` | `0400` | 只读计数 | 当前快照槽数 |
 | `freeze_overflow` | `0400` | 只读计数 | 槽位被活目标占满时透传真实值的次数（Top3 告警 counters，见 §7） |
 | `missed` | `0400` | 只读计数 | `kretprobe.nmissed` 监控 |
+| `hit_log` | `0600` | `0` | 默认关闭的逐命中诊断日志开关；开启后限频记录受限跨进程动态时钟解析 |
+| `hit_log_seq` | `0400` | 只读序号 | 日志限频前分配的最后序号；与 dmesg 中的序号比较可发现丢记录 |
+
+`target_comms` 的默认值已在内核 macro、包装 conf、service 的配置种子／缺失文件回退和 WebUI 中同步。`seed_config_file()` 不会覆盖已经存在的持久化配置，所以现有用户的自定义名单保持不变；只有全新安装或配置文件缺失时才使用上述新默认值，本次不做自动迁移。这里保留 `keymint` 是为了覆盖已核实的 `/data/adb/modules/ommega/.../keymint` 模块进程，并不代表把所有系统 `keymint-service` 加入名单；实际仍按上述 comm、leader comm 和 exe 基名规则逐进程判定。
 
 ---
 
@@ -172,6 +177,26 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 - 新增只读 `app_hide_notifier` 状态参数。某些 GKI 分支无法解析 notifier 符号时，pathmask 仍可加载、stat 遮罩仍生效，但 direct rmmod **不会**自动清理；service 会记录警告并输出 `PATHMASK_CLOCKGUARD_HIDE_DEGRADED`，WebUI 也显示降级状态，不会假报为完整确认。正常 service 停用仍先清规则，清理失败时拒绝卸载 ClockGuard。
 - 必须成对升级 `pathmask.ko` 与 `service.sh`。旧 pathmask 没有 `app_hide_path` 时无法确认遮罩，启用操作会返回错误，不会假报成功。
 
+### 7.2 逐命中诊断日志（默认关闭）
+
+`hit_log` 是 root 可写的运行时诊断开关，默认 `0`，不持久化，模块重新加载后恢复关闭。它只记录 `block_cross_proc=1` 且 caller 命中当前 `scope_mode` 的受限跨进程动态时钟解析；root、调用者自身及其他未进入该分类的原生放行路径不会产生记录。需要定位检测器读取了哪些目标时，可在模块已加载后执行：
+
+```sh
+echo 1 > /sys/module/clockguard/parameters/hit_log
+#运行待观察的 App 或测试程序
+dmesg | grep 'clockguard: hit '
+cat /sys/module/clockguard/parameters/hit_log_seq
+echo 0 > /sys/module/clockguard/parameters/hit_log
+```
+
+每条记录包含序号、`event`、`kind`、caller PID/TID/UID/comm、原始 `raw` clockid、target PID/comm/UID、`perthread`、`which`、查找及匹配状态、`start_time` 和当前模式。`kind` 为 `0=gettime64`、`1=gettime32`、`2=other`；`event=classify` 表示普通分类路径，`timer_redirect` 和 `nanosleep` 分别表示对应的 Top2 旁路。`matched=0` 也会进入日志路径，可辅助排查尚未加入名单的目标，但受下面的限频限制，不能保证每个未匹配目标都留下记录；`found=0` 表示目标 PID 当时不存在。覆盖范围仅限当前已注册的 classify、timer_create 重定向和 nanosleep 入口；`posix_cpu_timer_get` 目前没有专用 hook，因此不会产生 `timer_get` 事件，但如果内核实现经已挂钩的 `posix_cpu_clock_get` 采样，仍可能出现 `classify` 记录。重定向后的 sleeper 内部记录会被抑制；在未内联的 KMI 上，一次 nanosleep／timer 操作可能对应多条不同探针记录，序号统计的是日志事件而非唯一 syscall，不能把这份日志当作全 syscall 审计。
+
+日志对 `matched=1` 和 `matched=0` 使用独立的 `ratelimit_state`：两者窗口均为 5 秒，匹配记录突发上限为 512、未匹配记录为 10。这样低 PID 未匹配扫描不会耗尽匹配目标的 printk 预算；任一类别超出自己的上限仍会丢记录，序号在限频前分配，`hit_log_seq` 可用于比较已分配总数与实际打印序号。未匹配记录仍是 best-effort：若 App 反复从低 PID 开始扫描，高 PID 的未匹配目标可能始终轮不到打印配额，因此不能把它当作完整目标枚举或全 syscall 审计。进程名中的控制字符会替换为 `?`，避免伪造多行日志。该开关只供 root 诊断，日志含 UID 和进程名，不应开放给普通 App；开启期间 dmesg 本身也会成为新增痕迹，诊断结束应立即关闭，不能把它当作正式隐身运行模式。即使关闭，`hit_log`／`hit_log_seq` 参数名也会出现在未做 sysfs 遮罩的目录列表中，正式隐身仍需配合已有的 `/sys/module/clockguard` 遮罩。
+
+**开启日志会额外执行格式化和 printk，可能改变 Top4 时序测量结果；不要在启用期间据此评估纳秒级时序差。** 默认关闭时仅保留少量条件判断和诊断字段初始化，不打印、不分配日志序号，也不改变目标名单或防护决策。
+
+`matched` 只表示目标名单匹配，不是最终“已冻结／已拦截”结果；记录没有单独的 outcome 字段，需结合 `event`、`kind`、`mode` 和 `native_ok` 解读。当前自动化重点覆盖 freeze 下的普通读取、timer_create 重定向、未匹配 nanosleep，以及“64 次未匹配读取耗尽配额后，匹配记录仍可打印”的独立限频回归；block、32 位 compat、getres、settime、匹配目标的 nanosleep 及并发切换 `hit_log` 尚未有专门压测，不能把这些路径的日志行为视为已全部验证。
+
 ### 已知残余风险（已文档化，待真机评估）
 
 1. **Top2 降级路径**：TIMER_ABSTIME 在该目标**首次** `clock_gettime` 之前就被设置时，快照尚不存在，set 钩子跳过归一化（定时器仍被重定向，不泄漏真实值，但 `timer_gettime` 推出的"现在"与之后的冻结值差一个常量偏移）。相对定时器不受影响。
@@ -186,6 +211,9 @@ Hook arm64 系统调用入口（与 [pathmask.c](../kernel/src/pathmask.c) 相�
 
 ### 验证状态
 
+- **默认 `target_comms` 同步**：内核、包装 conf、service 种子／回退、WebUI 常量与 placeholder、默认测试 fixture 已统一加入 `sui,daemon,busybox`。QEMU 新增直接读取内核默认值的断言，WebUI 新增默认名单渲染断言；`DEFAULT_SYNC_OK`、service／App 配置回归和 WebUI 68/68 均通过。既有持久化配置不自动迁移。
+- **hit_log 诊断日志（本轮）**：8 个 KMI 均编译通过；7 个有 QEMU 镜像的 KMI 全绿，`android12-5.10` 为 279 项，其余 6 个各 286 项，失败均为 0。新增用例验证 `hit_log` 默认 `0`、权限 `0600/0400`、关闭时无记录、开启后同时出现 `matched=1`/`matched=0`，以及 caller/target/raw 字段、目标进程名和独立限频优先级；7 个有镜像的 KMI 的日志用例均通过，`missed=0`。`android17-6.18` 因没有现成 QEMU 镜像仅验证编译。`test-clockguard-hide.sh`、`test-app-profiles.sh` 和 WebUI 68/68 smoke 也已重跑通过。
+- **hit_log 实机诊断（OnePlus 13）**：首轮全局限频实测会让反复低 PID 扫描淹没 `matched=1` 记录，已改为匹配／未匹配独立限频并增加回归。修订版对 `demo-upload`（UID 10769）抓到 12 个 `native_ok=1` 的匹配目标，各 62 条记录，合计 744 条，与同期 `frozen_hits=744`、`frozen_slots=12` 一致；另外 32 条 `matched=1` 但 `native_ok=0` 的非 leader TID 记录单独区分，不能算作冻结目标。关闭日志时及 3 秒后 `hit_log_seq` 均为 92999、`missed=0`。未匹配高 PID 记录仍受 best-effort 限频影响，不能据此声称已穷举未名单进程；测试后设备已恢复原模块、配置和 App 状态，重新加载使运行计数器清零。
 - **最终 QEMU 矩阵已通过**（GKI 裸内核 + busybox）：7 个 KMI 全部编译、insmod/rmmod 健康，`TEST EXIT 0` 且失败数为 0。`android12-5.10` 为 258 项断言，其余 6 个 KMI 均为 265 项；所有模块均没有 `register_module_notifier` / `unregister_module_notifier` 未定义符号依赖。app-hide 覆盖空 Deny、Global、运行时清除/重设、direct `rmmod clockguard` 清理、普通 App、App-Zygote `90123`、普通 isolated `99000`、多用户 App `1010123`、system/root 负例，以及参数文件 open/read；明确断言 `app_hide_notifier=1`。
 - **已验证**（QEMU `tools/qemu-smoke`）：原有 freeze/freeze-pid/full/expect-einval/scope-deny/toggle 用例全部通过；新增反向用例 `freeze-f1`（Top1）、`freeze-f2`（Top2相对+abstime 一致性）、`freeze-f4`（Top3 抗冲刷，overflow 计数符合预期）全部通过。过程中捕获并修复一处 CFI panic（`cg_sleeper_start` 间接调用缺 `__nocfi`）。第二轮（B2 空探测 / B3 去钳位 / compat nanosleep）后全矩阵再次全绿，`hooked=8`（6 个 posix + 2 个 nanosleep syscall 入口）。
 - **服务与 WebUI 回归**：`test-clockguard-hide.sh` 覆盖真实 writer 的 readback/清除容错/降级 receipt、仅限 ClockGuard 的 already-loaded 递归同步成功与失败（普通 reload 不误报成功）、热切换和清理失败保护；`test-app-profiles.sh` 全通过；WebUI i18n 与 68/68 smoke checks 通过，包含 notifier 降级显示/警告 toast、恢复，以及 conf/运行状态分歧时不误卸载 ClockGuard。

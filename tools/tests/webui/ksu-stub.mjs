@@ -56,7 +56,7 @@ const CONF = {
 	"/data/adb/pathmask/clockguard.conf": "0",
 	"/data/adb/pathmask/clockguard_action_mode.conf": "freeze",
 	"/data/adb/pathmask/clockguard_deny_mode.conf": "eperm",
-	"/data/adb/pathmask/clockguard_target_comms.conf": "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd",
+	"/data/adb/pathmask/clockguard_target_comms.conf": "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox",
 	"/data/adb/pathmask/write_op_policy.conf": "passthrough",
 	"/data/adb/pathmask/boot_state":
 		`state=loaded\nupdated=${FIXED_EPOCH - 900}\ndeadline=0\ndetail=`,

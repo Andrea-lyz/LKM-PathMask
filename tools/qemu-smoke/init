@@ -172,6 +172,15 @@ if [ -f /clockguard.ko ]; then
 		fail "clockguard sysfs perms unexpected: block=$PERM_BLOCK hits=$PERM_HITS"
 	fi
 
+	HIT_LOG=$(cat "$CG_DIR/hit_log" 2>/dev/null || echo X)
+	PERM_HIT_LOG=$(stat -c '%a' "$CG_DIR/hit_log" 2>/dev/null || echo X)
+	PERM_HIT_SEQ=$(stat -c '%a' "$CG_DIR/hit_log_seq" 2>/dev/null || echo X)
+	if [ "$HIT_LOG" = "0" ] && [ "$PERM_HIT_LOG" = "600" ] && [ "$PERM_HIT_SEQ" = "400" ]; then
+		pass "clockguard hit_log default=0 perms=600/400"
+	else
+		fail "clockguard hit_log default/perms unexpected: log=$HIT_LOG perm=$PERM_HIT_LOG seq=$PERM_HIT_SEQ"
+	fi
+
 	HOOKED=$(cat "$CG_DIR/hooked_count" 2>/dev/null || echo 0)
 	TLR=$(cat "$CG_DIR/thread_lookup_ready" 2>/dev/null || echo 0)
 	BACKEND=$(cat "$CG_DIR/hook_backend" 2>/dev/null || echo X)
@@ -194,6 +203,13 @@ if [ -f /clockguard.ko ]; then
 			pass "clockguard default deny_mode=einval"
 		else
 			fail "clockguard default deny_mode=$DMODE"
+		fi
+		TCOMMS=$(cat "$CG_DIR/target_comms" 2>/dev/null || echo X)
+		EXPECTED_TCOMMS='keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox'
+		if [ "$TCOMMS" = "$EXPECTED_TCOMMS" ]; then
+			pass "clockguard default target_comms includes sui/daemon/busybox"
+		else
+			fail "clockguard default target_comms=$TCOMMS"
 		fi
 
 		if /bin/clockguard-smoke --mode=freeze; then
@@ -220,6 +236,138 @@ if [ -f /clockguard.ko ]; then
 			pass "clockguard-smoke freeze-f4"
 		else
 			fail "clockguard-smoke freeze-f4"
+		fi
+
+		# hit_log is diagnostic and must be completely silent by default.
+		if /bin/clockguard-smoke --mode=log; then
+			pass "clockguard log workload with hit_log=0"
+		else
+			fail "clockguard log workload with hit_log=0"
+		fi
+		HIT_SEQ_OFF=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo X)
+		HIT_LINES_OFF=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$HIT_SEQ_OFF" = "0" ] && [ -z "$HIT_LINES_OFF" ]; then
+			pass "clockguard hit_log=0 emits no records"
+		else
+			fail "clockguard hit_log=0 emitted records seq=$HIT_SEQ_OFF"
+		fi
+
+		printf '1\n' > "$CG_DIR/hit_log" 2>/dev/null || fail "write hit_log=1"
+		if /bin/clockguard-smoke --mode=log; then
+			pass "clockguard basic log workload with hit_log=1"
+		else
+			fail "clockguard basic log workload with hit_log=1"
+		fi
+		HIT_SEQ_BASIC=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		HIT_LINES_BASIC=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		HIT_COUNT_BASIC=$(printf '%s\n' "$HIT_LINES_BASIC" | grep -c 'clockguard: hit ' || true)
+		if [ "$HIT_SEQ_BASIC" = "2" ] && [ "$HIT_COUNT_BASIC" = "2" ]; then
+			pass "clockguard basic log has exactly two records"
+		else
+			fail "clockguard basic log count/seq unexpected: count=$HIT_COUNT_BASIC seq=$HIT_SEQ_BASIC"
+		fi
+		if printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'event=classify' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'matched=1' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'matched=0' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'raw=0x'; then
+			pass "clockguard hit_log records caller/target/raw/matched fields"
+		else
+			fail "clockguard hit_log fields missing"
+		fi
+		if printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'target=.*target_comm=zn-daemon' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'target=.*target_comm=normal-svc'; then
+			pass "clockguard hit_log identifies matched and normal targets"
+		else
+			fail "clockguard hit_log target names missing"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-timer; then
+			pass "clockguard timer log workload"
+		else
+			fail "clockguard timer log workload"
+		fi
+		HIT_SEQ_TIMER=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		TIMER_DELTA=$((HIT_SEQ_TIMER - HIT_SEQ_BASIC))
+		HIT_LINES_TIMER=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$TIMER_DELTA" -eq 1 ] &&
+		   printf '%s\n' "$HIT_LINES_TIMER" | grep -q 'event=timer_redirect' &&
+		   printf '%s\n' "$HIT_LINES_TIMER" | grep -q 'target=.*target_comm=zn-daemon'; then
+			pass "clockguard timer_redirect logged exactly once"
+		else
+			fail "clockguard timer_redirect count/event unexpected delta=$TIMER_DELTA"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-nanosleep; then
+			pass "clockguard nanosleep log workload"
+		else
+			fail "clockguard nanosleep log workload"
+		fi
+		HIT_SEQ_NANOSLEEP=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		NANOSLEEP_DELTA=$((HIT_SEQ_NANOSLEEP - HIT_SEQ_TIMER))
+		HIT_LINES_ON=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$NANOSLEEP_DELTA" -eq 1 ]; then
+			NANOSLEEP_NEW=$(printf '%s\n' "$HIT_LINES_ON" | tail -n 1)
+			if printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'event=nanosleep' &&
+			   printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'target=.*target_comm=normal-svc'; then
+				pass "clockguard nanosleep event logged once"
+			else
+				fail "clockguard nanosleep single record has unexpected fields"
+			fi
+		elif [ "$NANOSLEEP_DELTA" -eq 2 ]; then
+			NANOSLEEP_NEW=$(printf '%s\n' "$HIT_LINES_ON" | tail -n 2)
+			NANOSLEEP_FIRST=$(printf '%s\n' "$NANOSLEEP_NEW" | head -n 1)
+			NANOSLEEP_SECOND=$(printf '%s\n' "$NANOSLEEP_NEW" | tail -n 1)
+			RAW_FIRST=$(printf '%s\n' "$NANOSLEEP_FIRST" | sed -n 's/.*raw=\(0x[0-9a-f]*\).*/\1/p')
+			RAW_SECOND=$(printf '%s\n' "$NANOSLEEP_SECOND" | sed -n 's/.*raw=\(0x[0-9a-f]*\).*/\1/p')
+			TARGET_FIRST=$(printf '%s\n' "$NANOSLEEP_FIRST" | sed -n 's/.*target=\([0-9][0-9]*\) .*/\1/p')
+			TARGET_SECOND=$(printf '%s\n' "$NANOSLEEP_SECOND" | sed -n 's/.*target=\([0-9][0-9]*\) .*/\1/p')
+			if printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'event=nanosleep' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'event=classify' &&
+			   printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'target=.*target_comm=normal-svc' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'target=.*target_comm=normal-svc' &&
+			   [ "$RAW_FIRST" = "$RAW_SECOND" ] &&
+			   [ "$TARGET_FIRST" = "$TARGET_SECOND" ]; then
+				pass "clockguard nanosleep follow-on classify is same target/raw"
+			else
+				fail "clockguard nanosleep duplicate has unexpected structure"
+			fi
+		else
+			fail "clockguard nanosleep unexpected record delta=$NANOSLEEP_DELTA"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-priority; then
+			pass "clockguard log priority workload"
+		else
+			fail "clockguard log priority workload"
+		fi
+		HIT_SEQ_PRIORITY=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		PRIORITY_DELTA=$((HIT_SEQ_PRIORITY - HIT_SEQ_NANOSLEEP))
+		HIT_LINES_PRIORITY=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		PRIORITY_MISS_PRINTED=$(printf '%s\n' "$HIT_LINES_PRIORITY" | grep -c 'target_comm=normal-priority' || true)
+		if [ "$PRIORITY_DELTA" -ge 65 ] &&
+		   [ "$PRIORITY_MISS_PRINTED" -gt 0 ] &&
+		   [ "$PRIORITY_MISS_PRINTED" -lt 64 ] &&
+		   printf '%s\n' "$HIT_LINES_PRIORITY" | grep -q 'target_comm=zn-priority .*matched=1'; then
+			pass "clockguard matched log survives miss rate limiting (miss_printed=$PRIORITY_MISS_PRINTED delta=$PRIORITY_DELTA)"
+		else
+			fail "clockguard matched log was suppressed or miss limiting not exercised (miss_printed=$PRIORITY_MISS_PRINTED delta=$PRIORITY_DELTA)"
+		fi
+		HIT_LINES_ON=$HIT_LINES_PRIORITY
+		if printf '%s\n' "$HIT_LINES_ON" | grep -q 'target_comm=cg_sleeper'; then
+			fail "clockguard hit_log contains internal sleeper artifact"
+		else
+			pass "clockguard hit_log suppresses internal sleeper artifacts"
+		fi
+
+		printf '0\n' > "$CG_DIR/hit_log" 2>/dev/null || fail "write hit_log=0"
+		HIT_LOG_AFTER=$(cat "$CG_DIR/hit_log" 2>/dev/null || echo X)
+		if [ "$HIT_LOG_AFTER" = "0" ]; then
+			pass "clockguard hit_log toggles off after diagnostic workloads"
+		else
+			fail "clockguard hit_log readback unexpected: log=$HIT_LOG_AFTER"
 		fi
 
 		FHITS=$(cat "$CG_DIR/frozen_hits" 2>/dev/null || echo 0)

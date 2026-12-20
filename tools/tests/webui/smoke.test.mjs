@@ -571,7 +571,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 	let applyCalls = 0;
 	let runningAction = "freeze";
 	let runningMode = "eperm";
-	let runningComms = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd";
+	let runningComms = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox";
 	let hidePath = "";
 	let hideResolved = "0";
 	let hideNotifier = "1";
@@ -628,6 +628,7 @@ test("clockguard activation, freeze target update, and block/deny_mode hot switc
 		if (command.includes("grep '^pathmask '") || command.includes("cat /proc/modules")) return { stdout: "" };
 	} } }));
 	try {
+		assertEqual(page.$("#clockguardTargetCommsInput").value, "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox", "default target comms rendered");
 		page.$("#dock-settings").click(); page.$("#tab-procguard").click();
 		page.$("#clockguardEnableInput").click();
 		await waitFor(page, () => !page.pm().busy && page.$("#toast").textContent.includes("跨进程 CPU 时钟防护已启用"), "clockguard enable receipt");

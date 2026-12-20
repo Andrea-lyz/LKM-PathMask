@@ -59,6 +59,7 @@
 #include <linux/kthread.h>
 #include <linux/wait.h>
 #include <linux/delay.h>
+#include <linux/ratelimit.h>
 #include <asm/ptrace.h>
 
 #ifndef TIMER_ABSTIME
@@ -87,7 +88,7 @@
 #define CG_INVALID_CPUCLOCK ((u64)3U)
 
 #define CG_DEFAULT_TARGET_COMMS \
-	"keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
+	"keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox"
 
 enum cg_action_mode_val {
 	CG_ACT_MODE_FREEZE = 0,
@@ -203,6 +204,12 @@ static int cg_action_mode = CG_ACT_MODE_FREEZE;
 static int cg_deny_mode = CG_DENY_EINVAL;
 static int cg_scope_mode = CG_SCOPE_APPS;
 static bool cg_loaded;
+/* Diagnostic only: logging is deliberately off in normal operation. */
+static bool cg_hit_log;
+static atomic64_t cg_hit_log_seq = ATOMIC64_INIT(0);
+/* Keep target hits visible when an app floods misses by scanning low PIDs. */
+static DEFINE_RATELIMIT_STATE(cg_hit_log_unmatched_rs, 5 * HZ, 10);
+static DEFINE_RATELIMIT_STATE(cg_hit_log_matched_rs, 5 * HZ, 512);
 
 static DEFINE_MUTEX(cg_cfg_lock);
 static struct cg_uid_table __rcu *cg_deny_table;
@@ -537,6 +544,44 @@ static const struct kernel_param_ops cg_block_cross_proc_ops = {
 module_param_cb(block_cross_proc, &cg_block_cross_proc_ops, NULL, 0600);
 MODULE_PARM_DESC(block_cross_proc,
 		 "1 = guard cross-process dynamic CPU clocks (hot-toggleable)");
+
+static int cg_hit_log_set(const char *val, const struct kernel_param *kp)
+{
+	bool v = false;
+	int ret;
+
+	ret = kstrtobool(val, &v);
+	if (ret)
+		return ret;
+	WRITE_ONCE(cg_hit_log, v);
+	return 0;
+}
+
+static int cg_hit_log_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%u\n", READ_ONCE(cg_hit_log) ? 1U : 0U);
+}
+
+static const struct kernel_param_ops cg_hit_log_ops = {
+	.set = cg_hit_log_set,
+	.get = cg_hit_log_get,
+};
+module_param_cb(hit_log, &cg_hit_log_ops, NULL, 0600);
+MODULE_PARM_DESC(hit_log,
+		 "1 = rate-limited diagnostic logging of restricted CPU clock resolutions (default 0)");
+
+static int cg_hit_log_seq_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%llu\n",
+		       (unsigned long long)atomic64_read(&cg_hit_log_seq));
+}
+
+static const struct kernel_param_ops cg_hit_log_seq_ops = {
+	.get = cg_hit_log_seq_get,
+};
+module_param_cb(hit_log_seq, &cg_hit_log_seq_ops, NULL, 0400);
+MODULE_PARM_DESC(hit_log_seq,
+		 "Last diagnostic sequence assigned before printk rate limiting");
 
 static int cg_action_mode_set(const char *val, const struct kernel_param *kp)
 {
@@ -1335,7 +1380,60 @@ struct cg_target_info {
 	bool matched;
 	bool native_ok;
 	u64 start_time;
+	/* Diagnostic snapshot, populated only when hit_log is enabled. */
+	bool log_enabled;
+	uid_t uid;
+	char comm[TASK_COMM_LEN];
 };
+
+static void cg_log_copy_comm(char *dst, const char *src)
+{
+	unsigned char c;
+	int i;
+
+	memcpy(dst, src, TASK_COMM_LEN);
+	dst[TASK_COMM_LEN - 1] = '\0';
+	for (i = 0; i < TASK_COMM_LEN - 1 && dst[i]; i++) {
+		c = (unsigned char)dst[i];
+		if (c < 0x20 || c == 0x7f)
+			dst[i] = '?';
+	}
+}
+
+/* Diagnostic only: enabling this deliberately perturbs Top4 timing. */
+static void cg_log_hit(u32 raw, const struct cg_target_info *ti,
+		       enum cg_probe_kind kind, const char *event)
+{
+	char caller_comm[TASK_COMM_LEN];
+	struct ratelimit_state *rs;
+	unsigned long long seq;
+
+	if (!ti->log_enabled || !READ_ONCE(cg_hit_log))
+		return;
+	/* Redirected timers/nanosleep can re-enter probes on our sleeper
+	 * clock.  Those are internal artifacts, not app target reads. */
+	if (cg_sleeper_pid > 0 && ti->target == cg_sleeper_pid)
+		return;
+
+	seq = (unsigned long long)atomic64_inc_return(&cg_hit_log_seq);
+	/* A miss flood must not consume the entire target-hit printk budget. */
+	rs = ti->matched ? &cg_hit_log_matched_rs : &cg_hit_log_unmatched_rs;
+	if (!__ratelimit(rs))
+		return;
+	cg_log_copy_comm(caller_comm, current->comm);
+	pr_info(CG_LOG_PREFIX
+		"hit seq=%llu event=%s kind=%d caller=%d/%d uid=%u caller_comm=%s raw=0x%08x target=%d target_comm=%s target_uid=%d perthread=%d which=%u found=%d matched=%d same_tg=%d same_uid=%d native_ok=%d start_time=%llu mode=%s\n",
+		seq, event, (int)kind, current->pid, current->tgid,
+		(unsigned int)__kuid_val(current_uid()), caller_comm, raw,
+		ti->target, ti->task_found ? ti->comm : "-",
+		ti->task_found ? (int)ti->uid : -1,
+		ti->perthread ? 1 : 0, (unsigned int)ti->which,
+		ti->task_found ? 1 : 0, ti->matched ? 1 : 0,
+		ti->same_tg ? 1 : 0, ti->same_uid ? 1 : 0,
+		ti->native_ok ? 1 : 0,
+		(unsigned long long)ti->start_time,
+		READ_ONCE(cg_action_mode) == CG_ACT_MODE_BLOCK ? "block" : "freeze");
+}
 
 /*
  * Decode a dynamic CPU clockid and resolve everything the freeze/block
@@ -1383,6 +1481,7 @@ static bool cg_resolve_target(u32 raw, struct cg_target_info *ti)
 	ti->target = target;
 	ti->perthread = perthread;
 	ti->which = (u8)(raw & 3u);
+	ti->log_enabled = READ_ONCE(cg_hit_log);
 
 	if (!cg_thread_lookup_ready)
 		return true;
@@ -1390,6 +1489,12 @@ static bool cg_resolve_target(u32 raw, struct cg_target_info *ti)
 	rcu_read_lock();
 	task = cg_find_task_by_vpid(target);
 	if (task) {
+		if (ti->log_enabled) {
+			task_lock(task);
+			ti->uid = __kuid_val(__task_cred(task)->uid);
+			cg_log_copy_comm(ti->comm, task->comm);
+			task_unlock(task);
+		}
 		ti->task_found = true;
 		ti->same_tg = same_thread_group(task, current);
 		ti->start_time = task->start_time;
@@ -1423,6 +1528,7 @@ static int cg_classify_cpu_clock(u32 raw, enum cg_probe_kind kind,
 
 	if (!cg_resolve_target(raw, &ti))
 		return 1;
+	cg_log_hit(raw, &ti, kind, "classify");
 
 	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE) {
 		if (kind == CG_PROBE_OTHER || !cg_thread_lookup_ready)
@@ -1555,6 +1661,8 @@ static int cg_posix_timer_create_entry(struct kretprobe_instance *ri,
 	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE &&
 	    cg_sleeper_pid > 0 &&
 	    cg_resolve_target((u32)new_timer->it_clock, &ti) && ti.matched) {
+		cg_log_hit((u32)new_timer->it_clock, &ti, CG_PROBE_OTHER,
+			   "timer_redirect");
 		new_timer->it_clock = cg_sleeper_clock(ti.which);
 		cg_timer_map_insert(new_timer, &ti);
 		return 1;
@@ -1668,7 +1776,10 @@ static int cg_nanosleep_entry_common(struct kretprobe_instance *ri,
 	if (READ_ONCE(cg_action_mode) == CG_ACT_MODE_FREEZE) {
 		if (cg_sleeper_pid <= 0)
 			return 1;
-		if (!cg_resolve_target(raw, &ti) || !ti.matched)
+		if (!cg_resolve_target(raw, &ti))
+			return 1;
+		cg_log_hit(raw, &ti, CG_PROBE_OTHER, "nanosleep");
+		if (!ti.matched)
 			return 1;
 
 		/*

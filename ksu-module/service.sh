@@ -441,7 +441,7 @@ init_persistent_config() {
 	seed_config_file "$CLOCK_GUARD_CONFIG" "$MOD_CLOCK_GUARD_CONFIG" "0"
 	seed_config_file "$CLOCK_GUARD_ACTION_MODE_CONFIG" "$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG" "freeze"
 	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "einval"
-	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd"
+	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox"
 	seed_config_file "$CLOCK_GUARD_HIDE_SYSFS_CONFIG" "$MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG" "1"
 	# Don't change the config's existence while an explicit apply is staging
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
@@ -1505,7 +1505,7 @@ clockguard_deny_mode() {
 
 clockguard_target_comms() {
 	if [ ! -f "$CLOCK_GUARD_TARGET_COMMS_CONFIG" ]; then
-		printf 'keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd\n'
+		printf 'keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox\n'
 		return 0
 	fi
 	awk '

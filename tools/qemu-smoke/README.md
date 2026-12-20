@@ -95,6 +95,8 @@ notifier 清除了旧规则，不会发生陈旧 inode 误匹配。这些是裸�
 SELinux 对 `readdir` 的额外限制仍需真机分别验证。若某个内核无法解析 notifier，
 模块会降级运行并通过该参数暴露状态，不能把 direct rmmod 自动清理当作已保证。
 
+ClockGuard 还提供默认关闭的 `hit_log` 诊断开关和只读 `hit_log_seq`。QEMU 中的 `log`、`log-timer`、`log-nanosleep` 模式分别覆盖普通读取、定时器重定向和 nanosleep；`log-priority` 先制造 64 次未匹配读取、再制造 1 次匹配读取，验证匹配与未匹配独立限频，避免低 PID 扫描淹没目标记录。`init` 会验证关闭时无日志、基础记录恰好两条、timer 重定向恰好一条、字段与目标名、限频优先级，以及不出现 sleeper 内部假目标。真机排查时可按 `docs/clockguard-plan.md` 的说明临时开启，但限频、KMI 探针路径和 printk 开销会影响记录数量与时序测量。`init` 还会直接读取并断言内核默认 `target_comms` 包含 `sui,daemon,busybox`，防止内核与包装默认值漂移。
+
 ## 退出码
 
 | 退出码 | 含义 |
