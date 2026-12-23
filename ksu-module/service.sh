@@ -908,6 +908,8 @@ profile_cleanup() {
 	[ -n "$PROFILE_WORK" ] || return 0
 	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/raw-rules" \
 		"$PROFILE_WORK/rules" "$PROFILE_WORK/groups-seen" "$PROFILE_WORK/groups-ok" \
+		"$PROFILE_WORK/missing" "$PROFILE_WORK/missing.dedup" "$PROFILE_WORK/missing-groups" \
+		"$PROFILE_WORK/glob-hit" "$PROFILE_WORK/glob-miss" \
 		"$PROFILE_WORK/parse-diag" "$PROFILE_WORK/warnings" \
 		"$PROFILE_WORK"/user-* 2>/dev/null || true
 	rmdir "$PROFILE_WORK" 2>/dev/null || true
@@ -939,13 +941,44 @@ profile_report_ignored() {
 	done < "$APP_PROFILE_WARNINGS"
 }
 
-# boot_state lines describing ignored lines and kernel-skipped paths.
+# Log literal paths and any:<group>: groups that still did not exist when
+# compiling runtime per-app rules (e.g. wait timeout before storage mount).
+profile_report_missing() {
+	if [ -s "${APP_PROFILE_MISSING:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_LINE; do
+			[ -n "$PROFILE_MISSING_LINE" ] || continue
+			log_w "app profiles: target still missing for uid ${PROFILE_MISSING_LINE%% *}, skipped: ${PROFILE_MISSING_LINE#* }"
+		done < "$APP_PROFILE_MISSING"
+	fi
+	if [ -s "${APP_PROFILE_MISSING_GROUPS:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_GRP; do
+			[ -n "$PROFILE_MISSING_GRP" ] || continue
+			log_w "app profiles: group '${PROFILE_MISSING_GRP#* }' for ${PROFILE_MISSING_GRP%% *} has no resolving member, skipped"
+		done < "$APP_PROFILE_MISSING_GROUPS"
+	fi
+}
+
+# boot_state lines describing ignored lines, missing paths and kernel-skipped paths.
 profile_boot_extra() {
 	BOOT_STATE_EXTRA=""
 	if [ "${PROFILE_IGNORED_COUNT:-0}" -gt 0 ]; then
 		BOOT_STATE_EXTRA="profile_ignored=$PROFILE_IGNORED_COUNT
 profile_ignored_first=$PROFILE_IGNORED_FIRST
 "
+	fi
+	if [ -s "${APP_PROFILE_MISSING:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_LINE; do
+			[ -n "$PROFILE_MISSING_LINE" ] || continue
+			log_w "app profiles: target still missing for uid ${PROFILE_MISSING_LINE%% *}, skipped: ${PROFILE_MISSING_LINE#* }"
+			BOOT_STATE_EXTRA="${BOOT_STATE_EXTRA}profile_missing=$PROFILE_MISSING_LINE
+"
+		done < "$APP_PROFILE_MISSING"
+	fi
+	if [ -s "${APP_PROFILE_MISSING_GROUPS:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_GRP; do
+			[ -n "$PROFILE_MISSING_GRP" ] || continue
+			log_w "app profiles: group '${PROFILE_MISSING_GRP#* }' for ${PROFILE_MISSING_GRP%% *} has no resolving member, skipped"
+		done < "$APP_PROFILE_MISSING_GROUPS"
 	fi
 	[ -n "${APP_PROFILE_SKIPPED:-}" ] || return 0
 	PROFILE_SKIPPED_REST="$APP_PROFILE_SKIPPED"
@@ -2121,10 +2154,15 @@ if [ "$RULE_MODE" = deny ]; then
 	WAIT_FOR_PROFILE_TARGETS=0
 	if [ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] && [ -f "$PROFILE_SOURCE" ]; then
 		if grep -q '^app ' "$PROFILE_SOURCE" 2>/dev/null; then
+			PM_WAITED=0
 			while :; do
 				pm_inventory_for_user 0 | grep -q 'package:' && break
 				NOW="$(date +%s 2>/dev/null || echo 0)"
 				[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
+				if [ "$PM_WAITED" = 0 ]; then
+					write_boot_state "waiting-packages" "" "$WAIT_DEADLINE"
+					PM_WAITED=1
+				fi
 				sleep 1
 			done
 		fi
@@ -2132,6 +2170,7 @@ if [ "$RULE_MODE" = deny ]; then
 			WAIT_FOR_PROFILE_TARGETS=1
 		fi
 	fi
+	PROFILE_WAITED=0
 	while :; do
 		if ! profile_compile "$PROFILE_SOURCE" 2; then
 			PROFILE_FAILURE="$APP_PROFILE_ERROR"
@@ -2141,19 +2180,43 @@ if [ "$RULE_MODE" = deny ]; then
 			fi
 			break
 		fi
-		if [ "$APP_PROFILE_COUNT" -gt 0 ]; then
+		if [ "$APP_PROFILE_COUNT" -gt 0 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -eq 0 ]; then
 			PROFILE_MODE=1
 			break
 		fi
-		[ "$WAIT_FOR_PROFILE_TARGETS" = 1 ] || break
+		if [ "$WAIT_FOR_PROFILE_TARGETS" != 1 ]; then
+			[ "$APP_PROFILE_COUNT" -gt 0 ] && PROFILE_MODE=1
+			break
+		fi
 		NOW="$(date +%s 2>/dev/null || echo 0)"
-		[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
+		if [ "$NOW" -ge "$WAIT_DEADLINE" ]; then
+			# Storage mounts (e.g. FBE unlock -> /storage/emulated/0 FUSE) can
+			# finish mid-pass so earlier entries missed while later ones hit.
+			# Recompile once more before accepting a partial rule set at timeout.
+			if [ "$APP_PROFILE_COUNT" -gt 0 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -gt 0 ]; then
+				if ! profile_compile "$PROFILE_SOURCE" 2; then
+					PROFILE_FAILURE="$APP_PROFILE_ERROR"
+					profile_fail
+					break
+				fi
+			fi
+			[ "$APP_PROFILE_COUNT" -gt 0 ] && PROFILE_MODE=1
+			break
+		fi
+		if [ "$PROFILE_WAITED" = 0 ]; then
+			write_boot_state "waiting-targets" "" "$WAIT_DEADLINE"
+			PROFILE_WAITED=1
+		fi
 		sleep 1
 	done
 	[ -n "$PROFILE_FAILURE" ] || profile_report_ignored
 fi
 
 if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ] && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
+	if [ "$RULE_MODE" = deny ] && [ "${WAIT_FOR_PROFILE_TARGETS:-0}" = 1 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -gt 0 ]; then
+		profile_report_missing
+		skip_without_targets "skipped-targets-missing" "configured per-app paths did not appear before timeout"
+	fi
 	skip_without_targets "skipped-empty-targets" "no path configured"
 fi
 

@@ -2874,6 +2874,25 @@ test("batch remove can select every target that holds the paths; overlapping rul
 	} finally { await settle(page); page.close(); }
 });
 
+test("missing per-app paths at load timeout surface on home in both languages", async () => {
+	for (const lang of ["zh", "en"]) {
+		const page = await bootPage({ lang, stub: { conf: {
+			"/data/adb/pathmask/rule_mode.conf": "deny",
+			"/data/adb/pathmask/boot_state": "state=loaded\nrule_mode=deny\n"
+				+ "profile_missing=10519 /storage/emulated/0/Documents/advanced\n"
+				+ "profile_missing=10523 /storage/emulated/0/Documents/advanced\n",
+		} } });
+		try {
+			await waitFor(page, () => !page.pm().busy && page.$$("#healthList li").length > 0, "home health list");
+			const health = page.$$("#healthList li").map(li => li.textContent).join("\n");
+			const want = lang === "en"
+				? ["Per-app rules loaded, some entries skipped", "These 2 path(s) did not exist when loading", "UID 10519 /storage/emulated/0/Documents/advanced", "UID 10523 /storage/emulated/0/Documents/advanced"]
+				: ["逐应用规则已加载，部分内容被跳过", "加载时以下 2 条路径不存在，已跳过", "UID 10519 /storage/emulated/0/Documents/advanced", "UID 10523 /storage/emulated/0/Documents/advanced"];
+			for (const piece of want) assert(health.includes(piece), `${lang}: health contains "${piece}", got: ${health}`);
+		} finally { await settle(page); page.close(); }
+	}
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;
