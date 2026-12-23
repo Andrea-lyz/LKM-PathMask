@@ -1091,3 +1091,201 @@ boot_rules '' > "$BOOT/output" 2>&1 || true
 grep -Fxq 'state=failed-app-profiles' "$CONF/boot_state"
 grep -Fxq 'detail=invalid app profile configuration: line 3: invalid path: path relative/typo' "$CONF/boot_state"
 printf '  ok a rejected file names the offending line in boot_state\n'
+
+# Boot wait & mid-pass storage mount race regression tests.
+RACE_WORK=$(mktemp -d "$WORK/race.XXXXXX")
+: > "$RACE_WORK/early"
+cat > "$RACE_WORK/mixed.conf" <<EOF
+uid 10519 1 0
+path $RACE_WORK/early
+uid 10523 1 0
+path $RACE_WORK/late/
+EOF
+pm_compile_app_profiles "$RACE_WORK/mixed.conf" "$RACE_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 1 ]
+[ "$APP_PROFILE_MISSING_COUNT" -eq 1 ]
+grep -Fxq "10523 $RACE_WORK/late" "$APP_PROFILE_MISSING"
+
+# Satisfied any: group and ungrouped 0-match wildcard do not inflate APP_PROFILE_MISSING_COUNT.
+cat > "$RACE_WORK/opt.conf" <<EOF
+uid 10519 1 0
+path $RACE_WORK/early
+path any:grp:$RACE_WORK/early
+path any:grp:$RACE_WORK/never
+path $RACE_WORK/glob/???/absent
+EOF
+pm_compile_app_profiles "$RACE_WORK/opt.conf" "$RACE_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 1 ]
+[ "$APP_PROFILE_MISSING_COUNT" -eq 0 ]
+
+# Unsatisfied any: group does increment APP_PROFILE_MISSING_COUNT so boot keeps waiting.
+cat > "$RACE_WORK/unsat.conf" <<EOF
+uid 10519 1 0
+path $RACE_WORK/early
+path any:grp:$RACE_WORK/never1
+path any:grp:$RACE_WORK/never2
+EOF
+pm_compile_app_profiles "$RACE_WORK/unsat.conf" "$RACE_WORK" 2
+[ "$APP_PROFILE_COUNT" -eq 1 ]
+[ "$APP_PROFILE_MISSING_COUNT" -eq 1 ]
+grep -Fxq 'uid:10519 grp' "$APP_PROFILE_MISSING_GROUPS"
+
+# Mid-pass race: 4 apps share one storage path that appears right between app 2 and app 3.
+# Use a deterministic hook inside pm_resolve_profile_uid on the 3rd app so the
+# exact mid-pass mount transition happens without relying on wall-clock timing.
+RACE_BOOT="$WORK/race-boot"
+mkdir -p "$RACE_BOOT/module" "$RACE_BOOT/bin" "$RACE_BOOT/config"
+: > "$RACE_BOOT/modules"
+: > "$RACE_BOOT/module/pathmask.ko"
+sed -e "s|^PERSIST_DIR=.*|PERSIST_DIR=\"$RACE_BOOT/config\"|" \
+	-e "s|^LEGACY_PERSIST_DIR=.*|LEGACY_PERSIST_DIR=\"$RACE_BOOT/unused\"|" \
+	-e "s|/proc/modules|$RACE_BOOT/modules|g" \
+	"$ROOT/ksu-module/service.sh" > "$RACE_BOOT/module/service.sh"
+cp "$ROOT/ksu-module/app-profiles.sh" "$RACE_BOOT/module/app-profiles.sh"
+cat >> "$RACE_BOOT/module/app-profiles.sh" <<'SH'
+
+pm_apply_app_profiles() { cp "$APP_PROFILE_RULES" "$TEST_RACE_BOOT/committed"; }
+if [ -n "${TEST_MIDPASS_CREATE:-}" ]; then
+	pm_resolve_profile_uid_midpass() {
+		if [ "$2" = "com.example.app3" ] && [ ! -e "$TEST_MIDPASS_CREATE" ]; then
+			mkdir -p "$TEST_MIDPASS_CREATE"
+		fi
+		LC_ALL=C awk -v user="$1" -v package_name="$2" '
+			$1 ~ /^package:[A-Za-z0-9_.]+$/ && NF == 2 && $2 ~ /^uid:[0-9]+$/ {
+				uid = substr($2, 5) + 0
+				name = substr($1, 9)
+				seen[uid]++
+				if (name == package_name) { found++; chosen = uid }
+			}
+			END {
+				if (found != 1) exit 3
+				printf "%.0f\n", chosen
+			}
+		' "$3"
+	}
+	pm_resolve_profile_uid() { pm_resolve_profile_uid_midpass "$@"; }
+fi
+SH
+cat > "$RACE_BOOT/bin/insmod" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" > "$TEST_RACE_BOOT/insmod-args"
+SH
+cat > "$RACE_BOOT/bin/cmd" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3" = 'package list packages' ] || exit 1
+printf '%s\n' \
+	'package:com.example.app1 uid:10519' \
+	'package:com.example.app2 uid:10523' \
+	'package:com.example.app3 uid:10665' \
+	'package:com.example.app4 uid:10587'
+SH
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$RACE_BOOT/bin/log"
+chmod +x "$RACE_BOOT/bin/insmod" "$RACE_BOOT/bin/cmd" "$RACE_BOOT/bin/log"
+printf '%s\n' deny > "$RACE_BOOT/config/rule_mode.conf"
+printf '%s\n' 0 > "$RACE_BOOT/config/auto_scene_debugfs.conf"
+printf '%s\n' 0 > "$RACE_BOOT/config/procguard.conf"
+printf '%s\n' 0 > "$RACE_BOOT/config/clockguard.conf"
+RACE_SHARED="$RACE_BOOT/emulated-advanced"
+cat > "$RACE_BOOT/config/app_profiles.conf" <<EOF
+app 0 com.example.app1 1 0
+path $RACE_SHARED/
+app 0 com.example.app2 1 0
+path $RACE_SHARED/
+app 0 com.example.app3 1 0
+path $RACE_SHARED/
+app 0 com.example.app4 1 0
+path $RACE_SHARED/
+EOF
+
+# Case 1: mid-pass mount with wait budget (>0s) retries and commits all 4 rules.
+rm -rf "$RACE_SHARED" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+TEST_RACE_BOOT="$RACE_BOOT" TEST_MIDPASS_CREATE="$RACE_SHARED" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=5 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+[ "$(wc -l < "$RACE_BOOT/committed" | tr -d ' ')" -eq 4 ]
+grep -Fxq "10519 0 $RACE_SHARED" "$RACE_BOOT/committed"
+grep -Fxq "10523 0 $RACE_SHARED" "$RACE_BOOT/committed"
+grep -Fxq "10665 0 $RACE_SHARED" "$RACE_BOOT/committed"
+grep -Fxq "10587 0 $RACE_SHARED" "$RACE_BOOT/committed"
+if grep -q '^profile_missing=' "$RACE_BOOT/config/boot_state"; then exit 1; fi
+printf '  ok boot wait retries after mid-pass mount race and commits all 4 rules\n'
+
+# Case 2: mid-pass mount right at WAIT_DEADLINE (WAIT_SECONDS=0) still recovers all 4 rules via final recompile.
+rm -rf "$RACE_SHARED" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+TEST_RACE_BOOT="$RACE_BOOT" TEST_MIDPASS_CREATE="$RACE_SHARED" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=0 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+[ "$(wc -l < "$RACE_BOOT/committed" | tr -d ' ')" -eq 4 ]
+if grep -q '^profile_missing=' "$RACE_BOOT/config/boot_state"; then exit 1; fi
+printf '  ok deadline-edge mid-pass mount race recovers all rules via final recompile\n'
+
+# Case 3: mid-pass wildcard mount race (same glob misses on app1-2, hits on app3-4) recovers all 4 rules.
+RACE_GLOB_DIR="$RACE_BOOT/globroot/rand99"
+cat > "$RACE_BOOT/config/app_profiles.conf" <<EOF
+app 0 com.example.app1 1 0
+path dir:$RACE_BOOT/globroot/???/marker
+app 0 com.example.app2 1 0
+path dir:$RACE_BOOT/globroot/???/marker
+app 0 com.example.app3 1 0
+path dir:$RACE_BOOT/globroot/???/marker
+app 0 com.example.app4 1 0
+path dir:$RACE_BOOT/globroot/???/marker
+EOF
+rm -rf "$RACE_BOOT/globroot" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+TEST_RACE_BOOT="$RACE_BOOT" TEST_MIDPASS_CREATE="$RACE_GLOB_DIR/marker" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=0 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+[ "$(wc -l < "$RACE_BOOT/committed" | tr -d ' ')" -eq 4 ]
+grep -Fxq "10519 0 $RACE_GLOB_DIR" "$RACE_BOOT/committed"
+grep -Fxq "10587 0 $RACE_GLOB_DIR" "$RACE_BOOT/committed"
+printf '  ok mid-pass wildcard mount race detects hit/miss split and commits all 4 rules\n'
+
+# Case 4: mixed early + late literal paths wait for the late path instead of breaking on the first hit.
+RACE_EARLY="$RACE_BOOT/early-path"
+RACE_LATE="$RACE_BOOT/late-path"
+: > "$RACE_EARLY"
+rm -rf "$RACE_LATE" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+cat > "$RACE_BOOT/config/app_profiles.conf" <<EOF
+uid 10519 1 0
+path $RACE_EARLY
+uid 10523 1 0
+path $RACE_LATE
+EOF
+( sleep 1; : > "$RACE_LATE" ) &
+TEST_RACE_BOOT="$RACE_BOOT" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=5 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+wait
+[ "$(wc -l < "$RACE_BOOT/committed" | tr -d ' ')" -eq 2 ]
+grep -Fxq "10519 0 $RACE_EARLY" "$RACE_BOOT/committed"
+grep -Fxq "10523 0 $RACE_LATE" "$RACE_BOOT/committed"
+if grep -q '^profile_missing=' "$RACE_BOOT/config/boot_state"; then exit 1; fi
+printf '  ok mixed early and late literal paths wait until all literal paths are ready\n'
+
+# Case 5: partial timeout loads available rules and records profile_missing in boot_state.
+rm -rf "$RACE_LATE" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+TEST_RACE_BOOT="$RACE_BOOT" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=1 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+[ "$(wc -l < "$RACE_BOOT/committed" | tr -d ' ')" -eq 1 ]
+grep -Fxq "10519 0 $RACE_EARLY" "$RACE_BOOT/committed"
+grep -Fxq 'state=loaded' "$RACE_BOOT/config/boot_state"
+grep -Fxq "profile_missing=10523 $RACE_LATE" "$RACE_BOOT/config/boot_state"
+if ls -d "$RACE_BOOT/config"/.profile-build.* > /dev/null 2>&1; then
+	printf 'leaked .profile-build.* after partial timeout\n' >&2
+	exit 1
+fi
+printf '  ok partial timeout loads ready rules, records profile_missing, and cleans staging\n'
+
+# Case 6: full timeout when all configured per-app paths are missing reports skipped-targets-missing.
+cat > "$RACE_BOOT/config/app_profiles.conf" <<EOF
+uid 10523 1 0
+path $RACE_LATE
+EOF
+rm -rf "$RACE_LATE" "$RACE_BOOT/committed" "$RACE_BOOT/insmod-args"
+TEST_RACE_BOOT="$RACE_BOOT" PATH="$RACE_BOOT/bin:$PATH" \
+	PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=1 \
+	sh "$RACE_BOOT/module/service.sh" > "$RACE_BOOT/output" 2>&1
+[ ! -e "$RACE_BOOT/insmod-args" ]
+grep -Fxq 'state=skipped-targets-missing' "$RACE_BOOT/config/boot_state"
+printf '  ok full timeout with missing per-app paths records skipped-targets-missing\n'

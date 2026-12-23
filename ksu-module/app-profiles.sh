@@ -261,8 +261,15 @@ pm_stage_profile_path() {
 			done
 			[ "$PM_STAGE_NOGLOB" = 1 ] && set -f || set +f
 			IFS="$PM_STAGE_OLD_IFS"
-			if [ "$PM_STAGE_HIT" = 1 ] && [ -n "$PM_STAGE_GROUP" ]; then
-				printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-ok" || return 1
+			if [ "$PM_STAGE_HIT" = 1 ]; then
+				if [ -n "$PM_STAGE_GROUP" ]; then
+					printf '%s %s\n' "$PM_STAGE_KEY" "$PM_STAGE_GROUP" >> "$PM_STAGE_WORK/groups-ok" || return 1
+				fi
+				if [ "$PM_STAGE_CHECK" = 2 ]; then
+					printf '%s\n' "$PM_STAGE_PAT" >> "$PM_STAGE_WORK/glob-hit" || return 1
+				fi
+			elif [ "$PM_STAGE_CHECK" = 2 ]; then
+				printf '%s\n' "$PM_STAGE_PAT" >> "$PM_STAGE_WORK/glob-miss" || return 1
 			fi
 			return 0
 			;;
@@ -288,6 +295,17 @@ pm_stage_profile_path() {
 			APP_PROFILE_ERROR="configured path is not available for $PM_STAGE_KEY: $PM_STAGE_INNER"
 			return 1
 		fi
+		if [ "$PM_STAGE_CHECK" = 2 ] && [ -z "$PM_STAGE_GROUP" ]; then
+			PM_STAGE_MISS_PATH="$PM_STAGE_INNER"
+			while :; do
+				case "$PM_STAGE_MISS_PATH" in
+					''|'/') break ;;
+					*/) PM_STAGE_MISS_PATH="${PM_STAGE_MISS_PATH%/}" ;;
+					*) break ;;
+				esac
+			done
+			printf '%s %s\n' "$PM_STAGE_UID" "$PM_STAGE_MISS_PATH" >> "$APP_PROFILE_MISSING" || return 1
+		fi
 		return 0
 	fi
 	if [ -n "$PM_STAGE_GROUP" ]; then
@@ -300,15 +318,20 @@ pm_stage_profile_path() {
 # record or unresolved active profile rejects the whole file, not just its row.
 pm_compile_app_profiles() {
 	APP_PROFILE_COUNT=0
+	APP_PROFILE_MISSING_COUNT=0
 	APP_PROFILE_ERROR=""
 	APP_PROFILE_RULES="$2/rules"
 	APP_PROFILE_RAW_RULES="$2/raw-rules"
 	APP_PROFILE_WARNINGS="$2/warnings"
+	APP_PROFILE_MISSING="$2/missing"
+	APP_PROFILE_MISSING_GROUPS="$2/missing-groups"
 	APP_PROFILE_CONFIG_SOURCE="$1"
 	APP_PROFILE_WORK="$2"
 	APP_PROFILE_CHECK_MODE="${3:-0}"
 	APP_PROFILE_ERROR="cannot prepare rule transaction"
 	{ : > "$APP_PROFILE_RULES" && : > "$APP_PROFILE_RAW_RULES" && : > "$APP_PROFILE_WARNINGS" &&
+		: > "$APP_PROFILE_MISSING" && : > "$APP_PROFILE_MISSING_GROUPS" &&
+		: > "$APP_PROFILE_WORK/glob-hit" && : > "$APP_PROFILE_WORK/glob-miss" &&
 		: > "$APP_PROFILE_WORK/groups-seen" && : > "$APP_PROFILE_WORK/groups-ok"; } || return 1
 	if [ ! -e "$APP_PROFILE_CONFIG_SOURCE" ] && [ ! -L "$APP_PROFILE_CONFIG_SOURCE" ]; then
 		APP_PROFILE_ERROR=""
@@ -376,6 +399,28 @@ pm_compile_app_profiles() {
 			APP_PROFILE_ERROR="configured path is not available for $APP_PROFILE_MISSING_GROUP"
 			return 1
 		fi
+	elif [ "$APP_PROFILE_CHECK_MODE" = 2 ]; then
+		if [ -s "$APP_PROFILE_MISSING" ]; then
+			LC_ALL=C awk '!seen[$0]++' "$APP_PROFILE_MISSING" > "$APP_PROFILE_MISSING.dedup" &&
+				mv -f "$APP_PROFILE_MISSING.dedup" "$APP_PROFILE_MISSING" || return 1
+		fi
+		if [ -s "$APP_PROFILE_WORK/groups-seen" ]; then
+			LC_ALL=C awk -v ok_file="$APP_PROFILE_WORK/groups-ok" '
+				BEGIN { while ((getline line < ok_file) > 0) ok[line] = 1 }
+				!($0 in ok) && !seen[$0]++ { print }
+			' "$APP_PROFILE_WORK/groups-seen" > "$APP_PROFILE_MISSING_GROUPS" || return 1
+		fi
+		APP_PROFILE_MISSING_LITERALS=$(wc -l < "$APP_PROFILE_MISSING" | tr -d ' ') || return 1
+		APP_PROFILE_MISSING_GROUP_COUNT=$(wc -l < "$APP_PROFILE_MISSING_GROUPS" | tr -d ' ') || return 1
+		APP_PROFILE_RACED_GLOBS=0
+		if [ -s "$APP_PROFILE_WORK/glob-hit" ] && [ -s "$APP_PROFILE_WORK/glob-miss" ]; then
+			APP_PROFILE_RACED_GLOBS=$(LC_ALL=C awk -v hit_file="$APP_PROFILE_WORK/glob-hit" '
+				BEGIN { while ((getline line < hit_file) > 0) hit[line] = 1 }
+				($0 in hit) && !seen[$0]++ { n++ }
+				END { print n + 0 }
+			' "$APP_PROFILE_WORK/glob-miss") || return 1
+		fi
+		APP_PROFILE_MISSING_COUNT=$((APP_PROFILE_MISSING_LITERALS + APP_PROFILE_MISSING_GROUP_COUNT + APP_PROFILE_RACED_GLOBS))
 	fi
 
 	# Deduplicate (uid, path) pairs across overlapping app, manual uid, and

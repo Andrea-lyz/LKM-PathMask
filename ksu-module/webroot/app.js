@@ -1239,6 +1239,8 @@ const EN_TEXT = {
 	"选中包含这些路径的目标": "Select targets containing these paths",
 	"内核无法解析以下 {0} 条路径，已跳过（对应应用本来就看不到它们）：{1}":
 		"The kernel could not resolve these {0} path(s) and skipped them (the apps cannot see them anyway): {1}",
+	"加载时以下 {0} 条路径不存在，已跳过（等待超时或存储尚未挂载，可点热重载重试）：{1}":
+		"These {0} path(s) did not exist when loading and were skipped (wait timed out or storage was not mounted yet; hot reload to retry): {1}",
 	"app_profiles.conf 中有 {0} 行被忽略，其余规则照常加载。{1}":
 		"{0} line(s) of app_profiles.conf were ignored; the other rules loaded normally. {1}",
 	"逐应用规则已加载，部分内容被跳过": "Per-app rules loaded, some entries skipped",
@@ -4994,7 +4996,7 @@ function parseSkippedProfilePaths(output) {
 
 function parseBootState(text) {
 	const out = { state: "", updated: 0, deadline: 0, detail: "", ruleMode: "",
-		profileIgnored: 0, profileIgnoredFirst: "", profileSkipped: [] };
+		profileIgnored: 0, profileIgnoredFirst: "", profileSkipped: [], profileMissing: [] };
 	if (!text) return out;
 	for (const rawLine of text.split(/\r?\n/)) {
 		const line = rawLine.trim();
@@ -5013,6 +5015,9 @@ function parseBootState(text) {
 		else if (key === "profile_skipped") {
 			const item = parseSkippedProfilePath(value);
 			if (item) out.profileSkipped.push(item);
+		} else if (key === "profile_missing") {
+			const item = parseSkippedProfilePath(value);
+			if (item) out.profileMissing.push(item);
 		}
 	}
 	return out;
@@ -5090,6 +5095,12 @@ function scheduleBootPolling(bootState) {
 // Per-app rule warnings of a loaded module (boot_state profile_* lines).
 function describeProfileLoadNotes(boot) {
 	const notes = [];
+	if (boot?.profileMissing?.length) {
+		notes.push(t("加载时以下 {0} 条路径不存在，已跳过（等待超时或存储尚未挂载，可点热重载重试）：{1}", [
+			boot.profileMissing.length,
+			boot.profileMissing.map(item => `UID ${item.uid} ${item.path}`).join("；"),
+		]));
+	}
 	if (boot?.profileSkipped?.length) {
 		notes.push(t("内核无法解析以下 {0} 条路径，已跳过（对应应用本来就看不到它们）：{1}", [
 			boot.profileSkipped.length,
