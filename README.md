@@ -6,11 +6,13 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.3** (versionCode **63**). This release keeps a per-app
-batch applying when the kernel cannot resolve one path (it is skipped and
-reported instead of rolling everything back), loads configs with orphan or
-repeated `path` lines with line-numbered warnings, reports bad lines by number,
-and fixes batch-by-path and path deletion in the WebUI (#24 / #35).
+Current release: **v2.9.4** (versionCode **64**). This release hardens
+ClockGuard against unprivileged detection (cross-process timer/nanosleep
+virtualization, default sysfs hiding via independent PathMask app-hide rules,
+opt-in hit diagnostics, and updated defaults for new installs; #37) and fixes a
+boot-time race where per-app blacklist mode could exit early and load only part
+of its rules while `/storage/emulated/0` FUSE storage was mounting, surfacing
+any remaining timeout-missing paths in `boot_state` and the WebUI (#38).
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
