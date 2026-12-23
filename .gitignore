@@ -20,3 +20,6 @@ out/
 
 # Local cleanup helpers (transient)
 /.lkm-cleanup-*.ps1
+
+# QEMU smoke test work dir (kernel Images, busybox, logs, initramfs)
+tools/qemu-smoke/work/

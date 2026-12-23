@@ -1,0 +1,713 @@
+#!/bin/sh
+# initramfs PID 1: bring up minimal rootfs, exercise pathmask.ko, exit.
+#
+# All output goes to the serial console (-nographic stdio). run-qemu.sh
+# scrapes this output to determine pass/fail. We use exact tag strings
+# (TEST PASS / TEST FAIL / TEST EXIT) so the scraper can grep them
+# without false positives from kernel log noise.
+
+set -u
+
+log() { echo "[init] $*"; }
+pass() { echo "TEST PASS: $*"; }
+fail() { echo "TEST FAIL: $*"; FAILED=1; }
+
+FAILED=0
+
+# ---- 1. mount essential filesystems --------------------------------------
+mkdir -p /proc /sys /dev /tmp
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mount -t tmpfs    tmpfs    /tmp
+
+log "kernel: $(cat /proc/sys/kernel/osrelease)"
+
+# ---- 2. create test target directories -----------------------------------
+mkdir -p /test/visible /test/hidden/sub
+: > /test/visible/ok
+: > /test/hidden/sub/leaf
+: > /test/hidden_file
+ln -s /test/visible/ok /test/hidden_sym
+ln -s /test/hidden /tmp/sym_to_hidden
+log "created /test/visible, /test/hidden (+sub/leaf, hidden_file, hidden_sym)"
+
+# Capture pre-insmod listing so we can prove the module is doing work.
+log "pre-insmod ls /test/:"
+ls /test/
+
+# ---- 3. insmod pathmask.ko -----------------------------------------------
+if [ ! -f /pathmask.ko ]; then
+	fail "pathmask.ko missing in initramfs"
+	echo "TEST EXIT $FAILED"
+	poweroff -f
+fi
+
+# scope_mode=global so we don't need a UID filter to take effect.
+# hide_dirents=1 (default) is the path being exercised here.
+if insmod /pathmask.ko target_paths=/test/hidden,/test/hidden_file,/test/hidden_sym scope_mode=global; then
+	pass "insmod"
+else
+	fail "insmod returned $?"
+	dmesg | tail -50
+	echo "TEST EXIT $FAILED"
+	poweroff -f
+fi
+
+# ---- 4. resolved_count == 3 & vfs_hooks_active == 2 ----------------------
+RC=$(cat /sys/module/pathmask/parameters/resolved_count 2>/dev/null || echo X)
+if [ "$RC" = "3" ]; then
+	pass "resolved_count=3"
+else
+	fail "resolved_count=$RC (expected 3)"
+fi
+
+VFS=$(cat /sys/module/pathmask/parameters/vfs_hooks_active 2>/dev/null || echo X)
+if [ "$VFS" = "2" ]; then
+	pass "vfs_hooks_active=2"
+else
+	fail "vfs_hooks_active=$VFS (expected 2)"
+fi
+
+# ---- 5. /test/hidden absent from readdir ---------------------------------
+LISTING=$(ls /test/ 2>/dev/null)
+log "post-insmod ls /test/: $LISTING"
+
+if echo "$LISTING" | grep -qx visible; then
+	pass "visible still listed"
+else
+	fail "visible disappeared (control case broken)"
+fi
+
+if echo "$LISTING" | grep -qx hidden; then
+	fail "hidden still appears in readdir"
+else
+	pass "hidden filtered from readdir"
+fi
+
+# ---- 5b. unrelated directory readdir + sysfs perms / missed ----------------
+if ls /test/visible/ 2>/dev/null | grep -qx ok; then
+	pass "unrelated dir readdir passes"
+else
+	fail "unrelated dir /test/visible/ missing ok"
+fi
+
+PM_DIR="/sys/module/pathmask/parameters"
+PM_SCOPE_PERM=$(stat -c '%a' "$PM_DIR/scope_mode" 2>/dev/null || echo X)
+PM_RC_PERM=$(stat -c '%a' "$PM_DIR/resolved_count" 2>/dev/null || echo X)
+PM_MISSED_PERM=$(stat -c '%a' "$PM_DIR/missed" 2>/dev/null || echo X)
+if [ "$PM_SCOPE_PERM" = "600" ] && [ "$PM_RC_PERM" = "400" ] && [ "$PM_MISSED_PERM" = "400" ]; then
+	pass "pathmask sysfs perms (600/400)"
+else
+	fail "pathmask sysfs perms unexpected: scope=$PM_SCOPE_PERM rc=$PM_RC_PERM missed=$PM_MISSED_PERM"
+fi
+
+PM_MISSED=$(cat "$PM_DIR/missed" 2>/dev/null || echo -1)
+if [ "$PM_MISSED" = "0" ]; then
+	pass "pathmask missed=0"
+else
+	fail "pathmask missed=$PM_MISSED (expected 0)"
+fi
+
+# ---- 6. stat /test/hidden -> ENOENT + pathmask-smoke ---------------------
+# inode_permission hook should make a direct path probe fail, not just the
+# readdir filter. ls reports "No such file or directory" on ENOENT.
+if ls -ld /test/hidden 2>&1 | grep -q -e 'No such' -e 'cannot access'; then
+	pass "direct stat blocked"
+else
+	# Not fatal: depending on kmi, vfs_getattr may slip through if the
+	# kretprobe didn't attach. Surface as a warning, not a failure.
+	log "WARN: direct stat on /test/hidden still works (some KMIs only filter readdir)"
+fi
+
+if [ -x /bin/pathmask-smoke ]; then
+	if /bin/pathmask-smoke; then
+		pass "pathmask-smoke suite"
+	else
+		fail "pathmask-smoke suite"
+	fi
+else
+	fail "pathmask-smoke binary missing"
+fi
+
+PM_MISSED=$(cat "$PM_DIR/missed" 2>/dev/null || echo -1)
+if [ "$PM_MISSED" = "0" ]; then
+	pass "pathmask post-smoke missed=0"
+else
+	fail "pathmask post-smoke missed=$PM_MISSED (expected 0)"
+fi
+
+if rmmod pathmask; then
+	pass "pathmask rmmod"
+else
+	fail "pathmask rmmod returned $?"
+fi
+
+if ls /test/ 2>/dev/null | grep -qx hidden; then
+	pass "hidden visible after rmmod"
+else
+	fail "hidden still missing after rmmod"
+fi
+
+# ---- 7. dmesg sanity check -----------------------------------------------
+log "--- dmesg | grep pathmask: ---"
+dmesg | grep -E 'pathmask:' || log "(no pathmask: lines in dmesg, suspicious)"
+log "------------------------------"
+
+# ---- 8. clockguard.ko smoke test -----------------------------------------
+if [ -f /clockguard.ko ]; then
+	if insmod /clockguard.ko; then
+		pass "clockguard insmod"
+	else
+		fail "clockguard insmod returned $?"
+		dmesg | tail -50
+	fi
+
+	CG_DIR="/sys/module/clockguard/parameters"
+	PERM_BLOCK=$(stat -c '%a' "$CG_DIR/block_cross_proc" 2>/dev/null || echo X)
+	PERM_HITS=$(stat -c '%a' "$CG_DIR/blocked_hits" 2>/dev/null || echo X)
+	if [ "$PERM_BLOCK" = "600" ] && [ "$PERM_HITS" = "400" ]; then
+		pass "clockguard sysfs perms (600/400)"
+	else
+		fail "clockguard sysfs perms unexpected: block=$PERM_BLOCK hits=$PERM_HITS"
+	fi
+
+	HIT_LOG=$(cat "$CG_DIR/hit_log" 2>/dev/null || echo X)
+	PERM_HIT_LOG=$(stat -c '%a' "$CG_DIR/hit_log" 2>/dev/null || echo X)
+	PERM_HIT_SEQ=$(stat -c '%a' "$CG_DIR/hit_log_seq" 2>/dev/null || echo X)
+	if [ "$HIT_LOG" = "0" ] && [ "$PERM_HIT_LOG" = "600" ] && [ "$PERM_HIT_SEQ" = "400" ]; then
+		pass "clockguard hit_log default=0 perms=600/400"
+	else
+		fail "clockguard hit_log default/perms unexpected: log=$HIT_LOG perm=$PERM_HIT_LOG seq=$PERM_HIT_SEQ"
+	fi
+
+	HOOKED=$(cat "$CG_DIR/hooked_count" 2>/dev/null || echo 0)
+	TLR=$(cat "$CG_DIR/thread_lookup_ready" 2>/dev/null || echo 0)
+	BACKEND=$(cat "$CG_DIR/hook_backend" 2>/dev/null || echo X)
+	PERM_BACKEND=$(stat -c '%a' "$CG_DIR/hook_backend" 2>/dev/null || echo X)
+	if [ "$HOOKED" -ge 2 ] 2>/dev/null && [ "$TLR" = "1" ] && [ "$BACKEND" = "posix_cpu" ] && [ "$PERM_BACKEND" = "400" ]; then
+		pass "clockguard backend=$BACKEND perm=$PERM_BACKEND hooked_count=$HOOKED thread_lookup_ready=$TLR"
+	else
+		fail "clockguard backend=$BACKEND perm=$PERM_BACKEND hooked_count=$HOOKED thread_lookup_ready=$TLR"
+	fi
+
+	if [ -x /bin/clockguard-smoke ]; then
+		AMODE=$(cat "$CG_DIR/action_mode" 2>/dev/null || echo X)
+		if [ "$AMODE" = "freeze" ]; then
+			pass "clockguard default action_mode=freeze"
+		else
+			fail "clockguard default action_mode=$AMODE"
+		fi
+		DMODE=$(cat "$CG_DIR/deny_mode" 2>/dev/null || echo X)
+		if [ "$DMODE" = "einval" ]; then
+			pass "clockguard default deny_mode=einval"
+		else
+			fail "clockguard default deny_mode=$DMODE"
+		fi
+		TCOMMS=$(cat "$CG_DIR/target_comms" 2>/dev/null || echo X)
+		EXPECTED_TCOMMS='keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox'
+		if [ "$TCOMMS" = "$EXPECTED_TCOMMS" ]; then
+			pass "clockguard default target_comms includes sui/daemon/busybox"
+		else
+			fail "clockguard default target_comms=$TCOMMS"
+		fi
+
+		if /bin/clockguard-smoke --mode=freeze; then
+			pass "clockguard-smoke freeze"
+		else
+			fail "clockguard-smoke freeze"
+		fi
+		if /bin/clockguard-smoke --mode=freeze-pid; then
+			pass "clockguard-smoke freeze-pid"
+		else
+			fail "clockguard-smoke freeze-pid"
+		fi
+		if /bin/clockguard-smoke --mode=freeze-f1; then
+			pass "clockguard-smoke freeze-f1"
+		else
+			fail "clockguard-smoke freeze-f1"
+		fi
+		if /bin/clockguard-smoke --mode=freeze-f2; then
+			pass "clockguard-smoke freeze-f2"
+		else
+			fail "clockguard-smoke freeze-f2"
+		fi
+		if /bin/clockguard-smoke --mode=freeze-f4; then
+			pass "clockguard-smoke freeze-f4"
+		else
+			fail "clockguard-smoke freeze-f4"
+		fi
+
+		# hit_log is diagnostic and must be completely silent by default.
+		if /bin/clockguard-smoke --mode=log; then
+			pass "clockguard log workload with hit_log=0"
+		else
+			fail "clockguard log workload with hit_log=0"
+		fi
+		HIT_SEQ_OFF=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo X)
+		HIT_LINES_OFF=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$HIT_SEQ_OFF" = "0" ] && [ -z "$HIT_LINES_OFF" ]; then
+			pass "clockguard hit_log=0 emits no records"
+		else
+			fail "clockguard hit_log=0 emitted records seq=$HIT_SEQ_OFF"
+		fi
+
+		printf '1\n' > "$CG_DIR/hit_log" 2>/dev/null || fail "write hit_log=1"
+		if /bin/clockguard-smoke --mode=log; then
+			pass "clockguard basic log workload with hit_log=1"
+		else
+			fail "clockguard basic log workload with hit_log=1"
+		fi
+		HIT_SEQ_BASIC=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		HIT_LINES_BASIC=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		HIT_COUNT_BASIC=$(printf '%s\n' "$HIT_LINES_BASIC" | grep -c 'clockguard: hit ' || true)
+		if [ "$HIT_SEQ_BASIC" = "2" ] && [ "$HIT_COUNT_BASIC" = "2" ]; then
+			pass "clockguard basic log has exactly two records"
+		else
+			fail "clockguard basic log count/seq unexpected: count=$HIT_COUNT_BASIC seq=$HIT_SEQ_BASIC"
+		fi
+		if printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'event=classify' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'matched=1' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'matched=0' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'raw=0x'; then
+			pass "clockguard hit_log records caller/target/raw/matched fields"
+		else
+			fail "clockguard hit_log fields missing"
+		fi
+		if printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'target=.*target_comm=zn-daemon' &&
+		   printf '%s\n' "$HIT_LINES_BASIC" | grep -q 'target=.*target_comm=normal-svc'; then
+			pass "clockguard hit_log identifies matched and normal targets"
+		else
+			fail "clockguard hit_log target names missing"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-timer; then
+			pass "clockguard timer log workload"
+		else
+			fail "clockguard timer log workload"
+		fi
+		HIT_SEQ_TIMER=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		TIMER_DELTA=$((HIT_SEQ_TIMER - HIT_SEQ_BASIC))
+		HIT_LINES_TIMER=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$TIMER_DELTA" -eq 1 ] &&
+		   printf '%s\n' "$HIT_LINES_TIMER" | grep -q 'event=timer_redirect' &&
+		   printf '%s\n' "$HIT_LINES_TIMER" | grep -q 'target=.*target_comm=zn-daemon'; then
+			pass "clockguard timer_redirect logged exactly once"
+		else
+			fail "clockguard timer_redirect count/event unexpected delta=$TIMER_DELTA"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-nanosleep; then
+			pass "clockguard nanosleep log workload"
+		else
+			fail "clockguard nanosleep log workload"
+		fi
+		HIT_SEQ_NANOSLEEP=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		NANOSLEEP_DELTA=$((HIT_SEQ_NANOSLEEP - HIT_SEQ_TIMER))
+		HIT_LINES_ON=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		if [ "$NANOSLEEP_DELTA" -eq 1 ]; then
+			NANOSLEEP_NEW=$(printf '%s\n' "$HIT_LINES_ON" | tail -n 1)
+			if printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'event=nanosleep' &&
+			   printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_NEW" | grep -q 'target=.*target_comm=normal-svc'; then
+				pass "clockguard nanosleep event logged once"
+			else
+				fail "clockguard nanosleep single record has unexpected fields"
+			fi
+		elif [ "$NANOSLEEP_DELTA" -eq 2 ]; then
+			NANOSLEEP_NEW=$(printf '%s\n' "$HIT_LINES_ON" | tail -n 2)
+			NANOSLEEP_FIRST=$(printf '%s\n' "$NANOSLEEP_NEW" | head -n 1)
+			NANOSLEEP_SECOND=$(printf '%s\n' "$NANOSLEEP_NEW" | tail -n 1)
+			RAW_FIRST=$(printf '%s\n' "$NANOSLEEP_FIRST" | sed -n 's/.*raw=\(0x[0-9a-f]*\).*/\1/p')
+			RAW_SECOND=$(printf '%s\n' "$NANOSLEEP_SECOND" | sed -n 's/.*raw=\(0x[0-9a-f]*\).*/\1/p')
+			TARGET_FIRST=$(printf '%s\n' "$NANOSLEEP_FIRST" | sed -n 's/.*target=\([0-9][0-9]*\) .*/\1/p')
+			TARGET_SECOND=$(printf '%s\n' "$NANOSLEEP_SECOND" | sed -n 's/.*target=\([0-9][0-9]*\) .*/\1/p')
+			if printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'event=nanosleep' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'event=classify' &&
+			   printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'matched=0' &&
+			   printf '%s\n' "$NANOSLEEP_FIRST" | grep -q 'target=.*target_comm=normal-svc' &&
+			   printf '%s\n' "$NANOSLEEP_SECOND" | grep -q 'target=.*target_comm=normal-svc' &&
+			   [ "$RAW_FIRST" = "$RAW_SECOND" ] &&
+			   [ "$TARGET_FIRST" = "$TARGET_SECOND" ]; then
+				pass "clockguard nanosleep follow-on classify is same target/raw"
+			else
+				fail "clockguard nanosleep duplicate has unexpected structure"
+			fi
+		else
+			fail "clockguard nanosleep unexpected record delta=$NANOSLEEP_DELTA"
+		fi
+
+		if /bin/clockguard-smoke --mode=log-priority; then
+			pass "clockguard log priority workload"
+		else
+			fail "clockguard log priority workload"
+		fi
+		HIT_SEQ_PRIORITY=$(cat "$CG_DIR/hit_log_seq" 2>/dev/null || echo 0)
+		PRIORITY_DELTA=$((HIT_SEQ_PRIORITY - HIT_SEQ_NANOSLEEP))
+		HIT_LINES_PRIORITY=$(dmesg | grep 'clockguard: hit ' 2>/dev/null || true)
+		PRIORITY_MISS_PRINTED=$(printf '%s\n' "$HIT_LINES_PRIORITY" | grep -c 'target_comm=normal-priority' || true)
+		if [ "$PRIORITY_DELTA" -ge 65 ] &&
+		   [ "$PRIORITY_MISS_PRINTED" -gt 0 ] &&
+		   [ "$PRIORITY_MISS_PRINTED" -lt 64 ] &&
+		   printf '%s\n' "$HIT_LINES_PRIORITY" | grep -q 'target_comm=zn-priority .*matched=1'; then
+			pass "clockguard matched log survives miss rate limiting (miss_printed=$PRIORITY_MISS_PRINTED delta=$PRIORITY_DELTA)"
+		else
+			fail "clockguard matched log was suppressed or miss limiting not exercised (miss_printed=$PRIORITY_MISS_PRINTED delta=$PRIORITY_DELTA)"
+		fi
+		HIT_LINES_ON=$HIT_LINES_PRIORITY
+		if printf '%s\n' "$HIT_LINES_ON" | grep -q 'target_comm=cg_sleeper'; then
+			fail "clockguard hit_log contains internal sleeper artifact"
+		else
+			pass "clockguard hit_log suppresses internal sleeper artifacts"
+		fi
+
+		printf '0\n' > "$CG_DIR/hit_log" 2>/dev/null || fail "write hit_log=0"
+		HIT_LOG_AFTER=$(cat "$CG_DIR/hit_log" 2>/dev/null || echo X)
+		if [ "$HIT_LOG_AFTER" = "0" ]; then
+			pass "clockguard hit_log toggles off after diagnostic workloads"
+		else
+			fail "clockguard hit_log readback unexpected: log=$HIT_LOG_AFTER"
+		fi
+
+		FHITS=$(cat "$CG_DIR/frozen_hits" 2>/dev/null || echo 0)
+		FMISSED=$(cat "$CG_DIR/missed" 2>/dev/null || echo -1)
+		if [ "$FHITS" -gt 0 ] 2>/dev/null && [ "$FMISSED" = "0" ]; then
+			pass "clockguard freeze counters frozen_hits=$FHITS missed=$FMISSED"
+		else
+			fail "clockguard freeze counters frozen_hits=$FHITS missed=$FMISSED"
+		fi
+
+		printf 'block\n' > "$CG_DIR/action_mode" 2>/dev/null || fail "write action_mode=block"
+		AMODE=$(cat "$CG_DIR/action_mode" 2>/dev/null || echo X)
+		if [ "$AMODE" = "block" ]; then
+			pass "clockguard action_mode=block readback"
+		else
+			fail "clockguard action_mode readback=$AMODE"
+		fi
+
+		# deny_mode now defaults to einval; mode=full expects EPERM, so
+		# set it explicitly instead of relying on the default.
+		printf 'eperm\n' > "$CG_DIR/deny_mode" 2>/dev/null || fail "write deny_mode=eperm"
+		if /bin/clockguard-smoke --mode=full; then
+			pass "clockguard-smoke full"
+		else
+			fail "clockguard-smoke full"
+		fi
+
+		printf 'einval\n' > "$CG_DIR/deny_mode" 2>/dev/null || fail "write deny_mode=einval"
+		DMODE=$(cat "$CG_DIR/deny_mode" 2>/dev/null || echo X)
+		if [ "$DMODE" = "einval" ]; then
+			pass "clockguard deny_mode=einval readback"
+		else
+			fail "clockguard deny_mode readback=$DMODE"
+		fi
+		if /bin/clockguard-smoke --mode=expect-einval; then
+			pass "clockguard-smoke expect-einval"
+		else
+			fail "clockguard-smoke expect-einval"
+		fi
+
+		printf 'eperm\n' > "$CG_DIR/deny_mode" 2>/dev/null || fail "write deny_mode=eperm"
+		printf 'deny\n' > "$CG_DIR/scope_mode" 2>/dev/null || fail "write scope_mode=deny"
+		printf '10123\n' > "$CG_DIR/deny_uids" 2>/dev/null || fail "write deny_uids=10123"
+		if /bin/clockguard-smoke --mode=scope-deny; then
+			pass "clockguard-smoke scope-deny"
+		else
+			fail "clockguard-smoke scope-deny"
+		fi
+		printf 'apps\n' > "$CG_DIR/scope_mode" 2>/dev/null || fail "restore scope_mode=apps"
+
+		printf '0\n' > "$CG_DIR/block_cross_proc" 2>/dev/null || fail "write block_cross_proc=0"
+		if /bin/clockguard-smoke --mode=toggle-off; then
+			pass "clockguard-smoke toggle-off"
+		else
+			fail "clockguard-smoke toggle-off"
+		fi
+		printf '1\n' > "$CG_DIR/block_cross_proc" 2>/dev/null || fail "write block_cross_proc=1"
+		if /bin/clockguard-smoke --mode=toggle-on; then
+			pass "clockguard-smoke toggle-on"
+		else
+			fail "clockguard-smoke toggle-on"
+		fi
+	else
+		fail "clockguard-smoke binary missing"
+	fi
+
+	HITS=$(cat "$CG_DIR/blocked_hits" 2>/dev/null || echo 0)
+	MISSED=$(cat "$CG_DIR/missed" 2>/dev/null || echo -1)
+	if [ "$HITS" -gt 0 ] 2>/dev/null && [ "$MISSED" = "0" ]; then
+		pass "clockguard counters blocked_hits=$HITS missed=$MISSED"
+	else
+		fail "clockguard counters blocked_hits=$HITS missed=$MISSED"
+	fi
+
+	# ---- 8a. independent app-hide target ---------------------------------
+	# ClockGuard is loaded and pathmask is absent here.  Exercise an
+	# app-hide-only empty-deny load, runtime clear/set, and a global-scope
+	# load where root must remain able to see the sysfs directory.
+	if [ -x /bin/app-hide-smoke ]; then
+		AH_OK=1
+		if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+			pass "app-hide empty-deny insmod"
+		else
+			fail "app-hide empty-deny insmod returned $?"
+			AH_OK=0
+		fi
+		if [ "$AH_OK" = "1" ]; then
+			AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+			AH_LEGACY=$(cat /sys/module/pathmask/parameters/resolved_count 2>/dev/null || echo X)
+			if [ "$AH_RESOLVED" = "1" ] && [ "$AH_LEGACY" = "0" ]; then
+				pass "app-hide resolved without legacy targets"
+			else
+				fail "app-hide resolved=$AH_RESOLVED legacy=$AH_LEGACY"
+			fi
+			# Matrix guard: supported KMIs must provide the direct-rmmod safety
+			# net.  Degraded mode is reported by service/WebUI, not silently
+			# accepted as a fully verified configuration here.
+			AH_NOTIFIER=$(cat /sys/module/pathmask/parameters/app_hide_notifier 2>/dev/null || echo X)
+			if [ "$AH_NOTIFIER" = "1" ]; then
+				pass "app-hide direct-rmmod notifier registered"
+			else
+				fail "app-hide notifier status=$AH_NOTIFIER (expected 1)"
+				AH_OK=0
+			fi
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide empty-deny UID/listing suite"
+			else
+				fail "app-hide empty-deny UID/listing suite"
+			fi
+
+			AH_INSTANCE_BEFORE=$(grep '^pathmask ' /proc/modules)
+			printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide runtime clear write"
+			if /bin/app-hide-smoke --mode=visible; then
+				pass "app-hide runtime clear restores stat and listing"
+			else
+				fail "app-hide runtime clear restores stat and listing"
+			fi
+			printf '/sys/module/clockguard\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide runtime set write"
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide runtime set hides again"
+			else
+				fail "app-hide runtime set hides again"
+			fi
+			AH_INSTANCE_AFTER=$(grep '^pathmask ' /proc/modules)
+			if [ "$AH_INSTANCE_BEFORE" = "$AH_INSTANCE_AFTER" ]; then
+				pass "app-hide runtime toggle keeps pathmask instance"
+			else
+				fail "app-hide runtime toggle reloaded pathmask"
+			fi
+			if rmmod pathmask; then
+				pass "app-hide empty-deny rmmod"
+			else
+				fail "app-hide empty-deny rmmod returned $?"
+				AH_OK=0
+			fi
+		fi
+
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=global deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+				pass "app-hide global insmod"
+			else
+				fail "app-hide global insmod returned $?"
+				AH_OK=0
+			fi
+		fi
+		if [ "$AH_OK" = "1" ]; then
+			if /bin/app-hide-smoke --mode=hidden; then
+				pass "app-hide global hides apps but not root/system"
+			else
+				fail "app-hide global hides apps but not root/system"
+			fi
+			printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || fail "app-hide global clear write"
+			if /bin/app-hide-smoke --mode=visible; then
+				pass "app-hide global clear restores visibility"
+			else
+				fail "app-hide global clear restores visibility"
+			fi
+			if rmmod pathmask; then
+				pass "app-hide global rmmod"
+			else
+				fail "app-hide global rmmod returned $?"
+			fi
+		fi
+
+		# A direct rmmod must not leave an inode rule behind.  Reinsert
+		# clockguard without service.sh: visibility must remain restored.
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard; then
+				pass "app-hide notifier setup"
+				if rmmod clockguard; then
+					pass "app-hide direct clockguard rmmod"
+				else
+					fail "app-hide direct clockguard rmmod returned $?"
+				fi
+				AH_PATH=$(cat /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || echo X)
+				AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+				if [ -z "$AH_PATH" ] && [ "$AH_RESOLVED" = "0" ]; then
+					pass "app-hide notifier clears target on direct rmmod"
+				else
+					fail "app-hide notifier left path=$AH_PATH resolved=$AH_RESOLVED"
+				fi
+				if insmod /clockguard.ko; then
+					pass "app-hide direct clockguard re-insmod"
+					if /bin/app-hide-smoke --mode=visible; then
+						pass "app-hide notifier prevents stale inode matching"
+					else
+						fail "app-hide notifier prevents stale inode matching"
+					fi
+				else
+					fail "app-hide direct clockguard re-insmod returned $?"
+				fi
+				if rmmod pathmask; then
+					pass "app-hide notifier cleanup rmmod"
+				else
+					fail "app-hide notifier cleanup rmmod returned $?"
+				fi
+			else
+				fail "app-hide notifier setup insmod returned $?"
+			fi
+		fi
+
+		# Multi-path app_hide_path: hide both clockguard and pathmask,
+		# and verify direct rmmod clockguard trims only clockguard while
+		# leaving pathmask hidden.
+		if [ "$AH_OK" = "1" ]; then
+			if insmod /pathmask.ko target_paths= hide_dirents=1 scope_mode=deny deny_uids= profile_mode=0 app_hide_path=/sys/module/clockguard,/sys/module/pathmask; then
+				pass "app-hide multi-path insmod"
+				if /bin/app-hide-smoke --mode=hidden --also-hide-pathmask; then
+					pass "app-hide multi-path hides clockguard and pathmask"
+				else
+					fail "app-hide multi-path hides clockguard and pathmask"
+				fi
+				if rmmod clockguard; then
+					pass "app-hide multi-path direct clockguard rmmod"
+				else
+					fail "app-hide multi-path direct clockguard rmmod returned $?"
+				fi
+				AH_PATH=$(cat /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || echo X)
+				AH_RESOLVED=$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null || echo X)
+				if [ "$AH_PATH" = "/sys/module/pathmask" ] && [ "$AH_RESOLVED" = "1" ]; then
+					pass "app-hide multi-path trims only departing clockguard"
+				else
+					fail "app-hide multi-path left path=$AH_PATH resolved=$AH_RESOLVED"
+				fi
+				if insmod /clockguard.ko; then
+					pass "app-hide multi-path clockguard re-insmod"
+					if /bin/app-hide-smoke --only-hide-pathmask; then
+						pass "app-hide multi-path leaves clockguard visible and pathmask hidden"
+					else
+						fail "app-hide multi-path leaves clockguard visible and pathmask hidden"
+					fi
+				else
+					fail "app-hide multi-path clockguard re-insmod returned $?"
+				fi
+				if rmmod pathmask; then
+					pass "app-hide multi-path cleanup rmmod"
+				else
+					fail "app-hide multi-path cleanup rmmod returned $?"
+				fi
+			else
+				fail "app-hide multi-path insmod returned $?"
+			fi
+		fi
+	else
+		fail "app-hide-smoke binary missing"
+	fi
+	# Never carry an app-hide rule into the following module-unload tests.
+	if grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+		printf '\n' > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || true
+		rmmod pathmask || fail "app-hide cleanup rmmod returned $?"
+	fi
+
+	if rmmod clockguard; then
+		pass "clockguard rmmod"
+	else
+		fail "clockguard rmmod returned $?"
+	fi
+
+	log "--- dmesg | grep clockguard: ---"
+	dmesg | grep -E 'clockguard:' || log "(no clockguard: lines in dmesg)"
+	log "--------------------------------"
+fi
+
+# ---- 8b. procguard.ko smoke test -----------------------------------------
+if [ -f /procguard.ko ]; then
+	if insmod /procguard.ko; then
+		pass "procguard insmod"
+	else
+		fail "procguard insmod returned $?"
+		dmesg | tail -50
+	fi
+
+	PG_DIR="/sys/module/procguard/parameters"
+	PG_PERM_GID=$(stat -c '%a' "$PG_DIR/target_gid" 2>/dev/null || echo X)
+	PG_PERM_BLK=$(stat -c '%a' "$PG_DIR/block_isolated" 2>/dev/null || echo X)
+	PG_PERM_HITS=$(stat -c '%a' "$PG_DIR/blocked_hits" 2>/dev/null || echo X)
+	PG_PERM_MISSED=$(stat -c '%a' "$PG_DIR/missed" 2>/dev/null || echo X)
+	if [ "$PG_PERM_GID" = "600" ] && [ "$PG_PERM_BLK" = "600" ] && [ "$PG_PERM_HITS" = "400" ] && [ "$PG_PERM_MISSED" = "400" ]; then
+		pass "procguard sysfs perms (600/400)"
+	else
+		fail "procguard sysfs perms unexpected: gid=$PG_PERM_GID blk=$PG_PERM_BLK hits=$PG_PERM_HITS missed=$PG_PERM_MISSED"
+	fi
+
+	if [ -x /bin/procguard-smoke ]; then
+		case "$(cat /proc/sys/kernel/osrelease)" in
+		*-android12-*)
+			log "WARN: skipping procguard-smoke enforcement on android12-5.10 (Full LTO inlines in_group_p in vmlinux)"
+			PG_MISSED=$(cat "$PG_DIR/missed" 2>/dev/null || echo -1)
+			if [ "$PG_MISSED" = "0" ]; then
+				pass "procguard missed=0"
+			else
+				fail "procguard missed=$PG_MISSED (expected 0)"
+			fi
+			;;
+		*)
+			if /bin/procguard-smoke --mode=blocked; then
+				pass "procguard-smoke blocked"
+			else
+				fail "procguard-smoke blocked"
+			fi
+
+			PG_HITS=$(cat "$PG_DIR/blocked_hits" 2>/dev/null || echo 0)
+			PG_MISSED=$(cat "$PG_DIR/missed" 2>/dev/null || echo -1)
+			if [ "$PG_HITS" -ge 3 ] 2>/dev/null && [ "$PG_MISSED" = "0" ]; then
+				pass "procguard counters blocked_hits=$PG_HITS missed=$PG_MISSED"
+			else
+				fail "procguard counters blocked_hits=$PG_HITS missed=$PG_MISSED"
+			fi
+
+			printf '0\n' > "$PG_DIR/block_isolated" 2>/dev/null || fail "write block_isolated=0"
+			if /bin/procguard-smoke --mode=disabled; then
+				pass "procguard-smoke disabled"
+			else
+				fail "procguard-smoke disabled"
+			fi
+			printf '1\n' > "$PG_DIR/block_isolated" 2>/dev/null || fail "restore block_isolated=1"
+			;;
+		esac
+	else
+		fail "procguard-smoke binary missing"
+	fi
+
+	if rmmod procguard; then
+		pass "procguard rmmod"
+	else
+		fail "procguard rmmod returned $?"
+	fi
+
+	log "--- dmesg | grep procguard: ---"
+	dmesg | grep -E 'procguard:' || log "(no procguard: lines in dmesg)"
+	log "-------------------------------"
+fi
+
+# ---- 9. exit -------------------------------------------------------------
+echo "TEST EXIT $FAILED"
+sync
+# Use poweroff -f because /sbin/init isn't around to handle SIGTERM.
+poweroff -f
+# If poweroff is unavailable (e.g. busybox built without it), fall back to
+# triggering the kernel reboot syscall via /proc/sysrq-trigger.
+echo o > /proc/sysrq-trigger 2>/dev/null
+# Last resort: spin so the watchdog timeout in run-qemu.sh fires.
+while :; do sleep 1; done

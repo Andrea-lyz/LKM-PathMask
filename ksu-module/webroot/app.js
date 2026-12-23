@@ -49,7 +49,7 @@ const MODULE_NAME = "pathmask";
 const LEGACY_MODULE_NAME = "nohello";
 const PROCGUARD_MODULE_NAME = "procguard";
 const CLOCKGUARD_MODULE_NAME = "clockguard";
-const DEFAULT_CLOCKGUARD_TARGET_COMMS = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd";
+const DEFAULT_CLOCKGUARD_TARGET_COMMS = "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox";
 const MODDIR = `/data/adb/modules/${MODULE_ID}`;
 const LEGACY_MODDIR = `/data/adb/modules/${LEGACY_MODULE_ID}`;
 const CONFIGDIR = "/data/adb/pathmask";
@@ -117,6 +117,7 @@ const files = {
 	clockguardActionMode: `${CONFIGDIR}/clockguard_action_mode.conf`,
 	clockguardDenyMode: `${CONFIGDIR}/clockguard_deny_mode.conf`,
 	clockguardTargetComms: `${CONFIGDIR}/clockguard_target_comms.conf`,
+	clockguardHideSysfs: `${CONFIGDIR}/clockguard_hide_sysfs.conf`,
 	writeOpPolicy: `${CONFIGDIR}/write_op_policy.conf`,
 	appProfiles: `${CONFIGDIR}/app_profiles.conf`,
 	ruleMode: `${CONFIGDIR}/rule_mode.conf`,
@@ -136,6 +137,8 @@ let busy = false;
 let mutationBusy = false;
 const pendingReads = new Set();
 let configRefreshSeq = 0;
+let clockguardHideRefreshSeq = 0;
+let clockguardHideStatus = { enabled: true, path: "", resolved: "", notifier: "" };
 let lastSnapshot = {};
 let logPages = { status: [], config: [], kernel: [], script: [] };
 let activeLog = "status";
@@ -937,6 +940,35 @@ const EN_TEXT = {
 		"Isolated processes inherit gid 3009 (AID_READPROC) from zygote, which lets them walk every <code>/proc/&lt;pid&gt;</code> and read any process's mountinfo / cmdline / maps, exposing Magisk/KSU module mounts (disclosed by LSPosed Privisolated). With the guard on, procguard.ko makes that gid fail for isolated UIDs (90000-99999) inside the kernel's <code>in_group_p()</code>; <code>/proc/self</code> is unaffected. The switch is off by default; enabling it is your call.",
 	"跨进程 CPU 时钟防护": "Cross-process CPU clock guard",
 	"启用跨进程 CPU 时钟防护(clockguard)": "Enable cross-process CPU clock guard (clockguard)",
+	"隐藏 ClockGuard sysfs 痕迹": "Hide ClockGuard sysfs traces",
+	"默认开启": "On by default",
+	"ClockGuard 启用时，通过 pathmask 的独立 App 规则一并隐藏 <code>/sys/module/clockguard</code> 与 <code>/sys/module/pathmask</code>（若 procguard 已加载则含 <code>/sys/module/procguard</code>），普通 App、SDK 沙箱与 isolated UID 不能再 stat 或读取其参数；root/system 不受影响。目录列表跟随现有的 hide_dirents 设置。需要新版 pathmask.ko，关闭 ClockGuard 时只保存此偏好。若内核无法注册 module notifier，stat 遮罩仍可用，但 direct rmmod 不会自动清理，界面会明确显示降级状态。":
+		"When ClockGuard is enabled, an independent pathmask app rule hides <code>/sys/module/clockguard</code> and <code>/sys/module/pathmask</code> (plus <code>/sys/module/procguard</code> when loaded) from regular apps, SDK sandboxes, and isolated UIDs, including stat and parameter reads. root/system are unaffected. Directory listings follow the existing hide_dirents setting. A current pathmask.ko is required; while ClockGuard is off, this switch only saves the preference. If the kernel cannot register the module notifier, the stat mask still works but direct rmmod will not clean it up automatically; the UI reports this degraded state.",
+	"内核已确认隐藏 {0}": "Kernel confirmed hiding {0}",
+	"偏好已关闭，但内核仍残留隐藏规则：{0}": "The preference is off, but the kernel still has a hide rule: {0}",
+	"已隐藏 {0}，但 direct rmmod 自动清理不可用": "Hidden {0}, but direct-rmmod automatic cleanup is unavailable",
+	"已暂停；恢复 PathMask 隐藏后自动生效": "Paused; resumes automatically when PathMask hiding is resumed",
+	"已开启但内核未确认隐藏，请查看诊断": "On, but the kernel has not confirmed hiding; check diagnostics",
+	"ClockGuard sysfs 隐藏已随 PathMask 暂停": "ClockGuard sysfs hiding is paused with PathMask",
+	"PathMask 当前处于暂停状态，sysfs 模块目录暂未对普通应用隐藏；点击「恢复」后自动生效。":
+		"PathMask is currently paused, so module sysfs directories are not hidden from apps yet; click Resume to re-apply them automatically.",
+	"ClockGuard sysfs 隐藏未确认": "ClockGuard sysfs hiding not confirmed",
+	"偏好已开启，但内核尚未确认隐藏规则；请尝试保存并热重载，或确认 pathmask.ko 已同步升级。":
+		"The preference is enabled, but the kernel has not confirmed the hide rule yet; try Save & Hot Reload or confirm pathmask.ko is up to date.",
+	"ClockGuard sysfs 隐藏处于降级状态": "ClockGuard sysfs hiding is degraded",
+	"stat 遮罩已生效，但 direct rmmod clockguard 不会自动清理规则；请通过 WebUI/service 停用，或升级 pathmask.ko。":
+		"The stat mask is active, but direct rmmod clockguard will not clear the rule automatically; disable it through WebUI/service or upgrade pathmask.ko.",
+	"规则已写入，但内核尚未确认：{0}": "Rule written but not yet confirmed by the kernel: {0}",
+	"已开启；ClockGuard 启用后自动隐藏 /sys/module/clockguard":
+		"On; /sys/module/clockguard will be hidden automatically when ClockGuard is enabled",
+	"已关闭；普通 App 可 stat /sys/module/clockguard":
+		"Off; regular apps can stat /sys/module/clockguard",
+	"ClockGuard sysfs 隐藏已开启": "ClockGuard sysfs hiding enabled",
+	"ClockGuard sysfs 隐藏已开启，但 direct rmmod 自动清理不可用": "ClockGuard sysfs hiding enabled, but direct-rmmod automatic cleanup is unavailable",
+	"跨进程 CPU 时钟防护已启用，但 sysfs 遮罩处于降级状态": "Cross-process CPU clock guard enabled, but sysfs hiding is degraded",
+	"ClockGuard sysfs 隐藏已关闭": "ClockGuard sysfs hiding disabled",
+	"正在开启 ClockGuard sysfs 隐藏...": "Enabling ClockGuard sysfs hiding...",
+	"正在关闭 ClockGuard sysfs 隐藏...": "Disabling ClockGuard sysfs hiding...",
 	"限制普通应用(UID 10000-19999)与隔离进程(90000-99999)读取其他进程的动态 POSIX CPU 时钟（<code>clock_gettime</code> / <code>clock_getres</code> / <code>timer_create</code>），防止通过 CPU 活动采样关联后台守护进程。标准单调时钟、自身进程与同进程兄弟线程不受影响。开关默认关闭。":
 		"Restricts regular apps (UID 10000-19999) and isolated processes (90000-99999) from reading other processes' dynamic POSIX CPU clocks (<code>clock_gettime</code> / <code>clock_getres</code> / <code>timer_create</code>), preventing CPU activity correlation against background daemons. Standard monotonic clocks, self process, and sibling threads in the same process are unaffected. Off by default.",
 	"拦截返回码": "Block errno policy",
@@ -2613,6 +2645,28 @@ function updateHealthList() {
 		items.push({ level: "warn", title: t("跨进程 CPU 时钟防护已启用但未加载"), body: t("在「防护」页重新切换一次开关，或点「保存并热重载」。") });
 	} else {
 		items.push({ level: "ok", title: t("跨进程 CPU 时钟防护已停用"), body: t("普通应用仍可读取跨进程 CPU 时钟；需要时到「防护」页启用。") });
+	}
+
+	const pmPaused = !(snapshot.moduleText || "").trim() && snapshot.bootState?.state === "paused";
+	if (cgLoaded && clockguardHideStatus.enabled && clockguardHideStatus.path &&
+		clockguardHideStatus.resolved === "1" && clockguardHideStatus.notifier !== "1") {
+		items.push({
+			level: "warn",
+			title: t("ClockGuard sysfs 隐藏处于降级状态"),
+			body: t("stat 遮罩已生效，但 direct rmmod clockguard 不会自动清理规则；请通过 WebUI/service 停用，或升级 pathmask.ko。"),
+		});
+	} else if (cgLoaded && clockguardHideStatus.enabled && (!clockguardHideStatus.path || clockguardHideStatus.resolved !== "1")) {
+		items.push(pmPaused
+			? {
+				level: "warn",
+				title: t("ClockGuard sysfs 隐藏已随 PathMask 暂停"),
+				body: t("PathMask 当前处于暂停状态，sysfs 模块目录暂未对普通应用隐藏；点击「恢复」后自动生效。"),
+			}
+			: {
+				level: "warn",
+				title: t("ClockGuard sysfs 隐藏未确认"),
+				body: t("偏好已开启，但内核尚未确认隐藏规则；请尝试保存并热重载，或确认 pathmask.ko 已同步升级。"),
+			});
 	}
 
 	const autoSceneEnabled = managed !== "deny" && !!$("#autoSceneDebugfsInput")?.checked;
@@ -4419,7 +4473,7 @@ function normalizeClockguardActionMode(text) {
 }
 
 function normalizeClockguardDenyMode(text) {
-	return firstLine(text || "").trim() === "einval" ? "einval" : "eperm";
+	return firstLine(text || "").trim() === "eperm" ? "eperm" : "einval";
 }
 
 function normalizeClockguardComms(text) {
@@ -4496,6 +4550,84 @@ function renderClockguard(snapshot) {
 	}
 }
 
+async function refreshClockguardHideSysfs() {
+	const seq = ++clockguardHideRefreshSeq;
+	const [confText, pathText, resolvedText, notifierText] = await Promise.all([
+		readFileOrDefault(files.clockguardHideSysfs, ["1"]),
+		safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_hide_path 2>/dev/null || true`),
+		safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_hide_resolved 2>/dev/null || true`),
+		safeExec(`cat /sys/module/${MODULE_NAME}/parameters/app_hide_notifier 2>/dev/null || true`),
+	]);
+	if (seq !== clockguardHideRefreshSeq) return;
+	const input = $("#clockguardHideSysfsInput");
+	const stats = $("#clockguardHideStats");
+	const enabled = parseBoolish(confText, true);
+	const path = (pathText || "").trim();
+	const resolved = (resolvedText || "").trim();
+	const notifier = (notifierText || "").trim();
+	const koPresent = (lastSnapshot.clockguardKoInfo || "").trim() === "present";
+	const cgLoaded = !!(lastSnapshot.clockguardModuleText || "").trim();
+	const pmPaused = !(lastSnapshot.moduleText || "").trim() && lastSnapshot.bootState?.state === "paused";
+	clockguardHideStatus = { enabled, path, resolved, notifier };
+	if (input) {
+		input.checked = enabled;
+		input.disabled = !koPresent;
+	}
+	if (!stats) return;
+	if (!enabled && path) {
+		stats.textContent = t("偏好已关闭，但内核仍残留隐藏规则：{0}", [path]);
+	} else if (path && resolved === "1" && notifier === "1") {
+		stats.textContent = t("内核已确认隐藏 {0}", [path]);
+	} else if (path && resolved === "1") {
+		stats.textContent = t("已隐藏 {0}，但 direct rmmod 自动清理不可用", [path]);
+	} else if (path) {
+		stats.textContent = t("规则已写入，但内核尚未确认：{0}", [path]);
+	} else if (enabled && cgLoaded && pmPaused) {
+		stats.textContent = t("已暂停；恢复 PathMask 隐藏后自动生效");
+	} else if (enabled && cgLoaded) {
+		stats.textContent = t("已开启但内核未确认隐藏，请查看诊断");
+	} else if (enabled) {
+		stats.textContent = t("已开启；ClockGuard 启用后自动隐藏 /sys/module/clockguard");
+	} else {
+		stats.textContent = t("已关闭；普通 App 可 stat /sys/module/clockguard");
+	}
+}
+
+async function readClockguardApplyState() {
+	const [confText, actionText, denyText] = await Promise.all([
+		readFile(files.clockguardConf),
+		readFile(files.clockguardActionMode),
+		readFile(files.clockguardDenyMode),
+	]);
+	return {
+		// --apply-clockguard also uses this file to choose enable versus
+		// disable.  Never infer intent from a potentially divergent loaded
+		// module, or a hide/mode edit could unload ClockGuard as a side effect.
+		confEnabled: parseBoolish(confText, false),
+		action: normalizeClockguardActionMode(actionText),
+		deny: normalizeClockguardDenyMode(denyText),
+	};
+}
+
+async function setClockguardHideSysfs(enable) {
+	const previousConf = await readFile(files.clockguardHideSysfs);
+	await writeLines(files.clockguardHideSysfs, [enable ? "1" : "0"]);
+	let hideDegraded = false;
+	try {
+		const state = await readClockguardApplyState();
+		if (state.confEnabled)
+			hideDegraded = await applyClockguardWithReceipt(state.action, state.deny);
+	} catch (error) {
+		await writeLines(files.clockguardHideSysfs, linesFromText(previousConf)).catch(() => {});
+		throw error;
+	} finally {
+		await refreshConfig().catch(() => {});
+	}
+	showToast(enable && hideDegraded
+		? t("ClockGuard sysfs 隐藏已开启，但 direct rmmod 自动清理不可用")
+		: enable ? t("ClockGuard sysfs 隐藏已开启") : t("ClockGuard sysfs 隐藏已关闭"));
+}
+
 async function applyClockguardWithReceipt(expectedAction, expectedDeny) {
 	const output = await execShell(withReloadLock(`sh ${shellQuote(files.service)} --apply-clockguard`));
 	const lines = linesFromText(output);
@@ -4506,36 +4638,44 @@ async function applyClockguardWithReceipt(expectedAction, expectedDeny) {
 	);
 	if (!ok)
 		throw new Error(t("设置已保存，但未确认防护状态，请查看诊断。"));
+	return lines.includes("PATHMASK_CLOCKGUARD_HIDE_DEGRADED direct-rmmod-auto-cleanup-unavailable");
 }
 
 async function setClockguardEnabled(enable) {
+	const previousConf = await readFile(files.clockguardConf);
 	await writeLines(files.clockguardConf, [enable ? "1" : "0"]);
-	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
-	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
+	let hideDegraded = false;
 	try {
+		const state = await readClockguardApplyState();
 		const output = await execShell(withReloadLock(`sh ${shellQuote(files.service)} --apply-clockguard`));
 		const lines = linesFromText(output);
 		const ok = enable
-			? lines.some((l) => l === `PATHMASK_CLOCKGUARD_OK enabled ${expectedAction} ${expectedDeny}` || l.startsWith("PATHMASK_CLOCKGUARD_OK enabled"))
+			? lines.some((l) => l === `PATHMASK_CLOCKGUARD_OK enabled ${state.action} ${state.deny}` || l.startsWith("PATHMASK_CLOCKGUARD_OK enabled"))
 			: lines.includes("PATHMASK_CLOCKGUARD_OK disabled");
 		if (!ok)
 			throw new Error(t("设置已保存，但未确认防护状态，请查看诊断。"));
+		hideDegraded = lines.includes("PATHMASK_CLOCKGUARD_HIDE_DEGRADED direct-rmmod-auto-cleanup-unavailable");
+	} catch (error) {
+		// Do not leave a disabled preference beside a still-loaded, hidden
+		// ClockGuard when the service rejected the clear/unload operation.
+		await writeLines(files.clockguardConf, linesFromText(previousConf)).catch(() => {});
+		throw error;
 	} finally {
 		await refreshConfig().catch(() => {});
 	}
-	showToast(enable ? t("跨进程 CPU 时钟防护已启用") : t("跨进程 CPU 时钟防护已停用"));
+	showToast(enable && hideDegraded
+		? t("跨进程 CPU 时钟防护已启用，但 sysfs 遮罩处于降级状态")
+		: enable ? t("跨进程 CPU 时钟防护已启用") : t("跨进程 CPU 时钟防护已停用"));
 }
 
 async function setClockguardActionMode(mode) {
 	const normalized = normalizeClockguardActionMode(mode);
 	await writeLines(files.clockguardActionMode, [normalized]);
-	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
-	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
-		|| !!(lastSnapshot.clockguardModuleText || "").trim()
-		|| !!$("#clockguardEnableInput")?.checked;
+	const state = await readClockguardApplyState();
+	const shouldApply = state.confEnabled;
 	try {
 		if (shouldApply) {
-			await applyClockguardWithReceipt(normalized, expectedDeny);
+			await applyClockguardWithReceipt(normalized, state.deny);
 		}
 	} finally {
 		await refreshConfig().catch(() => {});
@@ -4550,13 +4690,11 @@ async function setClockguardActionMode(mode) {
 async function setClockguardDenyMode(mode) {
 	const normalized = normalizeClockguardDenyMode(mode);
 	await writeLines(files.clockguardDenyMode, [normalized]);
-	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
-	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
-		|| !!(lastSnapshot.clockguardModuleText || "").trim()
-		|| !!$("#clockguardEnableInput")?.checked;
+	const state = await readClockguardApplyState();
+	const shouldApply = state.confEnabled;
 	try {
 		if (shouldApply) {
-			await applyClockguardWithReceipt(expectedAction, normalized);
+			await applyClockguardWithReceipt(state.action, normalized);
 		}
 	} finally {
 		await refreshConfig().catch(() => {});
@@ -4571,14 +4709,11 @@ async function setClockguardDenyMode(mode) {
 async function saveClockguardTargetComms() {
 	const normalized = normalizeClockguardComms($("#clockguardTargetCommsInput")?.value || "");
 	await writeLines(files.clockguardTargetComms, normalized ? [normalized] : []);
-	const expectedAction = normalizeClockguardActionMode(lastSnapshot.clockguardActionModeText);
-	const expectedDeny = normalizeClockguardDenyMode(lastSnapshot.clockguardDenyModeText);
-	const shouldApply = parseBoolish(lastSnapshot.clockguardConfText, false)
-		|| !!(lastSnapshot.clockguardModuleText || "").trim()
-		|| !!$("#clockguardEnableInput")?.checked;
+	const state = await readClockguardApplyState();
+	const shouldApply = state.confEnabled;
 	try {
 		if (shouldApply) {
-			await applyClockguardWithReceipt(expectedAction, expectedDeny);
+			await applyClockguardWithReceipt(state.action, state.deny);
 		}
 	} finally {
 		await refreshConfig().catch(() => {});
@@ -4825,6 +4960,7 @@ async function refreshConfig() {
 	await Promise.all([
 		refreshTargetProbe(),
 		appDirectory?.reloadStored(),
+		refreshClockguardHideSysfs(),
 	]);
 	if (seq !== configRefreshSeq) return;
 	updateSummary(lastSnapshot);
@@ -6481,6 +6617,10 @@ $("#procguardEnableInput").addEventListener("change", () => {
 $("#clockguardEnableInput")?.addEventListener("change", () => {
 	const enable = $("#clockguardEnableInput").checked;
 	runAction(enable ? t("正在启用跨进程 CPU 时钟防护...") : t("正在停用跨进程 CPU 时钟防护..."), () => setClockguardEnabled(enable)).catch(() => refreshConfig());
+});
+$("#clockguardHideSysfsInput")?.addEventListener("change", () => {
+	const enable = $("#clockguardHideSysfsInput").checked;
+	runAction(enable ? t("正在开启 ClockGuard sysfs 隐藏...") : t("正在关闭 ClockGuard sysfs 隐藏..."), () => setClockguardHideSysfs(enable)).catch(() => refreshConfig());
 });
 for (const radio of $$('input[name="clockguardActionMode"]')) {
 	radio.addEventListener("change", () => runAction(t("正在切换防护策略..."), () => setClockguardActionMode(radio.value)).catch(() => refreshConfig()));
