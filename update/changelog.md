@@ -1,3 +1,31 @@
+# PathMask 2.9.4
+
+## 简体中文
+
+- **修复逐应用黑名单开机只加载部分规则的竞态（#38）**：此前 `service.sh` 在 `rule_mode=deny` 开机等待期间只要 `APP_PROFILE_COUNT > 0` 就会立即跳出循环并提交规则；当 `/storage/emulated/0`（FUSE）在 `pm_compile_app_profiles` 扫描中途才完成挂载，或配置中同时存在早/晚就绪路径时，前半段或晚挂载规则会被静默丢弃。现在 `app-profiles.sh` 在 `check_mode=2` 中统计缺失字面量路径、未满足的 `any:<group>:` 分组以及单次扫描内的通配符命中/未命中分裂（`APP_PROFILE_MISSING_COUNT`），`service.sh` 会等到全部目标就绪或 `WAIT_DEADLINE` 超时后再加载（超时临界点发生中途挂载时追加一次重编译兜底），同时在 `boot_state` 中记录 `waiting-packages` / `waiting-targets`、`skipped-targets-missing` 与 `profile_missing=`，WebUI 主页同步展示中英文告警。
+- **ClockGuard 防检测加固与 sysfs 默认隐藏（#37）**：针对普通 App 检测视角加固跨进程 CPU 时钟路径，排除 App / isolated / 同 UID 自造目标，新增跨进程线程 `timer` 与 `clock_nanosleep` 虚拟化，保护活目标槽位不被 LRU 淘汰，收敛 block/syscall 错误码并移除跨时钟数值钳位；默认通过独立的 PathMask `app_hide_path` 规则向应用隐藏 `/sys/module/clockguard` 与 `/sys/module/pathmask`（含 module notifier 自动清理与降级显式报告）。
+- **ClockGuard 命中诊断日志与新装默认值更新（#37）**：新增默认关闭的 `hit_log` / `hit_log_seq`（匹配/未匹配独立限频）；新安装默认 `deny_mode` 调整为 `einval`，默认 `target_comms` 扩展增加 `sui,daemon,busybox`（既有设备的持久化配置不会被自动覆盖）。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.4 / versionCode 64。
+
+### 验证与升级
+
+- 本版已通过本地与 CI 全量测试：Shell 打包与依赖检查、`test-clockguard-hide.sh`、逐应用规则回归测试（含 6 项开机等待与中途挂载竞态用例）、PowerShell 打包测试（15/15）、WebUI 无头冒烟测试（69/69）与 i18n 翻译覆盖（834 条）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机刷入并重启验证：开机解锁后 4/4 条 `/storage/emulated/0/...` 逐应用规则全部提交生效（4 个目标 UID 均返回 `ENOENT`，对照 UID 正常可见），`clockguard`（`posix_cpu` 7 hooks）与 `app_hide_path`（`/sys/module/clockguard,/sys/module/pathmask`）均正常生效且 `missed=0`。
+- 内核模块（`pathmask.ko` 与 `clockguard.ko`）均有改动，请完整更新模块并重启。与 2.9.3 配置兼容，无需迁移。
+
+## English
+
+- **Fix boot-time race dropping part of per-app blacklist rules (#38)**: previously `service.sh` broke out of the boot wait loop in `rule_mode=deny` as soon as `APP_PROFILE_COUNT > 0`. When `/storage/emulated/0` (FUSE) finished mounting mid-pass during `pm_compile_app_profiles`, or when early and late paths were mixed in `app_profiles.conf`, earlier or late-mounted rules were silently omitted. `app-profiles.sh` now tracks missing literal paths, unsatisfied `any:<group>:` groups, and mid-pass wildcard hit/miss splits in `APP_PROFILE_MISSING_COUNT`; `service.sh` keeps waiting until all targets resolve or `WAIT_DEADLINE` expires (with a final recompile pass on deadline-edge partial compiles), writes `waiting-packages` / `waiting-targets` / `skipped-targets-missing` / `profile_missing=` to `boot_state`, and the WebUI surfaces missing-at-load warnings on the home page.
+- **ClockGuard anti-detection hardening and default sysfs hiding (#37)**: hardens cross-process CPU clock hooks against unprivileged probes by excluding app / isolated / same-UID targets, adding cross-process thread timer and `clock_nanosleep` virtualization, preventing live target slots from LRU eviction, converging block/syscall error behavior, and removing cross-clock clamping; hides `/sys/module/clockguard` and `/sys/module/pathmask` from apps by default through independent PathMask `app_hide_path` rules with module-notifier cleanup and explicit degraded reporting.
+- **ClockGuard hit diagnostics and updated defaults for fresh installs (#37)**: adds opt-in `hit_log` / `hit_log_seq` diagnostics with separate matched/unmatched rate limits; fresh installs now default `deny_mode` to `einval` and extend `target_comms` with `sui,daemon,busybox` (existing persisted configs are preserved untouched).
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.4 / versionCode 64.
+
+### Validation and upgrading
+
+- Passed full local and CI verification: shell build/packaging tests, `test-clockguard-hide.sh`, per-app profile tests (including 6 new boot-wait and mid-pass mount race cases), PowerShell packaging tests (15/15), WebUI headless smoke tests (69/69), and i18n coverage (834 entries); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified after flashing and rebooting on a OnePlus 13 (`android15-6.6`, KernelSU): all 4/4 `/storage/emulated/0/...` per-app rules committed and enforced on unlock (all 4 target UIDs receive `ENOENT`, control UID still sees the directory), `clockguard` (`posix_cpu`, 7 hooks) and `app_hide_path` (`/sys/module/clockguard,/sys/module/pathmask`) active with `missed=0`.
+- Both `pathmask.ko` and `clockguard.ko` changed, so flash the full module zip and reboot. Configurations from 2.9.3 require no migration.
+
 # PathMask 2.9.3
 
 ## 简体中文
