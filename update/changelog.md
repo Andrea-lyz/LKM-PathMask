@@ -1,3 +1,35 @@
+# PathMask 2.9.5
+
+## 简体中文
+
+- **修复 `cg_sleeper` 永久 D 态引发的开机后无限重启（#40）**：`clockguard` 的 `cg_sleeper` 内核线程此前通过 `wait_event()` 永久处于 `TASK_UNINTERRUPTIBLE`（D 态）。全系列 GKI 内核（5.10–6.18）均开启 `CONFIG_DETECT_HUNG_TASK`，在启用 `hung_task_panic=1`、`llkd` 或 OEM D 态看门狗的设备上，开机加载模块约 1–2 分钟后必触发 `hung_task` 内核 panic 并反复重启；且因崩溃发生在 `boot_completed` 之后，KernelSU 的防卡米安全模式不会介入。现改为 `wait_event_idle()`（`TASK_IDLE`）：`khungtaskd` 与 `llkd` 均显式跳过该状态，不计入 load average，`kthread_stop()` 唤醒退出不受影响。
+- **跨进程按线程时钟读取改为虚拟化返回**：freeze 模式下，命中目标的跨进程**按线程** CPU 时钟读取会在入口重定向到 `cg_sleeper` 的永不前进的进程时钟（与 `timer_create()` / `clock_nanosleep()` 已有的 `cg_sleeper_clock()` 虚拟化一致）；原生 `pid_for_clock()` 因 `same_thread_group` 限制对跨进程按线程读取返回 `-EINVAL`，此前该错误会直接穿透给调用方。按进程时钟读取保持原生路径（组长正常采样，非组长保留结构性的 `-EINVAL`）。
+- **PathMask module notifier 注册与卸载加固**：仅在 `register_module_notifier` 与 `unregister_module_notifier` 两个符号同时解析成功时才注册 notifier，避免半解析导致卸载或初始化回滚时在 `module_notify_list` 留下悬空指针（UAF）；卸载路径的 `WARN_ON` 改为记录日志并清理状态的辅助函数，失败不再能在 `panic_on_warn` 内核上直接 panic。
+- **原子上下文用户拷贝加固**：`getdents_exit()` 与 `sys_openat2_entry()` 在 kretprobe 原子上下文中改用 `access_ok` + `pagefault_disable()` + `raw_copy_from_user/to_user()`（与 `clockguard.c` 一致）；`clockguard_hide_sysfs=1` 默认开启后所有 App 的 `/sys/module` 列表都会经过 `getdents_exit()`，开启 `CONFIG_DEBUG_ATOMIC_SLEEP` 的内核不再报告 `sleeping function called from invalid context`。
+- **`service.sh` 失败保护前置**：开机 fail guard 现在在加载伴随模块（`clockguard.ko` / `procguard.ko`）**之前**评估，且伴随模块的加载失败同样计入连续失败计数——某个伴随模块每个开机都失败时会最终停止加载，而不是每次开机无限重试；WebUI 热重载（`PATHMASK_RESET_FAIL_GUARD=1`）仍是恢复途径。
+- **QEMU 冒烟回归断言**：`tools/qemu-smoke/init` 新增断言，通过 `/proc/*/comm` 找到 `cg_sleeper` 并确认 `/proc/<pid>/status` 显示 `I (idle)` 而非 `D`，未来回归到普通 `wait_event()` 会立即导致测试失败。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.5 / versionCode 65。
+
+### 验证与升级
+
+- 本版已通过全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的 DDK 编译（0 warning / 0 error）、本地 Shell 回归测试（打包工具、逐应用规则、`test-clockguard-hide.sh` 10/10、fail-guard 场景 12/12），以及 QEMU 冒烟测试：7 个 GKI KMI 与一加 13 实机 boot 镜像（`boot_a.img`，`6.6.127-android15` GKI，LZ4 解压后）均 **411 项通过 / 0 失败**（`android12-5.10` 为 404/0，含 7 项既有 skip）。
+- 尚未在真机刷入确认；建议更新后重启并观察开机 2 分钟以上是否稳定（若 2.9.4 在你的设备上复现无限重启，本版已根除该原因）。内核模块（`pathmask.ko` 与 `clockguard.ko`）均有改动，请完整更新模块并重启。与 2.9.4 配置兼容，无需迁移。
+
+## English
+
+- **Fix infinite reboot loop caused by `cg_sleeper` staying in D state (#40)**: ClockGuard's `cg_sleeper` kthread previously slept in `TASK_UNINTERRUPTIBLE` (D state) via `wait_event()`. All GKI kernels (5.10–6.18) ship with `CONFIG_DETECT_HUNG_TASK=y`; on devices with `hung_task_panic=1`, `llkd`, or an OEM D-state watchdog enabled, loading the module panicked with `hung_task` roughly 1–2 minutes after boot and reboot-looped — and because the crash happens after `boot_completed`, KernelSU's safe mode never engages. It now parks via `wait_event_idle()` (`TASK_IDLE`): both `khungtaskd` and `llkd` explicitly skip that state, it is excluded from load average, and `kthread_stop()` still wakes it for exit.
+- **Virtualize matched cross-process per-thread clock reads**: in freeze mode, cross-process *per-thread* CPU clock reads from matched targets are redirected at entry to the sleeper kthread's never-advancing process clock (the same `cg_sleeper_clock()` virtualization `timer_create()` / `clock_nanosleep()` already use). Native `pid_for_clock()` rejects cross-process per-thread reads with `-EINVAL` (same_thread_group requirement) and the error used to pass straight through to the caller. Process-clock reads keep the native path: leaders sample fine and non-leaders keep their structural `-EINVAL`.
+- **Harden PathMask module notifier registration and teardown**: the notifier is registered only when both `register_module_notifier` and `unregister_module_notifier` resolve — a half-resolved pair would leave a dangling entry on `module_notify_list` after rmmod or an init rollback. The `WARN_ON()` unregister calls are replaced with a helper that logs and clears state, so a failure can no longer panic `panic_on_warn` kernels during rollback or rmmod.
+- **Atomic-context user copies hardened**: `getdents_exit()` and `sys_openat2_entry()` now use `access_ok()` + `pagefault_disable()` + `raw_copy_from/to_user()` inside kretprobe atomic context, matching `clockguard.c`. With `clockguard_hide_sysfs=1` routing all app `/sys/module` listings through `getdents_exit()`, `CONFIG_DEBUG_ATOMIC_SLEEP` kernels no longer report `sleeping function called from invalid context`.
+- **`service.sh` fail guard evaluated earlier**: the boot fail guard is now evaluated *before* any companion insmod (`clockguard.ko` / `procguard.ko`), and companion load failures feed the same consecutive-failure counter — a companion that fails on every boot eventually stops being loaded instead of being retried forever. WebUI hot reload (`PATHMASK_RESET_FAIL_GUARD=1`) remains the recovery path.
+- **QEMU smoke regression assertion**: `tools/qemu-smoke/init` now locates `cg_sleeper` via `/proc/*/comm` and asserts `/proc/<pid>/status` reports `I (idle)` rather than `D`, so any future regression back to plain `wait_event()` fails the suite immediately.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.5 / versionCode 65.
+
+### Validation and upgrading
+
+- Passed DDK builds for all 8 KMIs (`android12-5.10` through `android17-6.18`) with 0 warnings / 0 errors, local shell regression suites (packaging tools, per-app profiles, `test-clockguard-hide.sh` 10/10, fail-guard scenarios 12/12), and QEMU smoke tests: 7 GKI KMIs plus a OnePlus 13 stock boot image (`boot_a.img`, `6.6.127-android15` GKI, LZ4-decompressed) all pass **411/0** (`android12-5.10`: 404/0 with 7 pre-existing skips).
+- Not yet confirmed on a physical device; after updating, reboot and watch for stability beyond the first 2 minutes (if 2.9.4 reboot-looped on your device, this release removes the root cause). Both `pathmask.ko` and `clockguard.ko` changed, so flash the full module zip and reboot. Configurations from 2.9.4 require no migration.
+
 # PathMask 2.9.4
 
 ## 简体中文

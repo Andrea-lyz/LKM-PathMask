@@ -1,6 +1,6 @@
 {
-    "version":  "2.9.4",
-    "versionCode":  64,
-    "zipUrl":  "https://github.com/Andrea-lyz/LKM-PathMask/releases/download/v2.9.4/android13-5.10_pathmask-ksu.zip",
+    "version":  "2.9.5",
+    "versionCode":  65,
+    "zipUrl":  "https://github.com/Andrea-lyz/LKM-PathMask/releases/download/v2.9.5/android13-5.10_pathmask-ksu.zip",
     "changelog":  "https://raw.githubusercontent.com/Andrea-lyz/LKM-PathMask/main/update/changelog.md"
 }

@@ -6,13 +6,16 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.4** (versionCode **64**). This release hardens
-ClockGuard against unprivileged detection (cross-process timer/nanosleep
-virtualization, default sysfs hiding via independent PathMask app-hide rules,
-opt-in hit diagnostics, and updated defaults for new installs; #37) and fixes a
-boot-time race where per-app blacklist mode could exit early and load only part
-of its rules while `/storage/emulated/0` FUSE storage was mounting, surfacing
-any remaining timeout-missing paths in `boot_state` and the WebUI (#38).
+Current release: **v2.9.5** (versionCode **65**). This hotfix release fixes
+the v2.9.4 infinite-reboot root cause (#40): ClockGuard's `cg_sleeper` kthread
+slept in `TASK_UNINTERRUPTIBLE` (D state), which `khungtaskd` / `llkd` / OEM
+D-state watchdogs can panic on when `hung_task_panic=1`, reboot-looping the
+device 1–2 minutes after boot. It now sleeps in `TASK_IDLE`; matched
+cross-process per-thread clock reads are virtualized instead of leaking
+`-EINVAL`; PathMask registers its module notifier only when both register and
+unregister symbols resolve and uses atomic-safe raw user copies in
+`getdents_exit` / `sys_openat2_entry`; and `service.sh` evaluates the boot
+fail guard before loading companion modules.
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer

@@ -171,7 +171,7 @@ const RULES = [
 	["getenforce", () => "Enforcing"],
 	["dmesg", () => DMESG],
 	["logcat", () => "10-05 12:00:01.000  1234  1234 I pathmask: service.sh start\n"],
-	["grep '^version='", () => "version=2.9.4"],
+	["grep '^version='", () => "version=2.9.5"],
 	["date +%s", () => String(FIXED_EPOCH)],
 	["pm list packages", () => PACKAGES.user
 		.concat(PACKAGES.system)

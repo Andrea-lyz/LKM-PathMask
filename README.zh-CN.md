@@ -2,11 +2,13 @@
 
 PathMask 是一个 Android GKI/arm64 内核模块演示项目。它可以把指定路径在指定 App 面前伪装成“不存在”。请只在你自己的设备或你有明确授权的设备上测试。
 
-当前版本：**v2.9.4**（versionCode **64**）。本版对 ClockGuard 实施防检测加固
-（跨进程 timer / nanosleep 虚拟化、通过独立 PathMask 规则默认隐藏 sysfs 痕迹、
-默认关闭的命中诊断日志与新装默认值更新，#37），并修复逐应用黑名单开机等待竞态
-导致 `/storage/emulated/0` FUSE 挂载期间只加载部分规则的问题，同时在 `boot_state`
-与 WebUI 中显式报告超时缺失路径（#38）。
+当前版本：**v2.9.5**（versionCode **65**）。本版为热修复版本，修复 2.9.4 无限重启的
+根因（#40）：ClockGuard 的 `cg_sleeper` 内核线程此前永久处于 `TASK_UNINTERRUPTIBLE`
+（D 态），在启用 `hung_task_panic=1` 或 `llkd` / OEM D 态看门狗的设备上会于开机
+约 1–2 分钟后触发内核 panic 并反复重启。现改为 `TASK_IDLE` 休眠；命中的跨进程
+按线程时钟读取改为虚拟化返回而不再泄漏 `-EINVAL`；PathMask 仅在注册/注销
+notifier 两个符号同时解析成功时才注册，`getdents_exit` 与 `sys_openat2_entry`
+改用原子安全的 raw 用户拷贝；`service.sh` 在加载伴随模块前先评估开机失败保护。
 完整说明见[更新日志](update/changelog.md)。
 
 ## ⚠️ 重要提示
