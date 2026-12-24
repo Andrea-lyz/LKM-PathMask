@@ -1916,24 +1916,6 @@ if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" != "1" ] && [ "$REQUIRE_RELOAD_RECEIPT"
 fi
 write_boot_state "init" "" ""
 
-# Companion settings are independent of whether PathMask has any paths.
-if procguard_enabled && ! load_procguard; then
-	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
-fi
-
-CLOCKGUARD_HIDE_ACTIVE=0
-if clockguard_enabled; then
-	if ! load_clockguard; then
-		log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
-	elif clockguard_hide_sysfs_enabled && grep -q '^clockguard ' /proc/modules 2>/dev/null; then
-		CLOCKGUARD_HIDE_ACTIVE=1
-	fi
-fi
-APP_HIDE_PATH=""
-if [ "$CLOCKGUARD_HIDE_ACTIVE" = "1" ]; then
-	APP_HIDE_PATH="$(clockguard_hide_paths)"
-fi
-
 if [ -n "${PATHMASK_LOAD_FAIL_LIMIT:-}" ]; then
 	LOAD_FAIL_LIMIT="$PATHMASK_LOAD_FAIL_LIMIT"
 fi
@@ -1949,9 +1931,35 @@ if [ "${PATHMASK_RESET_FAIL_GUARD:-0}" = "1" ]; then
 	log_i "reset load failure guard"
 fi
 
+# The fail guard must be evaluated before any companion insmod: companions
+# share the boot-critical path, so a tripped guard has to keep clockguard and
+# procguard out as well, not just pathmask.
 if should_skip_after_load_failures; then
 	write_boot_state "skipped-fail-guard" "consecutive insmod failures" ""
 	exit 0
+fi
+
+# Companion settings are independent of whether PathMask has any paths.
+# Their insmod failures feed the same fail guard so a companion that fails
+# on every boot eventually stops being loaded instead of being retried
+# forever.
+if procguard_enabled && ! load_procguard; then
+	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
+	record_load_failure "load failed: $PROC_GUARD_KO_PATH"
+fi
+
+CLOCKGUARD_HIDE_ACTIVE=0
+if clockguard_enabled; then
+	if ! load_clockguard; then
+		log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
+		record_load_failure "load failed: $CLOCK_GUARD_KO_PATH"
+	elif clockguard_hide_sysfs_enabled && grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+		CLOCKGUARD_HIDE_ACTIVE=1
+	fi
+fi
+APP_HIDE_PATH=""
+if [ "$CLOCKGUARD_HIDE_ACTIVE" = "1" ]; then
+	APP_HIDE_PATH="$(clockguard_hide_paths)"
 fi
 
 # Read wait_seconds and perform the boot settle delay before any one-time
