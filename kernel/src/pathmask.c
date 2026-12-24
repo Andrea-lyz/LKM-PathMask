@@ -2218,12 +2218,25 @@ static int sys_openat2_entry(struct kretprobe_instance *ri,
 
 	if (active_write_policy == WRITE_OP_EACCES && user_regs) {
 		u64 how_flags = 0;
+		unsigned long not_copied;
+		const void __user *how = (const void __user *)user_regs->regs[2];
 
-		if (!copy_from_user(&how_flags,
-				    (const void __user *)user_regs->regs[2],
-				    sizeof(how_flags)) &&
-		    (how_flags & O_CREAT))
-			d->err = -EACCES;
+		/*
+		 * Syscall-fallback entry probes run in atomic context: never
+		 * fault in the user page here (CONFIG_DEBUG_ATOMIC_SLEEP would
+		 * report "sleeping function called from invalid context").
+		 * The native syscall reads open_how right after this probe, so
+		 * the page is normally resident; if the raw copy comes up
+		 * short, keep -ENOENT rather than guessing the flags.
+		 */
+		if (access_ok(how, sizeof(how_flags))) {
+			pagefault_disable();
+			not_copied = raw_copy_from_user(&how_flags, how,
+							 sizeof(how_flags));
+			pagefault_enable();
+			if (!not_copied && (how_flags & O_CREAT))
+				d->err = -EACCES;
+		}
 	}
 
 	return 0;
