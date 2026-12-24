@@ -1603,6 +1603,10 @@ static int cg_classify_cpu_clock(u32 raw, enum cg_probe_kind kind,
 	return 1;
 }
 
+/* Defined near the sleeper kthread; needed here for the per-thread
+ * cross-process read redirection below. */
+static clockid_t cg_sleeper_clock(u8 which);
+
 static int cg_posix_get_entry(struct kretprobe_instance *ri,
 			      struct pt_regs *regs)
 {
@@ -1613,8 +1617,25 @@ static int cg_posix_get_entry(struct kretprobe_instance *ri,
 	rc = cg_classify_cpu_clock((u32)regs->regs[0], CG_PROBE_GETTIME64, d,
 				   (struct timespec64 *)regs->regs[1], NULL,
 				   &neutralize);
-	if (neutralize)
+	if (neutralize) {
 		regs->regs[0] = CG_INVALID_CPUCLOCK;
+	} else if (rc == 0 && d->action == CG_DATA_FREEZE && d->perthread &&
+		   READ_ONCE(cg_sleeper_pid) > 0) {
+		/*
+		 * Top2: a cross-process per-thread clock read is natively
+		 * rejected (-EINVAL: pid_for_clock() requires the target to
+		 * share the caller's thread group), so a matched freeze
+		 * target would leak the native error instead of the frozen
+		 * snapshot.  Re-point the read at the sleeper kthread's
+		 * never-advancing process clock -- the same virtualization
+		 * timer_create() and clock_nanosleep() already get via
+		 * cg_sleeper_clock() -- and let cg_clock_exit() overwrite
+		 * the kernel buffer with the frozen snapshot.  Process-clock
+		 * reads keep the native path: leaders sample fine and
+		 * non-leaders keep their structural -EINVAL (P1 #1b).
+		 */
+		regs->regs[0] = (u64)(u32)cg_sleeper_clock(d->which);
+	}
 	return rc;
 }
 
@@ -1633,7 +1654,6 @@ static int cg_posix_getres_entry(struct kretprobe_instance *ri,
 }
 
 /* Helper prototypes; implementations live near the freeze-cache code. */
-static clockid_t cg_sleeper_clock(u8 which);
 static bool cg_timer_map_find_locked(struct k_itimer *timer,
 				     struct cg_timer_map_entry *out);
 static void cg_timer_map_insert(struct k_itimer *timer,
@@ -2199,10 +2219,21 @@ static int cg_clock_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
  * sampling and snapshot ensure.
  */
 
-/* Permanently sleeping kthread whose CPU clock never advances. */
+/*
+ * Permanently sleeping kthread whose CPU clock never advances.
+ *
+ * wait_event_idle() parks the thread in TASK_IDLE (TASK_UNINTERRUPTIBLE |
+ * TASK_NOLOAD) instead of plain TASK_UNINTERRUPTIBLE.  A permanent D-state
+ * kthread is reported by khungtaskd after hung_task_timeout_secs and can
+ * panic the kernel when hung_task_panic=1 (llkd.rc sets this on many
+ * devices), and llkd/OEM D-state watchdogs react the same way; TASK_IDLE
+ * tasks are skipped by both and are excluded from the load average.
+ * kthread_stop() still wakes the thread: wake_up_process() matches
+ * TASK_NORMAL, which overlaps TASK_IDLE's UNINTERRUPTIBLE bit.
+ */
 static int cg_sleeper_fn(void *unused)
 {
-	wait_event(cg_sleeper_wq, kthread_should_stop());
+	wait_event_idle(cg_sleeper_wq, kthread_should_stop());
 	return 0;
 }
 

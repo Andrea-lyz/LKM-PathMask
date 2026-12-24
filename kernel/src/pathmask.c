@@ -447,7 +447,13 @@ static char *__nocfi pm_invoke_d_path(const struct path *path, char *buf,
 
 static int __nocfi pm_invoke_register_module_notifier(struct notifier_block *nb)
 {
-	if (!pm_register_module_notifier_fn)
+	/*
+	 * Register only when the matching unregister helper resolved as
+	 * well.  Registering with only half of the pair would leave a
+	 * dangling entry on module_notify_list after rmmod or an init
+	 * rollback, because the unregister side would be a no-op.
+	 */
+	if (!pm_register_module_notifier_fn || !pm_unregister_module_notifier_fn)
 		return -ENOENT;
 	return pm_register_module_notifier_fn(nb);
 }
@@ -1551,6 +1557,27 @@ static struct notifier_block pm_module_nb = {
 	.notifier_call = pm_module_notifier,
 };
 
+/*
+ * Drop the module notifier without WARN_ON: a failure here must never turn
+ * into a panic on panic_on_warn kernels during init rollback or rmmod.
+ * Registration requires both notifier symbols (see
+ * pm_invoke_register_module_notifier), so a registered notifier always has a
+ * callable unregister helper; a failure can only come from the kernel
+ * rejecting the unregister itself, which is logged and otherwise ignored.
+ */
+static void pm_module_notifier_unregister(void)
+{
+	int ret;
+
+	if (!pm_module_nb_registered)
+		return;
+	ret = pm_invoke_unregister_module_notifier(&pm_module_nb);
+	if (ret)
+		pr_warn(PM_LOG_PREFIX
+			"unregister_module_notifier failed: %d\n", ret);
+	pm_module_nb_registered = false;
+}
+
 static int pm_app_hide_path_set(const char *val, const struct kernel_param *kp)
 {
 	char *canon;
@@ -2191,12 +2218,25 @@ static int sys_openat2_entry(struct kretprobe_instance *ri,
 
 	if (active_write_policy == WRITE_OP_EACCES && user_regs) {
 		u64 how_flags = 0;
+		unsigned long not_copied;
+		const void __user *how = (const void __user *)user_regs->regs[2];
 
-		if (!copy_from_user(&how_flags,
-				    (const void __user *)user_regs->regs[2],
-				    sizeof(how_flags)) &&
-		    (how_flags & O_CREAT))
-			d->err = -EACCES;
+		/*
+		 * Syscall-fallback entry probes run in atomic context: never
+		 * fault in the user page here (CONFIG_DEBUG_ATOMIC_SLEEP would
+		 * report "sleeping function called from invalid context").
+		 * The native syscall reads open_how right after this probe, so
+		 * the page is normally resident; if the raw copy comes up
+		 * short, keep -ENOENT rather than guessing the flags.
+		 */
+		if (access_ok(how, sizeof(how_flags))) {
+			pagefault_disable();
+			not_copied = raw_copy_from_user(&how_flags, how,
+							 sizeof(how_flags));
+			pagefault_enable();
+			if (!not_copied && (how_flags & O_CREAT))
+				d->err = -EACCES;
+		}
 	}
 
 	return 0;
@@ -2757,8 +2797,23 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	kbuf = kmalloc(ret, GFP_ATOMIC);
 	if (!kbuf)
 		return 0;
-	if (copy_from_user(kbuf, d->dirent, ret))
+	/*
+	 * kretprobe handlers run in atomic context (preemption disabled),
+	 * so copy_from_user()/copy_to_user() must never fault in user pages
+	 * here -- that would trip CONFIG_DEBUG_ATOMIC_SLEEP ("sleeping
+	 * function called from invalid context").  The dirent buffer was
+	 * just written by the getdents64 syscall itself, so its pages are
+	 * resident; use raw copies with pagefaults disabled and simply skip
+	 * filtering for this call if a page is unexpectedly not present.
+	 */
+	if (!access_ok(d->dirent, ret))
 		goto out;
+	pagefault_disable();
+	if (raw_copy_from_user(kbuf, d->dirent, ret)) {
+		pagefault_enable();
+		goto out;
+	}
+	pagefault_enable();
 
 	prev = NULL;
 	bpos = 0;
@@ -2797,7 +2852,12 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	rcu_read_unlock();
 
 	if (modified) {
-		if (copy_to_user(d->dirent, kbuf, new_len))
+		unsigned long not_copied;
+
+		pagefault_disable();
+		not_copied = raw_copy_to_user(d->dirent, kbuf, new_len);
+		pagefault_enable();
+		if (not_copied)
 			pr_warn_ratelimited(PM_LOG_PREFIX "copy_to_user failed\n");
 		else
 			regs->regs[0] = new_len;
@@ -3437,10 +3497,7 @@ static int __init pathmask_init(void)
 				pm_app_hide_ready = false;
 				(void)pm_app_hide_apply_locked("");
 				mutex_unlock(&pm_app_rules_lock);
-				if (pm_module_nb_registered) {
-					WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
-					pm_module_nb_registered = false;
-				}
+				pm_module_notifier_unregister();
 				return -ENOMEM;
 			}
 			ret = pm_app_hide_apply_locked(requested);
@@ -3448,10 +3505,7 @@ static int __init pathmask_init(void)
 				pm_app_hide_ready = false;
 				(void)pm_app_hide_apply_locked("");
 				mutex_unlock(&pm_app_rules_lock);
-				if (pm_module_nb_registered) {
-					WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
-					pm_module_nb_registered = false;
-				}
+				pm_module_notifier_unregister();
 				pr_err(PM_LOG_PREFIX "cannot resolve app-hide targets %s: %d\n",
 				       requested, ret);
 				kfree(requested);
@@ -3488,10 +3542,7 @@ static int __init pathmask_init(void)
 		pr_err(PM_LOG_PREFIX
 		       "register_kretprobe(inode_permission) failed: %d\n",
 		       ret);
-		if (pm_module_nb_registered) {
-			WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
-			pm_module_nb_registered = false;
-		}
+		pm_module_notifier_unregister();
 		mutex_lock(&pm_app_rules_lock);
 		pm_app_hide_ready = false;
 		(void)pm_app_hide_apply_locked("");
@@ -3511,10 +3562,7 @@ static int __init pathmask_init(void)
 		       "register_kretprobe(vfs_getattr) failed: %d\n",
 		       ret);
 		unregister_kretprobe(&kp_inode_perm);
-		if (pm_module_nb_registered) {
-			WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
-			pm_module_nb_registered = false;
-		}
+		pm_module_notifier_unregister();
 		mutex_lock(&pm_app_rules_lock);
 		pm_app_hide_ready = false;
 		(void)pm_app_hide_apply_locked("");
@@ -3599,10 +3647,7 @@ static void __exit pathmask_exit(void)
 {
 	unsigned long total_missed = pm_missed_total();
 
-	if (pm_module_nb_registered) {
-		WARN_ON(pm_invoke_unregister_module_notifier(&pm_module_nb));
-		pm_module_nb_registered = false;
-	}
+	pm_module_notifier_unregister();
 	mutex_lock(&pm_app_rules_lock);
 	pm_app_rules_ready = false;
 	pm_app_hide_ready = false;

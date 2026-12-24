@@ -212,6 +212,33 @@ if [ -f /clockguard.ko ]; then
 			fail "clockguard default target_comms=$TCOMMS"
 		fi
 
+		# Regression guard (#40): cg_sleeper must park in TASK_IDLE
+		# ("I (idle)"), not TASK_UNINTERRUPTIBLE ("D (disk sleep)").
+		# A permanent D-state kthread is reported by khungtaskd after
+		# hung_task_timeout_secs and panics the kernel when
+		# hung_task_panic=1 (llkd.rc) — the v2.9.4 infinite-reboot
+		# root cause.  wait_event_idle() keeps it idle instead.
+		CG_SLEEPER_PID=""
+		for c in /proc/[0-9]*/comm; do
+			[ "$(cat "$c" 2>/dev/null)" = "cg_sleeper" ] || continue
+			CG_SLEEPER_PID="${c#/proc/}"
+			CG_SLEEPER_PID="${CG_SLEEPER_PID%/comm}"
+			break
+		done
+		if [ -n "$CG_SLEEPER_PID" ]; then
+			CG_STATE_LINE=$(grep '^State:' "/proc/$CG_SLEEPER_PID/status" 2>/dev/null | head -1)
+			case "$CG_STATE_LINE" in
+				*"(idle)"*)
+					pass "cg_sleeper in TASK_IDLE (pid=$CG_SLEEPER_PID:$CG_STATE_LINE)"
+					;;
+				*)
+					fail "cg_sleeper not idle (pid=$CG_SLEEPER_PID:$CG_STATE_LINE)"
+					;;
+			esac
+		else
+			fail "cg_sleeper kthread not found in /proc"
+		fi
+
 		if /bin/clockguard-smoke --mode=freeze; then
 			pass "clockguard-smoke freeze"
 		else
