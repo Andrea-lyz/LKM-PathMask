@@ -200,6 +200,7 @@ static cg_pid_task_t cg_pid_task_fn;
 static cg_task_pid_nr_ns_t cg_task_pid_nr_ns_fn;
 static cg_posix_cpu_clock_get_t cg_posix_cpu_clock_get_fn;
 static bool cg_thread_lookup_ready;
+static bool cg_native_cross_proc_thread_ok;
 
 static bool block_cross_proc = true;
 static int cg_action_mode = CG_ACT_MODE_FREEZE;
@@ -1517,9 +1518,12 @@ static bool cg_resolve_target(u32 raw, struct cg_target_info *ti)
 				       tu == __kuid_val(current_euid());
 			ti->matched = cg_task_matches_target(task);
 			/* Whether the native kernel would return success:
-			 * per-thread clocks need any live task, process
-			 * clocks need a thread-group leader. */
-			ti->native_ok = perthread || thread_group_leader(task);
+			 * process clocks need a thread-group leader; cross-
+			 * process per-thread clocks depend on whether the
+			 * running kernel enforces same_thread_group(). */
+			ti->native_ok = perthread ?
+				cg_native_cross_proc_thread_ok :
+				thread_group_leader(task);
 		}
 	}
 	rcu_read_unlock();
@@ -1603,10 +1607,6 @@ static int cg_classify_cpu_clock(u32 raw, enum cg_probe_kind kind,
 	return 1;
 }
 
-/* Defined near the sleeper kthread; needed here for the per-thread
- * cross-process read redirection below. */
-static clockid_t cg_sleeper_clock(u8 which);
-
 static int cg_posix_get_entry(struct kretprobe_instance *ri,
 			      struct pt_regs *regs)
 {
@@ -1617,25 +1617,8 @@ static int cg_posix_get_entry(struct kretprobe_instance *ri,
 	rc = cg_classify_cpu_clock((u32)regs->regs[0], CG_PROBE_GETTIME64, d,
 				   (struct timespec64 *)regs->regs[1], NULL,
 				   &neutralize);
-	if (neutralize) {
+	if (neutralize)
 		regs->regs[0] = CG_INVALID_CPUCLOCK;
-	} else if (rc == 0 && d->action == CG_DATA_FREEZE && d->perthread &&
-		   READ_ONCE(cg_sleeper_pid) > 0) {
-		/*
-		 * Top2: a cross-process per-thread clock read is natively
-		 * rejected (-EINVAL: pid_for_clock() requires the target to
-		 * share the caller's thread group), so a matched freeze
-		 * target would leak the native error instead of the frozen
-		 * snapshot.  Re-point the read at the sleeper kthread's
-		 * never-advancing process clock -- the same virtualization
-		 * timer_create() and clock_nanosleep() already get via
-		 * cg_sleeper_clock() -- and let cg_clock_exit() overwrite
-		 * the kernel buffer with the frozen snapshot.  Process-clock
-		 * reads keep the native path: leaders sample fine and
-		 * non-leaders keep their structural -EINVAL (P1 #1b).
-		 */
-		regs->regs[0] = (u64)(u32)cg_sleeper_clock(d->which);
-	}
 	return rc;
 }
 
@@ -1654,6 +1637,7 @@ static int cg_posix_getres_entry(struct kretprobe_instance *ri,
 }
 
 /* Helper prototypes; implementations live near the freeze-cache code. */
+static clockid_t cg_sleeper_clock(u8 which);
 static bool cg_timer_map_find_locked(struct k_itimer *timer,
 				     struct cg_timer_map_entry *out);
 static void cg_timer_map_insert(struct k_itimer *timer,
@@ -2136,9 +2120,11 @@ static int cg_clock_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	if (d->action == CG_DATA_NONE) {
 		/* Top4/B2: mirror the hit path's lock + hint probe so miss
-		 * exits cost nearly the same as hit exits. */
-		cg_freeze_dummy_probe(d->target_pid, d->perthread,
-				      d->start_time);
+		 * exits cost nearly the same as hit exits.  Skip failed
+		 * native reads symmetrically with CG_DATA_FREEZE. */
+		if (regs_return_value(regs) == 0)
+			cg_freeze_dummy_probe(d->target_pid, d->perthread,
+					      d->start_time);
 		return 0;
 	}
 
@@ -2603,6 +2589,28 @@ static int cg_register_syscall_probe(struct cg_syscall_probe *p)
 	return 0;
 }
 
+/*
+ * Probe whether this kernel permits cross-process MAKE_THREAD_CPUCLOCK reads.
+ * Newer/patched GKI kernels enforce same_thread_group() and return -EINVAL on
+ * all four syscalls; older unpatched kernels succeed.  Runs from module init
+ * in process context before any ClockGuard probe is registered.
+ */
+static void cg_probe_native_cross_proc_thread_ok(void)
+{
+	pid_t probe_pid = READ_ONCE(cg_sleeper_pid);
+	s64 sec = 0, nsec = 0;
+
+	if (probe_pid <= 0)
+		probe_pid = 1;
+	if (!cg_posix_cpu_clock_get_fn || probe_pid <= 0 ||
+	    probe_pid == cg_current_tgid()) {
+		cg_native_cross_proc_thread_ok = false;
+		return;
+	}
+	cg_native_cross_proc_thread_ok =
+		cg_sample_target_cpu_clock(probe_pid, true, 2, &sec, &nsec);
+}
+
 static int __init clockguard_init(void)
 {
 	unsigned int i;
@@ -2629,12 +2637,15 @@ static int __init clockguard_init(void)
 		/* The sleeper kthread must exist before any probe goes live
 		 * so the Top2 timer redirect never has a gap. */
 		cg_sleeper_start();
+		cg_probe_native_cross_proc_thread_ok();
 		if (READ_ONCE(cg_sleeper_pid) > 0 &&
 		    cg_register_posix_probes() == 0)
 			goto loaded;
 		cg_unregister_probes();
 		cg_sleeper_stop();
 	}
+
+	cg_probe_native_cross_proc_thread_ok();
 
 	/*
 	 * Top5: freeze mode needs the posix_cpu backend for timer and
@@ -2687,7 +2698,7 @@ static int __init clockguard_init(void)
 loaded:
 	cg_loaded = true;
 	pr_info(CG_LOG_PREFIX
-		"loaded: backend=%s hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d symres=%s(%s)\n",
+		"loaded: backend=%s hooked=%u action_mode=%s deny_mode=%s scope_mode=%s block_cross_proc=%d thread_lookup_ready=%d native_thread_clock=%d symres=%s(%s)\n",
 		cg_hook_backend_str(),
 		cg_hooked_count,
 		READ_ONCE(cg_action_mode) == CG_ACT_MODE_BLOCK ? "block" : "freeze",
@@ -2695,6 +2706,7 @@ loaded:
 		READ_ONCE(cg_scope_mode) == CG_SCOPE_DENY ? "deny" : "apps",
 		READ_ONCE(block_cross_proc) ? 1 : 0,
 		cg_thread_lookup_ready ? 1 : 0,
+		cg_native_cross_proc_thread_ok ? 1 : 0,
 		symres, pm_symres_method_str(&cg_symres));
 
 	return 0;

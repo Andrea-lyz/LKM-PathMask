@@ -3,6 +3,7 @@
 #include <linux/types.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -399,6 +400,7 @@ static int run_as_uid(uid_t uid, int (*fn)(void *ctx), void *ctx)
 struct test_args {
 	pid_t helper_pid;
 	int expected_errno;
+	bool native_thread_ok;
 };
 
 struct freeze_args {
@@ -664,6 +666,13 @@ static int child_log_nanosleep_check(void *raw_ctx)
 	return 0;
 }
 
+static bool probe_native_cross_proc_thread_ok(pid_t pid)
+{
+	struct timespec ts = { 0, 0 };
+
+	return raw_clock_gettime(MAKE_THREAD_CPUCLOCK(pid, 2), &ts) == 0;
+}
+
 static int child_app_full(void *raw_ctx)
 {
 	struct test_args *args = (struct test_args *)raw_ctx;
@@ -739,23 +748,25 @@ static int child_app_full(void *raw_ctx)
 				  args->expected_errno);
 	}
 
-	check_block_clock("uid=10123 helper thread clock",
-			  MAKE_THREAD_CPUCLOCK(args->helper_pid, 2),
-			  args->expected_errno);
-
 	{
+		int thr_expected = args->native_thread_ok ?
+			args->expected_errno : EINVAL;
 		struct timespec zero_ts = { 0, 0 };
+
+		check_block_clock("uid=10123 helper thread clock",
+				  MAKE_THREAD_CPUCLOCK(args->helper_pid, 2),
+				  thr_expected);
 
 		errno = 0;
 		rc = raw_clock_nanosleep(
 			MAKE_THREAD_CPUCLOCK(args->helper_pid, 2), 0,
 			&zero_ts, NULL);
 		err = errno;
-		if (rc != -1 || err != args->expected_errno) {
+		if (rc != -1 || err != thr_expected) {
 			char buf[160];
 			snprintf(buf, sizeof(buf),
 				 "uid=10123 cross-proc thread clock_nanosleep rc=%d errno=%d (expected -1/%d)",
-				 rc, err, args->expected_errno);
+				 rc, err, thr_expected);
 			report_fail(buf);
 		}
 		errno = 0;
@@ -918,6 +929,7 @@ struct f2_args {
 	struct helper_proc *target;
 	struct helper_proc *mt_target;
 	pid_t worker_tid;
+	bool native_thread_ok;
 };
 
 static int spawn_mt_helper_named(struct helper_proc *h, const char *comm,
@@ -1012,25 +1024,61 @@ static int child_f2_check(void *raw_ctx)
 
 	/* Establish the frozen snapshots first (normal detector flow). */
 	if (raw_clock_gettime(clk, &s1) != 0 ||
-	    raw_clock_gettime(vclk, &v1) != 0 ||
-	    raw_clock_gettime(tclk, &t1) != 0) {
+	    raw_clock_gettime(vclk, &v1) != 0) {
 		report_fail("f2 initial clock_gettime failed");
 		return -1;
 	}
 	(void)v1;
 
-	/* Cross-process MAKE_THREAD_CPUCLOCK nanosleep is valid natively on
-	 * Linux (only self-thread returns -EINVAL), so verify zero and
-	 * abstime<=snapshot return 0 immediately. */
-	if (raw_clock_nanosleep(tclk, 0, &zero_ts, NULL) != 0 ||
-	    raw_clock_nanosleep(tclk, TIMER_ABSTIME, &t1, NULL) != 0) {
-		report_fail("f2 cross-proc thread clock_nanosleep immediate sleep failed");
-		return -1;
+	if (fa->native_thread_ok) {
+		struct timespec tv1 = { 0, 0 };
+
+		if (raw_clock_gettime(tclk, &t1) != 0) {
+			report_fail("f2 initial thread clock_gettime failed");
+			return -1;
+		}
+		/* Regression guard against cg_sleeper leakage: a burned
+		 * userspace thread must report non-zero VIRT (unlike a
+		 * kthread whose VIRT is always 0). */
+		if (raw_clock_gettime(MAKE_THREAD_CPUCLOCK(pid, 1), &tv1) != 0 ||
+		    (tv1.tv_sec == 0 && tv1.tv_nsec == 0)) {
+			report_fail("f2 target thread VIRT clock is zero (sleeper leak?)");
+			return -1;
+		}
+		/* Cross-process MAKE_THREAD_CPUCLOCK nanosleep is valid
+		 * natively on unpatched kernels (only self-thread returns
+		 * -EINVAL), so verify zero and abstime<=snapshot return 0
+		 * immediately. */
+		if (raw_clock_nanosleep(tclk, 0, &zero_ts, NULL) != 0 ||
+		    raw_clock_nanosleep(tclk, TIMER_ABSTIME, &t1, NULL) != 0) {
+			report_fail("f2 cross-proc thread clock_nanosleep immediate sleep failed");
+			return -1;
+		}
+	} else {
+		/* Patched GKI kernels reject cross-process MAKE_THREAD_CPUCLOCK
+		 * with -EINVAL across all four syscalls. */
+		check_block_clock("f2 patched target thread", tclk, EINVAL);
+		errno = 0;
+		r = raw_timer_create(tclk, NULL, &mt_timer);
+		if (r != -1 || errno != EINVAL) {
+			if (r == 0)
+				raw_timer_delete(mt_timer);
+			report_fail("f2 patched target thread timer_create did not return EINVAL");
+			return -1;
+		}
+		errno = 0;
+		r = raw_clock_nanosleep(tclk, 0, &zero_ts, NULL);
+		if (r != -1 || errno != EINVAL) {
+			report_fail("f2 patched target thread clock_nanosleep did not return EINVAL");
+			return -1;
+		}
+		if (g_failed)
+			return -1;
 	}
 
 	/* P1 #1b: non-leader TID encoded as PROCESS_CPUCLOCK must return
-	 * EINVAL consistently across gettime/timer_create/nanosleep, while
-	 * THREAD_CPUCLOCK on that TID still freezes normally. */
+	 * EINVAL consistently across gettime/timer_create/nanosleep.
+	 * THREAD_CPUCLOCK on that TID matches native kernel behavior. */
 	if (fa->worker_tid > 0) {
 		clockid_t bad_proc = MAKE_PROCESS_CPUCLOCK(fa->worker_tid, 2);
 		clockid_t good_thr = MAKE_THREAD_CPUCLOCK(fa->worker_tid, 2);
@@ -1056,18 +1104,45 @@ static int child_f2_check(void *raw_ctx)
 			report_fail("f2 non-leader proc clock_nanosleep did not return EINVAL");
 			return -1;
 		}
-		if (raw_clock_gettime(good_thr, &ta) != 0 ||
-		    raw_clock_gettime(good_thr, &tb) != 0 ||
-		    ts_cmp(&ta, &tb) != 0) {
-			report_fail("f2 worker thread clock did not freeze consistently");
-			return -1;
+		if (fa->native_thread_ok) {
+			if (raw_clock_gettime(good_thr, &ta) != 0 ||
+			    raw_clock_gettime(good_thr, &tb) != 0 ||
+			    ts_cmp(&ta, &tb) != 0) {
+				report_fail("f2 worker thread clock did not freeze consistently");
+				return -1;
+			}
+			/* Regression guard against cg_sleeper leakage: target
+			 * leader thread and worker thread must not share the
+			 * same kthread timestamp. */
+			if (ts_cmp(&t1, &ta) == 0) {
+				report_fail("f2 distinct threads returned identical timestamp (sleeper leak?)");
+				return -1;
+			}
+			if (raw_timer_create(good_thr, NULL, &mt_timer) != 0) {
+				report_fail("f2 worker thread timer_create failed");
+				return -1;
+			}
+			raw_timer_delete(mt_timer);
+			mt_timer = -1;
+		} else {
+			check_block_clock("f2 patched worker thread", good_thr, EINVAL);
+			errno = 0;
+			r = raw_timer_create(good_thr, NULL, &mt_timer);
+			if (r != -1 || errno != EINVAL) {
+				if (r == 0)
+					raw_timer_delete(mt_timer);
+				report_fail("f2 patched worker thread timer_create did not return EINVAL");
+				return -1;
+			}
+			errno = 0;
+			r = raw_clock_nanosleep(good_thr, 0, &zero_ts, NULL);
+			if (r != -1 || errno != EINVAL) {
+				report_fail("f2 patched worker thread clock_nanosleep did not return EINVAL");
+				return -1;
+			}
+			if (g_failed)
+				return -1;
 		}
-		if (raw_timer_create(good_thr, NULL, &mt_timer) != 0) {
-			report_fail("f2 worker thread timer_create failed");
-			return -1;
-		}
-		raw_timer_delete(mt_timer);
-		mt_timer = -1;
 	}
 
 	/* Part 1: a relative timer must not track the target's real burn. */
@@ -1240,38 +1315,40 @@ static int child_f2_check(void *raw_ctx)
 		goto out;
 	}
 
-	/* Verify a 5 ms relative sleep on cross-process MAKE_THREAD_CPUCLOCK
-	 * stays redirected onto cg_sleeper and does NOT wake after a 40 ms
-	 * real CPU burn by the target thread. */
-	short_req.tv_sec = 0;
-	short_req.tv_nsec = 5000000L;
-	g_sigusr1_count = 0;
-	killer = fork();
-	if (killer < 0) {
-		sigaction(SIGUSR1, &old_sa, NULL);
-		report_fail("f2 thread nanosleep killer fork failed");
-		goto out;
-	}
-	if (killer == 0) {
-		pid_t parent = getppid();
+	if (fa->native_thread_ok) {
+		/* Verify a 5 ms relative sleep on cross-process MAKE_THREAD_CPUCLOCK
+		 * stays redirected onto cg_sleeper and does NOT wake after a 40 ms
+		 * real CPU burn by the target thread. */
+		short_req.tv_sec = 0;
+		short_req.tv_nsec = 5000000L;
+		g_sigusr1_count = 0;
+		killer = fork();
+		if (killer < 0) {
+			sigaction(SIGUSR1, &old_sa, NULL);
+			report_fail("f2 thread nanosleep killer fork failed");
+			goto out;
+		}
+		if (killer == 0) {
+			pid_t parent = getppid();
 
-		usleep(10000);
-		(void)trigger_helper_burn(fa->target);
-		kill(parent, SIGUSR1);
-		_exit(0);
-	}
-	errno = 0;
-	r = raw_clock_nanosleep(tclk, 0, &short_req, NULL);
-	err = errno;
-	waitpid(killer, NULL, 0);
-	if (r != -1 || err != EINTR) {
-		char buf[160];
-		snprintf(buf, sizeof(buf),
-			 "f2 thread relative clock_nanosleep woke early rc=%d errno=%d",
-			 r, err);
-		sigaction(SIGUSR1, &old_sa, NULL);
-		report_fail(buf);
-		goto out;
+			usleep(10000);
+			(void)trigger_helper_burn(fa->target);
+			kill(parent, SIGUSR1);
+			_exit(0);
+		}
+		errno = 0;
+		r = raw_clock_nanosleep(tclk, 0, &short_req, NULL);
+		err = errno;
+		waitpid(killer, NULL, 0);
+		if (r != -1 || err != EINTR) {
+			char buf[160];
+			snprintf(buf, sizeof(buf),
+				 "f2 thread relative clock_nanosleep woke early rc=%d errno=%d",
+				 r, err);
+			sigaction(SIGUSR1, &old_sa, NULL);
+			report_fail(buf);
+			goto out;
+		}
 	}
 
 	/* P1 #3b: non-zero past TIMER_ABSTIME on SCHED must fire immediately
@@ -1552,6 +1629,9 @@ int main(int argc, char **argv)
 		fa.target = &target;
 		fa.mt_target = &mt_target;
 		fa.worker_tid = worker_tid;
+		fa.native_thread_ok = probe_native_cross_proc_thread_ok(target.pid);
+		printf("[clockguard-smoke] native_cross_proc_thread_ok=%d\n",
+		       fa.native_thread_ok ? 1 : 0);
 		if (run_as_uid(10123, child_f2_check, &fa) == 0)
 			report_pass("freeze-f2 timer/nanosleep virtualized consistently");
 		stop_helper(&mt_target);
@@ -1602,6 +1682,7 @@ int main(int argc, char **argv)
 	}
 
 	args.helper_pid = helper.pid;
+	args.native_thread_ok = probe_native_cross_proc_thread_ok(helper.pid);
 
 	if (strcmp(mode, "full") == 0) {
 		int which;
