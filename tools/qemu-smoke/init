@@ -117,13 +117,13 @@ fi
 
 # ---- 6. stat /test/hidden -> ENOENT + pathmask-smoke ---------------------
 # inode_permission hook should make a direct path probe fail, not just the
-# readdir filter. ls reports "No such file or directory" on ENOENT.
-if ls -ld /test/hidden 2>&1 | grep -q -e 'No such' -e 'cannot access'; then
+# readdir filter. Check errno directly without parsing ls diagnostics.
+if /bin/pathmask-smoke --expect-enoent /test/hidden; then
 	pass "direct stat blocked"
 else
 	# Not fatal: depending on kmi, vfs_getattr may slip through if the
 	# kretprobe didn't attach. Surface as a warning, not a failure.
-	log "WARN: direct stat on /test/hidden still works (some KMIs only filter readdir)"
+	log "WARN: direct stat on /test/hidden did not return ENOENT"
 fi
 
 if [ -x /bin/pathmask-smoke ]; then
@@ -169,10 +169,10 @@ if insmod /pathmask.ko target_paths=/test/hidden scope_mode=global vfs_lookup_ho
 	else
 		fail "vfs_lookup_hooks=0 did not hook inode_permission"
 	fi
-	if ls -ld /test/hidden 2>&1 | grep -q -e 'No such' -e 'cannot access'; then
+	if /bin/pathmask-smoke --expect-enoent /test/hidden; then
 		pass "vfs_lookup_hooks=0 direct stat blocked"
 	else
-		fail "vfs_lookup_hooks=0 direct stat not blocked"
+		fail "vfs_lookup_hooks=0 direct stat did not return ENOENT"
 	fi
 	PM_MISSED_FB=$(cat "$PM_DIR/missed" 2>/dev/null || echo -1)
 	if [ "$PM_MISSED_FB" = "0" ]; then
