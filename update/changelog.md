@@ -1,3 +1,31 @@
+# PathMask 2.9.6
+
+## 简体中文
+
+- **修复 ClockGuard 跨进程按线程时钟指纹（#43）**：在 `6.6.118-android15` 等已修补 GKI 内核上，原生 Linux 对跨进程 `MAKE_THREAD_CPUCLOCK` 的 4 个系统调用（`clock_gettime`、`clock_getres`、`timer_create`、`clock_nanosleep`）统一返回 `-EINVAL`；v2.9.5 中将其重定向到 `cg_sleeper` 且硬编码 `ti->native_ok` 为真，导致 `clock_gettime`/`timer_create`/`clock_nanosleep` 反常返回 `0`（与 `clock_getres` 矛盾）并向不同线程返回相同 `cg_sleeper` 时间戳。现改为在模块初始化阶段通过 `cg_probe_native_cross_proc_thread_ok()` 运行时探测原生支持并记录 `native_thread_clock=%d`，移除 `cg_posix_get_entry()` 中的 `cg_sleeper_clock()` 重定向，且在 `CG_DATA_NONE` 退出路径按 `regs_return_value(regs) == 0` 门控 `cg_freeze_dummy_probe()`——已修补内核上 4 个系统调用一致透传原生 `-EINVAL`，未修补内核上正常采样真实线程时钟并按 `(tid, perthread=1, start_time)` 独立冻结。
+- **消除 PathMask 在 `__NR_truncate` 路径上的冗余 kretprobe 耗时指纹（#44）**：在未开启 `CONFIG_FUNCTION_TRACER` 的 GKI 内核上，同时挂载 VFS 查找钩子与 `inode_permission` kretprobe 会显著抬升 `truncate(<128B>)` 相对 `truncate("")` 的耗时比（实测由原生 `1.28–1.66x` 升至 `3.15–3.87x`，触发部分环境检测器告警）。现改为优先注册 `path_lookupat`、`do_filp_open` 与 `vfs_getattr`，当两者均已生效且 `write_op_policy != enoent` 时跳过冗余的 `inode_permission` 注册（降级模式与 `enoent` 策略仍保留注册），并在 `path_lookupat_entry()` 中对 `__NR_truncate` 提前返回 `1` 不再挂载退出 trampoline；同时使用 `inode_perm_registered` 保护统计与卸载路径，并在初始化回滚时释放 `pm_put_wq`。
+- **QEMU 冒烟回归用例扩展（#43 / #44）**：`clockguard-smoke.c` 新增原生跨进程按线程时钟探测，同时校验已修补内核（4 个系统调用 `-EINVAL` 一致）与未修补内核（真实 `VIRT > 0` 与不同线程时间戳差异）；`tools/qemu-smoke/init` 新增默认模式跳过 `inode_permission` 断言、`vfs_lookup_hooks=0` 回退回归块，以及直接 `stat` 校验要求 `ENOENT`。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.6 / versionCode 66。
+
+### 验证与升级
+
+- 本版已通过全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的 CI 与本地 DDK 编译（0 warning / 0 error）、全量仓库测试（Shell 打包与依赖检查、逐应用规则、`test-clockguard-hide.sh`、PowerShell 打包 15/15、WebUI 无头冒烟测试），以及 7 个 GKI KMI 的 QEMU 冒烟测试（`android12-5.10` 412/0，`android13-5.10` 至 `android16-6.12` 均 419/0）。
+- 已在 OnePlus 13（`PJZ110`，`6.6.118-android15-8`，KernelSU）真机验证：`clockguard` 4 个跨进程线程时钟系统调用与原生内核完全一致，环境检测通过；`pathmask` 实测 `truncate` 耗时比从 `3.15–3.87x` 降至 `1.95–2.39x`（`vfs_hooks_active=2`、`missed=0`），检测通过且路径隐藏与 `/sys/module` 隐藏正常。
+- 内核模块（`pathmask.ko` 与 `clockguard.ko`）均有改动，请完整更新模块并重启。与 2.9.5 配置完全兼容，无需迁移。
+
+## English
+
+- **Fix ClockGuard cross-process per-thread clock fingerprint (#43)**: on patched GKI kernels such as `6.6.118-android15`, native Linux rejects all four cross-process `MAKE_THREAD_CPUCLOCK` syscalls (`clock_gettime`, `clock_getres`, `timer_create`, `clock_nanosleep`) with `-EINVAL`. Redirecting matched per-thread reads to `cg_sleeper` and hardcoding `ti->native_ok` to `true` in v2.9.5 caused `clock_gettime`/`timer_create`/`clock_nanosleep` to return `0` (contradicting `clock_getres`) and leak identical `cg_sleeper` timestamps across distinct threads. ClockGuard now probes native support at init via `cg_probe_native_cross_proc_thread_ok()` (logged as `native_thread_clock=%d`), removes the `cg_sleeper_clock()` redirection from `cg_posix_get_entry()`, and gates `cg_freeze_dummy_probe()` on `regs_return_value(regs) == 0` in the `CG_DATA_NONE` exit path — preserving `-EINVAL` parity on patched kernels while sampling and freezing real per-thread clocks on unpatched kernels.
+- **Skip redundant `inode_permission` hook and `__NR_truncate` exit trampoline in PathMask (#44)**: on GKI kernels without `CONFIG_FUNCTION_TRACER`, stacking `inode_permission` on top of the VFS lookup kretprobes pushed the `truncate(<128B>)` vs `truncate("")` timing ratio from `1.28–1.66x` (stock) up to `3.15–3.87x`, tripping timing-based environment probes. `pathmask_init()` now registers `path_lookupat`, `do_filp_open`, and `vfs_getattr` first, skips `inode_permission` whenever both VFS lookup hooks are active and `write_op_policy != enoent` (keeping it for fallback and `enoent` modes), and returns `1` early in `path_lookupat_entry()` for `__NR_truncate` so no return trampoline is armed. `pm_missed_total()` and `pathmask_exit()` are guarded by `inode_perm_registered`, and `pm_put_wq` is destroyed on init rollback paths.
+- **Expanded QEMU smoke regression coverage (#43 / #44)**: `clockguard-smoke.c` probes native cross-process per-thread clock support and asserts both patched (`-EINVAL` parity across all four syscalls) and unpatched (real `VIRT > 0` and distinct per-thread timestamps) behavior; `tools/qemu-smoke/init` asserts `inode_permission` is skipped under `vfs_hooks_active=2`, adds a `vfs_lookup_hooks=0` fallback regression block, and requires `ENOENT` on direct `stat` checks.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.6 / versionCode 66.
+
+### Validation and upgrading
+
+- Passed CI and local DDK builds for all 8 KMIs (`android12-5.10` through `android17-6.18`, 0 warnings / 0 errors), full repository test suites (shell build/packaging, per-app profiles, `test-clockguard-hide.sh`, PowerShell packaging 15/15, WebUI headless tests), and 7-KMI QEMU smoke tests (`android12-5.10`: 412/0; `android13-5.10` through `android16-6.12`: 419/0 each).
+- Verified on a OnePlus 13 (`PJZ110`, `6.6.118-android15-8`, KernelSU): ClockGuard matches native kernel behavior across all four cross-process thread clock syscalls and passes environment checks; PathMask reduces the `truncate` timing ratio from `3.15–3.87x` to `1.95–2.39x` (`vfs_hooks_active=2`, `missed=0`) while preserving path hiding and `/sys/module` hiding.
+- Both `pathmask.ko` and `clockguard.ko` changed, so flash the full module zip and reboot. Configurations from 2.9.5 require no migration.
+
 # PathMask 2.9.5
 
 ## 简体中文
