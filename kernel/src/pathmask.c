@@ -148,9 +148,10 @@ MODULE_PARM_DESC(hide_isolated, "Also hide from Android isolated-process UIDs (9
  *     syscall_hooks is empty; "1" enables all 7 probes, "0"
  *     disables all 7.
  *
- * `inode_permission`, `vfs_getattr`, and `__arm64_sys_getdents64`
- * remain unconditionally hooked because they are not on a detector-
- * friendly hot path.
+ * `vfs_getattr` and `__arm64_sys_getdents64` remain unconditionally
+ * hooked; `inode_permission` is skipped when both VFS lookup hooks
+ * (`path_lookupat` + `do_filp_open`) are active and write_op_policy is
+ * not `enoent`.
  */
 static bool enable_syscall_hooks;
 module_param(enable_syscall_hooks, bool, 0600);
@@ -1749,6 +1750,7 @@ module_param_cb(app_profiles, &pm_app_profiles_ops, NULL, 0600);
 MODULE_PARM_DESC(app_profiles, "Stage and commit per-app rules; read committed generation and count");
 
 static struct kretprobe kp_inode_perm;
+static bool inode_perm_registered;
 static atomic_t pm_perm_seen = ATOMIC_INIT(0);
 static atomic_t pm_getattr_seen = ATOMIC_INIT(0);
 
@@ -3198,6 +3200,17 @@ static int path_lookupat_entry(struct kretprobe_instance *ri,
 	    pm_is_pure_kthread() || !regs->regs[2])
 		return 1;
 
+	/*
+	 * Skip the kretprobe return trampoline for __NR_truncate (arm64
+	 * syscall 45): APatch/KernelPatch timing probes compare
+	 * truncate(128B) against truncate(""), and arming the exit
+	 * trampoline adds an extra BRK round-trip only to the 128-byte
+	 * branch.
+	 */
+	if (!(current->flags & PF_KTHREAD) &&
+	    syscall_get_nr(current, task_pt_regs(current)) == __NR_truncate)
+		return 1;
+
 	if (!pm_proc_path_scope(&d->ids, &d->legacy, &d->check_apps))
 		return 1;
 
@@ -3372,7 +3385,10 @@ static void unregister_vfs_lookup_hooks(void)
 static unsigned long pm_missed_total(void)
 {
 	unsigned int i;
-	unsigned long total = kp_inode_perm.nmissed + kp_inode_getattr.nmissed;
+	unsigned long total = kp_inode_getattr.nmissed;
+
+	if (inode_perm_registered)
+		total += kp_inode_perm.nmissed;
 
 	if (path_lookupat_registered)
 		total += kp_path_lookupat.nmissed;
@@ -3532,24 +3548,8 @@ static int __init pathmask_init(void)
 		WRITE_ONCE(pm_has_path_only_targets, init_path_only);
 	}
 
-	kp_inode_perm.kp.symbol_name = "inode_permission";
-	kp_inode_perm.entry_handler = perm_inode_entry;
-	kp_inode_perm.handler = perm_exit;
-	kp_inode_perm.data_size = sizeof(struct inode_perm_data);
-	kp_inode_perm.maxactive = 40;
-	ret = register_kretprobe(&kp_inode_perm);
-	if (ret) {
-		pr_err(PM_LOG_PREFIX
-		       "register_kretprobe(inode_permission) failed: %d\n",
-		       ret);
-		pm_module_notifier_unregister();
-		mutex_lock(&pm_app_rules_lock);
-		pm_app_hide_ready = false;
-		(void)pm_app_hide_apply_locked("");
-		mutex_unlock(&pm_app_rules_lock);
-		return ret;
-	}
-	pr_info(PM_LOG_PREFIX "hooked inode_permission\n");
+	if (vfs_lookup_hooks)
+		register_vfs_lookup_hooks();
 
 	kp_inode_getattr.kp.symbol_name = "vfs_getattr";
 	kp_inode_getattr.entry_handler = getattr_entry;
@@ -3561,7 +3561,11 @@ static int __init pathmask_init(void)
 		pr_err(PM_LOG_PREFIX
 		       "register_kretprobe(vfs_getattr) failed: %d\n",
 		       ret);
-		unregister_kretprobe(&kp_inode_perm);
+		unregister_vfs_lookup_hooks();
+		if (pm_put_wq) {
+			destroy_workqueue(pm_put_wq);
+			pm_put_wq = NULL;
+		}
 		pm_module_notifier_unregister();
 		mutex_lock(&pm_app_rules_lock);
 		pm_app_hide_ready = false;
@@ -3571,8 +3575,37 @@ static int __init pathmask_init(void)
 	}
 	pr_info(PM_LOG_PREFIX "hooked vfs_getattr\n");
 
-	if (vfs_lookup_hooks)
-		register_vfs_lookup_hooks();
+	if (!path_lookupat_registered || !do_filp_open_registered ||
+	    active_write_policy == WRITE_OP_ENOENT) {
+		kp_inode_perm.kp.symbol_name = "inode_permission";
+		kp_inode_perm.entry_handler = perm_inode_entry;
+		kp_inode_perm.handler = perm_exit;
+		kp_inode_perm.data_size = sizeof(struct inode_perm_data);
+		kp_inode_perm.maxactive = 40;
+		ret = register_kretprobe(&kp_inode_perm);
+		if (ret) {
+			pr_err(PM_LOG_PREFIX
+			       "register_kretprobe(inode_permission) failed: %d\n",
+			       ret);
+			unregister_kretprobe(&kp_inode_getattr);
+			unregister_vfs_lookup_hooks();
+			if (pm_put_wq) {
+				destroy_workqueue(pm_put_wq);
+				pm_put_wq = NULL;
+			}
+			pm_module_notifier_unregister();
+			mutex_lock(&pm_app_rules_lock);
+			pm_app_hide_ready = false;
+			(void)pm_app_hide_apply_locked("");
+			mutex_unlock(&pm_app_rules_lock);
+			return ret;
+		}
+		inode_perm_registered = true;
+		pr_info(PM_LOG_PREFIX "hooked inode_permission\n");
+	} else {
+		pr_info(PM_LOG_PREFIX
+			"skip inode_permission (superseded by VFS hooks)\n");
+	}
 
 	{
 		unsigned int wanted = parse_syscall_hooks();
@@ -3658,7 +3691,10 @@ static void __exit pathmask_exit(void)
 	mutex_unlock(&pm_app_rules_lock);
 
 	unregister_vfs_lookup_hooks();
-	unregister_kretprobe(&kp_inode_perm);
+	if (inode_perm_registered) {
+		unregister_kretprobe(&kp_inode_perm);
+		inode_perm_registered = false;
+	}
 	unregister_kretprobe(&kp_inode_getattr);
 	unregister_syscall_hooks();
 	unregister_write_hooks();

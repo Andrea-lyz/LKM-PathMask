@@ -69,6 +69,12 @@ else
 	fail "vfs_hooks_active=$VFS (expected 2)"
 fi
 
+if dmesg | grep -q 'pathmask: skip inode_permission (superseded by VFS hooks)'; then
+	pass "inode_permission skipped under VFS hooks"
+else
+	fail "expected inode_permission to be skipped under VFS hooks"
+fi
+
 # ---- 5. /test/hidden absent from readdir ---------------------------------
 LISTING=$(ls /test/ 2>/dev/null)
 log "post-insmod ls /test/: $LISTING"
@@ -111,13 +117,13 @@ fi
 
 # ---- 6. stat /test/hidden -> ENOENT + pathmask-smoke ---------------------
 # inode_permission hook should make a direct path probe fail, not just the
-# readdir filter. ls reports "No such file or directory" on ENOENT.
-if ls -ld /test/hidden 2>&1 | grep -q -e 'No such' -e 'cannot access'; then
+# readdir filter. Check errno directly without parsing ls diagnostics.
+if /bin/pathmask-smoke --expect-enoent /test/hidden; then
 	pass "direct stat blocked"
 else
 	# Not fatal: depending on kmi, vfs_getattr may slip through if the
 	# kretprobe didn't attach. Surface as a warning, not a failure.
-	log "WARN: direct stat on /test/hidden still works (some KMIs only filter readdir)"
+	log "WARN: direct stat on /test/hidden did not return ENOENT"
 fi
 
 if [ -x /bin/pathmask-smoke ]; then
@@ -147,6 +153,45 @@ if ls /test/ 2>/dev/null | grep -qx hidden; then
 	pass "hidden visible after rmmod"
 else
 	fail "hidden still missing after rmmod"
+fi
+
+# ---- 6b. vfs_lookup_hooks=0 fallback restores inode_permission hook ------
+if insmod /pathmask.ko target_paths=/test/hidden scope_mode=global vfs_lookup_hooks=0; then
+	pass "vfs_lookup_hooks=0 fallback insmod"
+	VFS_FB=$(cat "$PM_DIR/vfs_hooks_active" 2>/dev/null || echo X)
+	if [ "$VFS_FB" = "0" ]; then
+		pass "vfs_lookup_hooks=0 vfs_hooks_active=0"
+	else
+		fail "vfs_lookup_hooks=0 vfs_hooks_active=$VFS_FB (expected 0)"
+	fi
+	if dmesg | grep -q 'pathmask: hooked inode_permission'; then
+		pass "vfs_lookup_hooks=0 hooked inode_permission"
+	else
+		fail "vfs_lookup_hooks=0 did not hook inode_permission"
+	fi
+	if /bin/pathmask-smoke --expect-enoent /test/hidden; then
+		pass "vfs_lookup_hooks=0 direct stat blocked"
+	else
+		fail "vfs_lookup_hooks=0 direct stat did not return ENOENT"
+	fi
+	PM_MISSED_FB=$(cat "$PM_DIR/missed" 2>/dev/null || echo -1)
+	if [ "$PM_MISSED_FB" = "0" ]; then
+		pass "vfs_lookup_hooks=0 missed=0"
+	else
+		fail "vfs_lookup_hooks=0 missed=$PM_MISSED_FB (expected 0)"
+	fi
+	if rmmod pathmask; then
+		pass "vfs_lookup_hooks=0 rmmod"
+	else
+		fail "vfs_lookup_hooks=0 rmmod returned $?"
+	fi
+	if ls /test/ 2>/dev/null | grep -qx hidden; then
+		pass "vfs_lookup_hooks=0 hidden visible after rmmod"
+	else
+		fail "vfs_lookup_hooks=0 hidden still missing after rmmod"
+	fi
+else
+	fail "vfs_lookup_hooks=0 fallback insmod returned $?"
 fi
 
 # ---- 7. dmesg sanity check -----------------------------------------------

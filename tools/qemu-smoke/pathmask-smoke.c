@@ -152,7 +152,7 @@ static void check_enoent_syscall(const char *label, long rc, int err)
 	report_fail(label, detail);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	struct stat st;
 	struct pm_statx_buf sx;
@@ -164,6 +164,18 @@ int main(void)
 	int err;
 
 	(void)g_bionic_tls_align;
+
+	if (argc == 3 && !strcmp(argv[1], "--expect-enoent")) {
+		rc = lstat(argv[2], &st);
+		err = rc == -1 ? errno : 0;
+		if (rc == -1 && err == ENOENT)
+			return 0;
+		fprintf(stderr, "lstat(%s): rc=%ld errno=%d, expected ENOENT\n",
+			argv[2], rc, err);
+		return 1;
+	}
+	if (argc != 1)
+		return 2;
 
 	/* 1-3: Sentinel buffer integrity on newfstatat, statx, readlinkat */
 	check_stat_enoent_sentinel("newfstatat sentinel", AT_FDCWD,
