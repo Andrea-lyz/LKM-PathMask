@@ -6,16 +6,15 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.9.5** (versionCode **65**). This hotfix release fixes
-the v2.9.4 infinite-reboot root cause (#40): ClockGuard's `cg_sleeper` kthread
-slept in `TASK_UNINTERRUPTIBLE` (D state), which `khungtaskd` / `llkd` / OEM
-D-state watchdogs can panic on when `hung_task_panic=1`, reboot-looping the
-device 1–2 minutes after boot. It now sleeps in `TASK_IDLE`; matched
-cross-process per-thread clock reads are virtualized instead of leaking
-`-EINVAL`; PathMask registers its module notifier only when both register and
-unregister symbols resolve and uses atomic-safe raw user copies in
-`getdents_exit` / `sys_openat2_entry`; and `service.sh` evaluates the boot
-fail guard before loading companion modules.
+Current release: **v2.9.6** (versionCode **66**). This release fixes two
+detection-surface issues on patched GKI kernels: ClockGuard now probes native
+cross-process `MAKE_THREAD_CPUCLOCK` support at init and preserves native
+`-EINVAL` parity instead of redirecting matched per-thread reads to
+`cg_sleeper` (#43); and PathMask skips the redundant `inode_permission`
+kretprobe when both VFS lookup hooks (`path_lookupat` + `do_filp_open`) are
+active and returns early in `path_lookupat` for `__NR_truncate`, eliminating
+the truncate timing-ratio spike on kernels without `CONFIG_FUNCTION_TRACER`
+(#44).
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
